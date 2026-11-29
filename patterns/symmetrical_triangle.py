@@ -38,9 +38,127 @@ from patterns.geometry import (
     confirmed_pivots,
     fit_line_through_pivots,
     touches_on_line,
+    select_boundary_pivots,
     line_value,
     compute_tolerance,
 )
+
+
+def _has_bullish_trend_context(
+    candles: list,
+    global_start: int,
+    start_close: float,
+    pat_len: int,
+    is_weekly: bool,
+) -> bool:
+    """
+    Validates trend context for a bullish Symmetrical Triangle continuation setup:
+      - Follows a prior bullish swing/uptrend OR a sufficiently long stabilized base (>= 35 bars)
+      - Rejects counter-trend bear-flag coils formed immediately after a steep collapse (> 25% drop).
+    """
+    if global_start < 6:
+        return pat_len >= 35
+
+    lookback = min(global_start, 20 if is_weekly else 60)
+    pre_slice = candles[global_start - lookback : global_start]
+    pre_low = min(float(c[3]) for c in pre_slice)
+    pre_high = max(float(c[2]) for c in pre_slice)
+
+    # Reject severe overhead crash structures even on wider windows, and steep crashes on short coils
+    if start_close > 0 and pre_high > (start_close * 1.38):
+        return False
+    if pat_len < 35 and start_close > 0 and pre_high > (start_close * 1.25):
+        return False
+
+    if pat_len >= 35:
+        return True
+
+    min_rally = 0.12 if is_weekly else 0.08
+    if pre_low > 0 and (start_close - pre_low) / pre_low >= min_rally:
+        return True
+
+    # Allow flat-to-rising multi-week pre-base if start_close holds upper half of prior range
+    mid_pre = (pre_high + pre_low) / 2.0
+    return start_close >= mid_pre
+
+
+def _validate_symmetrical_touches(
+    sh_in_pat: List[Tuple[int, float]],
+    sl_in_pat: List[Tuple[int, float]],
+    res_touches: List[Tuple[int, float]],
+    sup_touches: List[Tuple[int, float]],
+    res_slope: float,
+    res_intercept: float,
+    sup_slope: float,
+    sup_intercept: float,
+    pat_len: int,
+    tolerance: float,
+    cur_atr: float,
+    max_pivot_idx: Optional[int] = None,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Validates symmetrical triangle swing-point structure and touch quality:
+      - Enforces successively lower highs on resistance and higher lows on support
+      - Prevents two-random-point illusions by requiring touch span, interleaving,
+        no intermediate extreme violations, and meaningful swing amplitude vs ATR.
+    """
+    if max_pivot_idx is not None:
+        r_touches = [p for p in res_touches if p[0] < max_pivot_idx]
+        s_touches = [p for p in sup_touches if p[0] < max_pivot_idx]
+        sh_eval = [p for p in sh_in_pat if p[0] < max_pivot_idx]
+        sl_eval = [p for p in sl_in_pat if p[0] < max_pivot_idx]
+    else:
+        r_touches = res_touches
+        s_touches = sup_touches
+        sh_eval = sh_in_pat
+        sl_eval = sl_in_pat
+
+    if len(r_touches) < 2 or len(s_touches) < 2:
+        return False, "Fewer than 2 confirmed touches on each trendline prior to breakout."
+
+    # Enforce meaningful span across the coil (avoid clustered two-point micro-fits)
+    min_line_span = max(6, int(pat_len * 0.25))
+    if (r_touches[-1][0] - r_touches[0][0]) < min_line_span:
+        return False, "Resistance touches too tightly clustered across pattern width."
+    if (s_touches[-1][0] - s_touches[0][0]) < min_line_span:
+        return False, "Support touches too tightly clustered across pattern width."
+
+    # Require alternating / overlapping triangle structure (not disjoint halves)
+    r_start, r_end = r_touches[0][0], r_touches[-1][0]
+    s_start, s_end = s_touches[0][0], s_touches[-1][0]
+    if r_end <= s_start or s_end <= r_start:
+        return False, "Swing highs and swing lows do not overlap into a coherent triangle."
+
+    # Enforce lower highs on resistance and higher lows on support
+    if r_touches[-1][1] >= r_touches[0][1]:
+        return False, "Upper resistance touches do not form lower highs."
+    if s_touches[-1][1] <= s_touches[0][1]:
+        return False, "Lower support touches do not form higher lows."
+
+    step_tol = tolerance * 0.85
+    for idx_k in range(1, len(r_touches)):
+        if r_touches[idx_k][1] > r_touches[idx_k - 1][1] + step_tol:
+            return False, "Upper trendline contains a higher-high violation."
+    for idx_k in range(1, len(s_touches)):
+        if s_touches[idx_k][1] < s_touches[idx_k - 1][1] - step_tol:
+            return False, "Lower trendline contains a lower-low violation."
+
+    # Ensure intermediate confirmed pivots remain bounded inside the triangle boundaries
+    bound_tol = tolerance * 1.60
+    for idx, px in sh_eval:
+        if px > line_value(res_slope, res_intercept, idx) + bound_tol:
+            return False, "Interior swing high breaks above upper resistance trendline."
+    for idx, px in sl_eval:
+        if px < line_value(sup_slope, sup_intercept, idx) - bound_tol:
+            return False, "Interior swing low breaks below lower support trendline."
+
+    # Reject insignificant flat noise relative to ATR
+    min_swing_amp = max(0.01, 0.50 * cur_atr)
+    for idx, px in r_touches:
+        if (px - line_value(sup_slope, sup_intercept, idx)) < min_swing_amp:
+            return False, "Swing amplitude too small relative to ATR noise."
+
+    return True, None
 
 
 def detect_symmetrical_triangle(
@@ -120,10 +238,18 @@ def detect_symmetrical_triangle(
         if pat_len < min_bars or pat_len > max_bars:
             continue
 
+        window_opens = [float(c[1]) for c in eval_candles[start_idx:]]
         window_highs = eval_highs[start_idx:]
         window_lows = eval_lows[start_idx:]
         window_closes = eval_closes[start_idx:]
         window_volumes = eval_volumes[start_idx:]
+
+        # Bullish trend continuation context (Video: trade symmetrical triangles with bullish trend, not bear collapses)
+        global_start = total_candles - eval_slice_len + start_idx
+        if not _has_bullish_trend_context(candles, global_start, window_closes[0], pat_len, is_weekly):
+            if collect_diagnostics:
+                diag_reasons.append("Prior trend check failed: No bullish trend or stabilized base before coil (bearish continuation avoided).")
+            continue
 
         # Preserve pivot at start_idx itself (offset 0) instead of slicing it away
         sh_in_pat = [(idx - start_idx, px) for idx, px in all_sh if idx >= start_idx]
@@ -161,15 +287,50 @@ def detect_symmetrical_triangle(
                 continue
 
         avg_price = sum(window_closes) / pat_len
+        min_line_span = max(6, int(pat_len * 0.25))
 
-        # 2. Upper descending line (close violations checked strictly before breakout bar)
-        res_slope, res_intercept, res_r2, _ = fit_line_through_pivots(sh_in_pat)
+        # 2. Upper descending line via outer boundary selection (ignores minor internal swings)
+        res_sh = sh_in_pat
+        res_slope, res_intercept, res_r2, _, res_touches = select_boundary_pivots(
+            res_sh,
+            window_closes,
+            tolerance,
+            line_type="upper",
+            min_span=min_line_span,
+            min_r2=SYM_MIN_R2,
+            upper_close_limit_idx=max(0, pat_len - 2),
+        )
         norm_res_slope = res_slope / avg_price
+
+        # In mature breakout-retest setups, exclude a trailing post-breakout peak above descending resistance
+        tail_cut = pat_len - SYM_RETEST_LOOKBACK_MAX - 1
+        if pat_len >= (SYM_RETEST_LOOKBACK_MAX + 3) and len(sh_in_pat) >= 3 and sh_in_pat[-1][0] >= tail_cut:
+            pre_sh = [p for p in sh_in_pat if p[0] < tail_cut]
+            if len(pre_sh) >= 2:
+                p_slope, p_int, p_r2, _, p_touches = select_boundary_pivots(
+                    pre_sh,
+                    window_closes,
+                    tolerance,
+                    line_type="upper",
+                    min_span=min_line_span,
+                    min_r2=SYM_MIN_R2,
+                    upper_close_limit_idx=tail_cut,
+                )
+                if len(p_touches) >= 2 and p_r2 >= SYM_MIN_R2 and (p_slope / avg_price) <= SYM_RES_MAX_SLOPE_NORM:
+                    tail_has_bo = any(
+                        window_closes[k] > (line_value(p_slope, p_int, k) + tolerance)
+                        for k in range(tail_cut, max(tail_cut, pat_len - SYM_RETEST_LOOKBACK_MIN))
+                    )
+                    if tail_has_bo and sh_in_pat[-1][1] > (line_value(p_slope, p_int, sh_in_pat[-1][0]) + tolerance):
+                        res_sh = pre_sh
+                        res_slope, res_intercept, res_r2 = p_slope, p_int, p_r2
+                        norm_res_slope = res_slope / avg_price
+                        res_touches = p_touches
 
         if norm_res_slope > SYM_RES_MAX_SLOPE_NORM:
             if collect_diagnostics:
                 diag_reasons.append(
-                    f"Upper line not descending: slope is {norm_res_slope * 100:+.3f}% per bar (must be <= {SYM_RES_MAX_SLOPE_NORM * 100:.2f}%)."
+                    f"Upper line not descending: slope is {norm_res_slope * 100:+.3f}% per bar (must be <= {SYM_RES_MAX_SLOPE_NORM * 100:.2f}%; excludes rising wedges/flat resistance)."
                 )
             continue
 
@@ -178,22 +339,26 @@ def detect_symmetrical_triangle(
                 diag_reasons.append(f"Upper line fit quality R² = {res_r2:.2f} (below required {SYM_MIN_R2:.2f}).")
             continue
 
-        res_touches = touches_on_line(sh_in_pat, res_slope, res_intercept, tolerance)
         if len(res_touches) < 2:
             if collect_diagnostics:
                 diag_reasons.append(f"Upper descending line touches: {len(res_touches)} (minimum 2 required).")
             continue
 
-        # 3. Lower ascending line (no close breakdown below rising support)
-        sup_slope, sup_intercept, sup_r2, sup_valid = fit_line_through_pivots(
-            sl_in_pat, window_closes=window_closes, tolerance=tolerance, line_type="lower"
+        # 3. Lower ascending line via outer boundary selection (no close breakdown below rising support)
+        sup_slope, sup_intercept, sup_r2, sup_valid, sup_touches = select_boundary_pivots(
+            sl_in_pat,
+            window_closes,
+            tolerance,
+            line_type="lower",
+            min_span=min_line_span,
+            min_r2=SYM_MIN_R2,
         )
         norm_sup_slope = sup_slope / avg_price
 
         if norm_sup_slope < SYM_SUP_MIN_SLOPE_NORM:
             if collect_diagnostics:
                 diag_reasons.append(
-                    f"Lower line not ascending: slope is {norm_sup_slope * 100:+.3f}% per bar (must be >= +{SYM_SUP_MIN_SLOPE_NORM * 100:.2f}%)."
+                    f"Lower line not ascending: slope is {norm_sup_slope * 100:+.3f}% per bar (must be >= +{SYM_SUP_MIN_SLOPE_NORM * 100:.2f}%; excludes falling wedges/flat support)."
                 )
             continue
 
@@ -204,27 +369,47 @@ def detect_symmetrical_triangle(
 
         if not sup_valid:
             if collect_diagnostics:
-                diag_reasons.append("Support breakdown: Price closed below lower ascending trendline.")
+                diag_reasons.append("Invalidated pattern: Price closed below lower ascending support trendline.")
             continue
 
-        sup_touches = touches_on_line(sl_in_pat, sup_slope, sup_intercept, tolerance)
         if len(sup_touches) < 2:
             if collect_diagnostics:
                 diag_reasons.append(f"Lower ascending line touches: {len(sup_touches)} (minimum 2 required).")
             continue
 
-        # 4. Base height at triangle start (evaluated from earliest actual pivot x=min_p_x)
-        earliest_px = min(sh_in_pat[0][0], sl_in_pat[0][0])
-        base_height = line_value(res_slope, res_intercept, earliest_px) - line_value(sup_slope, sup_intercept, earliest_px)
-
-        if base_height <= 0 or (base_height / avg_price) < SYM_MIN_BASE_HEIGHT_PCT:
-            if collect_diagnostics:
-                diag_reasons.append(f"Base height is {(base_height / avg_price) * 100:.1f}% of price (minimum 4.0% required).")
+        # Validate touch quality, lower-high/higher-low progression, and interior containment
+        touches_ok, touch_err = _validate_symmetrical_touches(
+            res_sh,
+            sl_in_pat,
+            res_touches,
+            sup_touches,
+            res_slope,
+            res_intercept,
+            sup_slope,
+            sup_intercept,
+            pat_len,
+            tolerance,
+            cur_atr,
+        )
+        if not touches_ok:
+            if collect_diagnostics and touch_err:
+                diag_reasons.append(touch_err)
             continue
 
-        # 5. Apex calculation
+        # 4. Base height at triangle start (evaluated from earliest actual pivot x=min_p_x)
+        earliest_px = min(res_sh[0][0], sl_in_pat[0][0])
+        y_res_start = line_value(res_slope, res_intercept, earliest_px)
+        y_sup_start = line_value(sup_slope, sup_intercept, earliest_px)
+        base_height = y_res_start - y_sup_start
+
+        if base_height <= 0 or (base_height / avg_price) < SYM_MIN_BASE_HEIGHT_PCT or (base_height / avg_price) > 0.35:
+            if collect_diagnostics:
+                diag_reasons.append(f"Base height is {(base_height / avg_price) * 100:.1f}% of price (must stay between 4.0% and 35.0%).")
+            continue
+
+        # 5. Apex calculation & Symmetrical Alignment (Video: apex aligns toward midpoint, not rising/falling wedge)
         slope_diff = res_slope - sup_slope
-        if abs(slope_diff) < 1e-9:
+        if abs(slope_diff) < 1e-9 or res_slope >= 0 or sup_slope <= 0:
             continue
 
         x_apex = (sup_intercept - res_intercept) / slope_diff
@@ -233,9 +418,21 @@ def detect_symmetrical_triangle(
                 diag_reasons.append("Lines already crossed past apex before current setup.")
             continue
 
-        # 6. Status Classification
+        y_apex = line_value(res_slope, res_intercept, x_apex)
+        apex_vertical_ratio = (y_apex - y_sup_start) / base_height if base_height > 0 else 0.5
+        if not (0.14 <= apex_vertical_ratio <= 0.86):
+            if collect_diagnostics:
+                diag_reasons.append(
+                    f"Asymmetric / wedge-like apex alignment ({apex_vertical_ratio * 100:.0f}% of base height; symmetrical apex must align near midpoint)."
+                )
+            continue
+
+        # 6. Status Classification (Strict Bullish BUY-Only)
         pattern_window = eval_candles[start_idx:]
         cur_close = window_closes[-1]
+        cur_open = window_opens[-1]
+        cur_low = window_lows[-1]
+        cur_high = window_highs[-1]
         cur_vol = window_volumes[-1]
         v_20 = (sum(window_volumes[-21:-1]) / 20.0) if pat_len >= 21 else (sum(window_volumes[:-1] or window_volumes) / max(1, pat_len - 1))
 
@@ -244,33 +441,60 @@ def detect_symmetrical_triangle(
 
         if upper_now <= lower_now:
             continue
+        if (upper_now - lower_now) > 0.90 * base_height:
+            if collect_diagnostics:
+                diag_reasons.append("Insufficient trendline convergence toward apex.")
+            continue
+
+        # Support break invalidation: current close below lower ascending support invalidates bullish pattern
+        if cur_close < lower_now:
+            if collect_diagnostics:
+                diag_reasons.append(
+                    f"Invalidated pattern: Close ₹{cur_close:.2f} broke below lower ascending support ₹{lower_now:.2f}."
+                )
+            continue
 
         status = None
+        development_stage = None
         entry_type = None
         entry_price = None
         stop_loss = None
         breakout_date = None
         breakout_bar_idx = None
 
-        # Check Confirmed Breakout in last 2 bars
+        # Check Confirmed Bullish Breakout in last 2 completed bars
         for b_offset in (1, 2):
             b_idx = pat_len - b_offset
             if b_idx < 4:
                 continue
             b_close = window_closes[b_idx]
+            b_open = window_opens[b_idx]
             b_vol = window_volumes[b_idx]
             b_upper = line_value(res_slope, res_intercept, b_idx)
             b_start = max(0, b_idx - 20)
             b_v20 = sum(window_volumes[b_start:b_idx]) / max(1, b_idx - b_start)
 
-            if b_close > (b_upper * (1.0 + SYM_BREAKOUT_PRICE_BUFFER)):
+            # Require completed bullish candlestick closing above upper resistance with volume confirmation
+            if b_close > b_open and b_close > (b_upper * (1.0 + SYM_BREAKOUT_PRICE_BUFFER)):
                 if b_vol >= (SYM_BREAKOUT_VOL_MULT * b_v20) and cur_close <= (b_upper * (1.0 + SYM_MAX_CHASE_PCT)):
+                    # If breakout occurred on prior bar (b_offset == 2), confirm price still holds above resistance
+                    if b_offset == 2 and cur_close < upper_now:
+                        continue
+                    # Ensure pivots forming the triangle existed strictly before breakout bar (no look-ahead)
+                    pre_ok, _ = _validate_symmetrical_touches(
+                        res_sh, sl_in_pat, res_touches, sup_touches,
+                        res_slope, res_intercept, sup_slope, sup_intercept,
+                        pat_len, tolerance, cur_atr, max_pivot_idx=b_idx,
+                    )
+                    if not pre_ok:
+                        continue
                     # Check no earlier candle violated the upper descending line before breakout bar
                     if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(b_idx)):
                         continue
                     apex_progress = b_idx / x_apex
                     if SYM_APEX_PROGRESS_MIN <= apex_progress <= SYM_APEX_PROGRESS_MAX:
                         status = "Confirmed Breakout"
+                        development_stage = "Confirmed Bullish Breakout"
                         entry_type = "Coil Breakout Entry"
                         entry_price = round(cur_close, 2)
                         breakout_date = pattern_window[b_idx][0]
@@ -281,24 +505,45 @@ def detect_symmetrical_triangle(
                             f"Apex progress {apex_progress * 100:.1f}% outside {SYM_APEX_PROGRESS_MIN * 100:.0f}%–{SYM_APEX_PROGRESS_MAX * 100:.0f}%."
                         )
 
-        # Check Retest Entry
+        # Check Bullish Breakout Retest Entry (requires confirmed volume breakout + support hold + bullish reaction)
         if not status and pat_len >= (SYM_RETEST_LOOKBACK_MAX + 3):
             for r_offset in range(SYM_RETEST_LOOKBACK_MIN, min(pat_len - 3, SYM_RETEST_LOOKBACK_MAX) + 1):
                 prior_idx = pat_len - 1 - r_offset
                 if prior_idx < 4:
                     break
                 p_close = window_closes[prior_idx]
+                p_open = window_opens[prior_idx]
+                p_vol = window_volumes[prior_idx]
                 p_upper = line_value(res_slope, res_intercept, prior_idx)
+                p_start = max(0, prior_idx - 20)
+                p_v20 = sum(window_volumes[p_start:prior_idx]) / max(1, prior_idx - p_start)
 
-                if p_close > (p_upper * (1.0 + SYM_BREAKOUT_PRICE_BUFFER)):
+                if p_close > p_open and p_close > (p_upper * (1.0 + SYM_BREAKOUT_PRICE_BUFFER)):
+                    if p_vol < (SYM_BREAKOUT_VOL_MULT * p_v20):
+                        continue
+                    pre_ok, _ = _validate_symmetrical_touches(
+                        res_sh, sl_in_pat, res_touches, sup_touches,
+                        res_slope, res_intercept, sup_slope, sup_intercept,
+                        pat_len, tolerance, cur_atr, max_pivot_idx=prior_idx,
+                    )
+                    if not pre_ok:
+                        continue
                     if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(prior_idx)):
                         continue
                     apex_progress = prior_idx / x_apex
                     if SYM_APEX_PROGRESS_MIN <= apex_progress <= SYM_APEX_PROGRESS_MAX:
                         retest_low = min(window_lows[prior_idx + 1 :])
-                        if abs(retest_low - upper_now) <= tolerance or retest_low <= (upper_now + tolerance):
-                            if cur_close >= upper_now:
+                        # Former descending resistance must act as support (did not plunge deep inside triangle)
+                        touched_res = retest_low <= (p_upper + tolerance)
+                        held_res = retest_low >= (min(upper_now, p_upper) - tolerance)
+                        if touched_res and held_res and cur_close >= upper_now and cur_close <= (p_upper * (1.0 + SYM_MAX_CHASE_PCT)):
+                            # Require bullish rejection or continuation on current completed candle (a retest alone is not a BUY)
+                            cur_rng = cur_high - cur_low
+                            cur_lower_wick = min(cur_open, cur_close) - cur_low
+                            bullish_react = (cur_close > cur_open) or (cur_rng > 0 and (cur_lower_wick / cur_rng) >= 0.35 and cur_close >= upper_now)
+                            if bullish_react:
                                 status = "Retest Entry"
+                                development_stage = "Bullish Breakout Retest"
                                 entry_type = "Coil Retest Entry"
                                 entry_price = round(cur_close, 2)
                                 breakout_date = pattern_window[prior_idx][0]
@@ -306,7 +551,7 @@ def detect_symmetrical_triangle(
                                 stop_loss = round(retest_low - (SYM_STOP_ATR_MULT * cur_atr), 2)
                                 break
 
-        # Check Forming (BO Zone near apex)
+        # Check Forming (Bullish Breakout Watch near apex — NOT a BUY signal)
         if not status:
             if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(pat_len)):
                 if collect_diagnostics:
@@ -316,6 +561,7 @@ def detect_symmetrical_triangle(
                 current_progress = (pat_len - 1) / x_apex
                 if SYM_APEX_PROGRESS_MIN <= current_progress <= SYM_APEX_PROGRESS_MAX:
                     status = "Forming"
+                    development_stage = "Bullish Breakout Watch"
                     entry_type = "Coil Forming Watchlist (BO Zone)"
                     entry_price = round(upper_now * 1.002, 2)
                     breakout_bar_idx = pat_len - 1
@@ -366,8 +612,8 @@ def detect_symmetrical_triangle(
         conf_score = min(98, conf_score)
 
         dates_in_pattern = [c[0] for c in pattern_window]
-        u_start_x = sh_in_pat[0][0]
-        l_start_x = sl_in_pat[0][0]
+        u_start_x = res_touches[0][0]
+        l_start_x = sup_touches[0][0]
         upper_line_points = [
             {"time": dates_in_pattern[u_start_x], "value": round(res_slope * u_start_x + res_intercept, 2)},
             {"time": dates_in_pattern[-1], "value": round(res_slope * (pat_len - 1) + res_intercept, 2)},
@@ -391,8 +637,11 @@ def detect_symmetrical_triangle(
             "symbol": symbol,
             "company": company,
             "pattern": "Symmetrical Triangle",
+            "direction": "BULLISH_BUY_ONLY",
             "status": status,
+            "development_stage": development_stage,
             "entry_type": entry_type,
+            "apex_midpoint_ratio": round(apex_vertical_ratio, 3),
             "cmp": round(cur_close, 2),
             "resistance_level": round(upper_now, 2),
             "support_level": round(lower_now, 2),

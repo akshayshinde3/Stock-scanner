@@ -278,6 +278,114 @@ def touches_on_line(
     return touches
 
 
+def select_boundary_pivots(
+    pivots: List[Tuple[int, float]],
+    window_closes: List[float],
+    tolerance: float,
+    line_type: str,  # "upper" or "lower"
+    min_span: int = 6,
+    min_r2: float = 0.0,
+    upper_close_limit_idx: Optional[int] = None,
+) -> Tuple[float, float, float, bool, List[Tuple[int, float]]]:
+    """
+    Fits the dominant outer boundary trendline through confirmed pivots while filtering out
+    minor interior swings that do not touch the boundary.
+    Returns (slope, intercept, r2, is_valid, boundary_touches).
+    """
+    n = len(pivots)
+    check_closes = window_closes if line_type == "lower" else None
+    check_type = "lower" if line_type == "lower" else None
+
+    base_slope, base_int, base_r2, base_valid = fit_line_through_pivots(
+        pivots, window_closes=check_closes, tolerance=tolerance, line_type=check_type
+    )
+    base_touches = touches_on_line(pivots, base_slope, base_int, tolerance)
+
+    if n <= 2 or (base_valid and (min_r2 <= 0.0 or base_r2 >= 0.65) and len(base_touches) == n):
+        return base_slope, base_int, base_r2, base_valid, base_touches
+
+    tol = float(tolerance)
+    wick_tol = tol * 1.45
+    close_end = len(window_closes) if upper_close_limit_idx is None else min(len(window_closes), upper_close_limit_idx)
+
+    best_score = (-1, -1, -1.0)
+    best_fit = (base_slope, base_int, base_r2, base_valid, base_touches)
+
+    if base_valid and len(base_touches) >= 2 and base_r2 >= min_r2:
+        span_b = base_touches[-1][0] - base_touches[0][0]
+        if span_b >= min_span:
+            best_score = (len(base_touches), span_b, base_r2)
+
+    for i in range(n - 1):
+        xi, yi = pivots[i]
+        for j in range(i + 1, n):
+            xj, yj = pivots[j]
+            dx = xj - xi
+            if dx < min_span:
+                continue
+            s = (yj - yi) / dx
+            b = yi - s * xi
+
+            envelope_ok = True
+            if line_type == "upper":
+                for px, py in pivots:
+                    if px < close_end and py > (s * px + b + wick_tol):
+                        envelope_ok = False
+                        break
+                if envelope_ok:
+                    for k in range(close_end):
+                        if window_closes[k] > (s * k + b + tol):
+                            envelope_ok = False
+                            break
+            else:
+                for px, py in pivots:
+                    if py < (s * px + b - wick_tol):
+                        envelope_ok = False
+                        break
+                if envelope_ok:
+                    for k, c in enumerate(window_closes):
+                        if c < (s * k + b - tol):
+                            envelope_ok = False
+                            break
+
+            if not envelope_ok:
+                continue
+
+            raw_touches = touches_on_line(pivots, s, b, tol)
+            if len(raw_touches) < 2:
+                continue
+
+            r_s, r_b, r_r2, r_valid = fit_line_through_pivots(
+                raw_touches, window_closes=check_closes, tolerance=tol, line_type=check_type
+            )
+            if not r_valid or r_r2 < min_r2:
+                continue
+
+            if line_type == "upper":
+                if any(window_closes[k] > (r_s * k + r_b + tol) for k in range(close_end)):
+                    continue
+                if any(px < close_end and py > (r_s * px + r_b + wick_tol) for px, py in pivots):
+                    continue
+            else:
+                if any(py < (r_s * px + r_b - wick_tol) for px, py in pivots):
+                    continue
+
+            refit_touches = touches_on_line(pivots, r_s, r_b, tol)
+            if len(refit_touches) < 2:
+                continue
+
+            span = refit_touches[-1][0] - refit_touches[0][0]
+            if span < min_span:
+                continue
+
+            score = (len(refit_touches), span, r_r2)
+            if score > best_score:
+                best_score = score
+                best_fit = (r_s, r_b, r_r2, r_valid, refit_touches)
+
+    return best_fit
+
+
 def compute_tolerance(price: float, atr_val: float) -> float:
     """
     Calculates tolerance:
