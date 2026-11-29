@@ -366,3 +366,76 @@ def resample_to_weekly(daily_candles: list) -> list:
         ])
 
     return weekly_candles
+
+
+def resample_to_monthly(candles: list) -> list:
+    """
+    Fast pure-Python monthly resampler aggregating daily or weekly candles by YYYY-MM.
+    Zero pandas dependency, preserving strict chronological order and no look-ahead.
+    Returns list of monthly candles: [[date_str, open, high, low, close, volume], ...]
+    """
+    if not candles or len(candles) < 10:
+        return []
+
+    n = len(candles)
+    sorted_candles = candles
+    for i in range(1, n):
+        if str(candles[i][0])[:10] < str(candles[i - 1][0])[:10]:
+            sorted_candles = sorted(candles, key=lambda r: str(r[0])[:10])
+            break
+
+    monthly_candles = []
+    cur_ym = ""
+    m_date = ""
+    m_o = 0.0
+    m_h = 0.0
+    m_l = 0.0
+    m_c = 0.0
+    m_v = 0
+
+    for row in sorted_candles:
+        d_str = str(row[0])[:10]
+        ym = d_str[:7]
+        o = float(row[1])
+        h = float(row[2])
+        l = float(row[3])
+        c = float(row[4])
+        v = int(row[5])
+
+        if ym != cur_ym:
+            if cur_ym:
+                monthly_candles.append([
+                    m_date,
+                    round(m_o, 2),
+                    round(m_h, 2),
+                    round(m_l, 2),
+                    round(m_c, 2),
+                    m_v,
+                ])
+            cur_ym = ym
+            m_date = d_str
+            m_o = o
+            m_h = h
+            m_l = l
+            m_c = c
+            m_v = v
+        else:
+            if h > m_h:
+                m_h = h
+            if l < m_l:
+                m_l = l
+            m_c = c
+            m_v += v
+            m_date = d_str
+
+    if cur_ym:
+        monthly_candles.append([
+            m_date,
+            round(m_o, 2),
+            round(m_h, 2),
+            round(m_l, 2),
+            round(m_c, 2),
+            m_v,
+        ])
+
+    return monthly_candles

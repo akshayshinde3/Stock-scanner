@@ -145,3 +145,73 @@ FLAG_WEEKLY_POLE_MIN_BARS = 2
 FLAG_WEEKLY_POLE_MAX_BARS = 8
 FLAG_WEEKLY_FLAG_MIN_BARS = 3
 FLAG_WEEKLY_FLAG_MAX_BARS = 10
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 6. LIQUIDITY SCANNER CONSTANTS (Bullish Swing Liquidity + FVG Strategy)
+# ═══════════════════════════════════════════════════════════════════════════
+# Indian Stock Universe & Liquidity Filter (Scanner-Specific)
+LIQ_MIN_PRICE = 50.0                        # ₹50 minimum close price
+LIQ_MIN_AVG_TRADED_VALUE_20D = 100_000_000.0  # ₹10 Crore (20-day avg traded value)
+LIQ_CONSISTENT_VOL_WINDOW = 20
+LIQ_MIN_ACTIVE_VOL_DAYS = 18                # >= 18 of last 20 days with volume > 0
+LIQ_MIN_CONSISTENT_VOL_DAYS = 14            # >= 14 of last 20 days >= 15% of 20D avg volume
+LIQ_VOL_CONSISTENCY_RATIO = 0.15
+LIQ_MAX_ZERO_RANGE_DAYS = 4                 # Exclude frozen/illiquid circuit stocks
+LIQ_MIN_DAILY_BARS = 90
+LIQ_MIN_WEEKLY_BARS = 24
+LIQ_EXCLUDE_INCOMPLETE_BAR = False          # Set True to drop active intraday daily bar before 15:30 IST
+
+# Liquidity Pool Identification (Pivots & Equal Highs/Lows)
+LIQ_LTF_PIVOT_WINDOW = 2
+LIQ_LTF_MAJOR_PIVOT_WINDOW = 4
+LIQ_HTF_PIVOT_WINDOW = 2
+LIQ_PIVOT_MIN_SEPARATION = 3
+LIQ_LEVEL_LOOKBACK_LTF = 120
+LIQ_LEVEL_LOOKBACK_HTF = 52
+LIQ_EQ_TOL_PCT = 0.005                      # 0.50% Equal High/Low clustering band
+LIQ_EQ_TOL_ATR_MULT = 0.35
+LIQ_EQ_MIN_BAR_GAP = 4
+LIQ_EQ_MAX_BAR_GAP = 80
+
+# Liquidity Sweep / Grab & Reclaim
+LIQ_SWEEP_LOOKBACK_BARS = 18
+LIQ_SWEEP_MIN_PENETRATION_PCT = 0.001       # Minimum penetration below SSL (0.1%)
+LIQ_SWEEP_MIN_PENETRATION_ATR = 0.05
+LIQ_SWEEP_MAX_DEPTH_PCT = 0.055             # Max depth below SSL (avoid structural crashes)
+LIQ_SWEEP_MAX_DEPTH_ATR = 2.5
+LIQ_RECLAIM_MAX_BARS = 3                    # Must reclaim above swept SSL within 3 bars
+LIQ_APPROACH_BAND_PCT = 0.025               # Within +2.5% above SSL for Approaching Liquidity
+LIQ_IDENTIFIED_BAND_PCT = 0.045             # Within +4.5% above SSL for Liquidity Identified
+
+# Descending Trendline Liquidity
+LIQ_TL_MIN_TOUCHES = 2
+LIQ_TL_MIN_SPAN_BARS = 8
+LIQ_TL_SLOPE_NORM_MIN = -0.009              # -0.90% per bar
+LIQ_TL_SLOPE_NORM_MAX = -0.0003             # -0.03% per bar (strictly descending)
+LIQ_TL_MIN_R2 = 0.65
+LIQ_TL_NEAR_PCT = 0.025
+
+# Bullish Displacement, MSS & Fair Value Gap (FVG)
+LIQ_DISP_MIN_BODY_RATIO = 0.50              # Candle body >= 50% of total range
+LIQ_DISP_MIN_RANGE_ATR = 1.05               # Single-bar range >= 1.05 * ATR (or 2-bar >= 1.5 * ATR)
+LIQ_FVG_MIN_GAP_PCT = 0.001                 # Minimum FVG width >= max(0.1% price, 0.05 * ATR)
+LIQ_FVG_MIN_GAP_ATR = 0.05
+LIQ_FVG_MAX_AGE_BARS = 20
+LIQ_REACTION_LOOKBACK_BARS = 2
+LIQ_MAX_CHASE_PCT = 0.035                   # Confirmed entry not > 3.5% above FVG upper bound
+
+# Entry, Stop Loss, Target & R:R
+LIQ_STOP_BUFFER_PCT = 0.0025                # 0.25% buffer below sweep low
+LIQ_STOP_BUFFER_ATR_MULT = 0.25             # or 0.25 * ATR
+LIQ_MIN_RR = 2.0                            # Minimum Risk:Reward for Confirmed BUY
+LIQ_PRESETUP_MIN_RR = 1.5                   # Minimum upside R:R room for Pre-Setup BUY
+
+# Signal Management
+LIQ_MAX_SETUP_AGE_BARS = 25                 # Expire unconfirmed setups older than 25 LTF bars
+LIQ_MAX_HISTORY_RECORDS = 500
+
+# Realistic NSE Equity Delivery Backtest Friction
+LIQ_BACKTEST_BROKERAGE_PCT = 0.0003         # 0.03% brokerage per side
+LIQ_BACKTEST_BUY_TAX_PCT = 0.00115          # 0.10% STT + 0.015% stamp/exchange/SEBI/GST
+LIQ_BACKTEST_SELL_TAX_PCT = 0.00110         # 0.10% STT + 0.010% exchange/SEBI/GST
+LIQ_BACKTEST_SLIPPAGE_PCT = 0.0010          # 0.10% execution slippage per side

@@ -34,6 +34,12 @@ from flask import Flask, jsonify, request, render_template, Response, session, r
 
 import strategies
 from patterns.geometry import resample_to_weekly
+from patterns.config import (
+    LIQ_MIN_AVG_TRADED_VALUE_20D,
+    LIQ_MIN_PRICE,
+    LIQ_MIN_RR,
+)
+from patterns.liquidity_signals import LiquiditySignalManager
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Flask Application Setup & Security Configuration
@@ -193,6 +199,8 @@ PERSISTENT_DIR = "/data" if os.path.isdir("/data") else DATA_DIR
 CACHE_GZ_FILE = os.path.join(PERSISTENT_DIR, "candle_cache.json.gz")
 FALLBACK_GZ_FILE = os.path.join(DATA_DIR, "candle_cache.json.gz")
 CACHE_JSON_FILE = os.path.join(PERSISTENT_DIR, "eod_cache.json")
+LIQUIDITY_SIGNALS_FILE = os.path.join(PERSISTENT_DIR, "liquidity_signals.json")
+_liquidity_signal_manager = LiquiditySignalManager(storage_path=LIQUIDITY_SIGNALS_FILE, persist=True)
 
 SYMBOL_MAP = {
     "TATAMOTORS": "TMPV",
@@ -601,6 +609,7 @@ def api_cache_status():
 _SCAN_44MA_CACHE: Dict[str, dict] = {}
 _SCAN_TRIANGLES_CACHE: Dict[str, dict] = {}
 _SCAN_POLEFLAG_CACHE: Dict[str, dict] = {}
+_SCAN_LIQUIDITY_CACHE: Dict[str, dict] = {}
 _LAST_SCAN_TIME: Dict[str, float] = {}
 _CHART_CACHE: Dict[str, dict] = {}
 _compute_locks: Dict[str, threading.Lock] = {}
@@ -630,6 +639,7 @@ def clear_scan_caches():
     _SCAN_44MA_CACHE.clear()
     _SCAN_TRIANGLES_CACHE.clear()
     _SCAN_POLEFLAG_CACHE.clear()
+    _SCAN_LIQUIDITY_CACHE.clear()
     _LAST_SCAN_TIME.clear()
     _CHART_CACHE.clear()
 
@@ -919,6 +929,110 @@ def run_scan_pole_and_flag(
         return payload
 
 
+def run_scan_liquidity(
+    index_param: str = "nifty500",
+    tf: str = "daily",
+    min_price: float = LIQ_MIN_PRICE,
+    min_avg_tv: float = LIQ_MIN_AVG_TRADED_VALUE_20D,
+    min_rr: float = LIQ_MIN_RR,
+    force_refresh: bool = False,
+) -> dict:
+    tf_norm = "weekly" if tf == "weekly" else "daily"
+    cache_key = f"{index_param}_{tf_norm}_{min_price}_{min_avg_tv}_{min_rr}"
+    if not force_refresh:
+        cached = _get_cached_scan(_SCAN_LIQUIDITY_CACHE, cache_key, f"liquidity_{cache_key}")
+        if cached is not None:
+            return cached
+
+    with _get_compute_lock(f"liquidity_{cache_key}"):
+        if not force_refresh:
+            cached = _get_cached_scan(_SCAN_LIQUIDITY_CACHE, cache_key, f"liquidity_{cache_key}")
+            if cached is not None:
+                return cached
+
+        universe = get_universe(index_param)
+        ensure_universe_cached(universe, force_refresh=force_refresh)
+
+        confirmed_buys = []
+        pre_setups = []
+        all_setups = []
+        candle_map: Dict[str, list] = {}
+        is_weekly = (tf_norm == "weekly")
+
+        for sym in universe:
+            d_candles, w_candles = get_cached_candles(sym, fetch_if_missing=False)
+            candles = w_candles if is_weekly else d_candles
+            if not candles:
+                continue
+            candle_map[sym] = candles
+            htf_c = None if is_weekly else w_candles
+            setup = strategies.detect_liquidity_setup(
+                symbol=sym,
+                company=get_company_name(sym),
+                candles=candles,
+                htf_candles=htf_c,
+                timeframe=tf_norm,
+                daily_candles_for_filter=d_candles,
+                min_price=min_price,
+                min_avg_traded_value=min_avg_tv,
+                min_rr=min_rr,
+            )
+            if not setup:
+                continue
+            all_setups.append(setup)
+            if setup["stage"] == "CONFIRMED BUY":
+                confirmed_buys.append(setup)
+            else:
+                pre_setups.append(setup)
+
+        lifecycle = _liquidity_signal_manager.reconcile_scan(
+            timeframe=tf_norm,
+            detected_setups=all_setups,
+            candle_map=candle_map,
+            scanned_symbols=set(universe),
+        )
+        snapshot = _liquidity_signal_manager.get_snapshot(timeframe=tf_norm, limit=40)
+
+        pre_rank = {
+            "Bullish Setup Developing": 0,
+            "Liquidity Swept – Awaiting Confirmation": 1,
+            "Potential Liquidity Sweep": 2,
+            "Approaching Liquidity": 3,
+            "Liquidity Identified": 4,
+        }
+        confirmed_buys.sort(key=lambda x: (-x["confidence"], -x["rr_ratio"], x["abs_distance"]))
+        pre_setups.sort(key=lambda x: (pre_rank.get(x["status"], 9), -x["confidence"], x["abs_distance"]))
+
+        now_ist = get_current_ist_time()
+        payload = {
+            "last_updated": now_ist.strftime("%d-%b-%Y %I:%M %p IST"),
+            "timeframe": tf_norm.capitalize(),
+            "total_scanned": len(universe),
+            "filters": {
+                "min_price": min_price,
+                "min_avg_traded_value_cr": round(min_avg_tv / 1e7, 2),
+                "min_rr": min_rr,
+            },
+            "confirmed_buys": confirmed_buys,
+            "pre_setups": pre_setups,
+            "new_alerts": lifecycle["new_alerts"],
+            "alerts": snapshot["alerts"],
+            "signal_history": snapshot["history"],
+            "counts": {
+                "confirmed": len(confirmed_buys),
+                "pre_setup": len(pre_setups),
+                "total": len(confirmed_buys) + len(pre_setups),
+                "promoted": sum(1 for x in confirmed_buys if x.get("promoted_from_presetup")),
+                "alerts": len(snapshot["alerts"]),
+                "history": len(snapshot["history"]),
+            },
+        }
+
+        _SCAN_LIQUIDITY_CACHE[cache_key] = payload
+        _LAST_SCAN_TIME[f"liquidity_{cache_key}"] = time.time()
+        return payload
+
+
 def warm_all_scanners():
     """
     Pre-computes and caches all strategy scans in the background.
@@ -928,8 +1042,10 @@ def warm_all_scanners():
         run_scan_triangles("nifty500", "daily")
         run_scan_44ma("nifty500")
         run_scan_pole_and_flag("nifty500", "daily")
+        run_scan_liquidity("nifty500", "daily")
         run_scan_triangles("nifty500", "weekly")
         run_scan_pole_and_flag("nifty500", "weekly")
+        run_scan_liquidity("nifty500", "weekly")
         print("All strategy scans pre-computed and cached in memory!")
     except Exception as e:
         print(f"Background pre-scan error: {e}")
@@ -996,6 +1112,38 @@ def api_scanner_pole_and_flag():
     return jsonify(res)
 
 
+@app.route("/api/scanner/liquidity")
+def api_scanner_liquidity():
+    index_param = request.args.get("index", "nifty500").lower()
+    tf = request.args.get("timeframe", "daily").lower()
+    force_refresh = request.args.get("refresh") == "1"
+    try:
+        min_price = float(request.args.get("min_price", LIQ_MIN_PRICE))
+    except ValueError:
+        min_price = LIQ_MIN_PRICE
+    try:
+        min_avg_tv_cr = float(request.args.get("min_avg_tv_cr", LIQ_MIN_AVG_TRADED_VALUE_20D / 1e7))
+    except ValueError:
+        min_avg_tv_cr = LIQ_MIN_AVG_TRADED_VALUE_20D / 1e7
+    try:
+        min_rr = float(request.args.get("min_rr", LIQ_MIN_RR))
+    except ValueError:
+        min_rr = LIQ_MIN_RR
+
+    if force_refresh:
+        clear_scan_caches()
+
+    res = run_scan_liquidity(
+        index_param=index_param,
+        tf=tf,
+        min_price=min_price,
+        min_avg_tv=min_avg_tv_cr * 1e7,
+        min_rr=min_rr,
+        force_refresh=force_refresh,
+    )
+    return jsonify(res)
+
+
 @app.route("/api/debug/<symbol>")
 def api_debug_symbol(symbol: str):
     sym = symbol.upper()
@@ -1009,7 +1157,15 @@ def api_debug_symbol(symbol: str):
         return jsonify({"error": f"Candle data not available for symbol {sym}"}), 404
 
     comp_name = get_company_name(sym)
-    diag = strategies.get_strategy_debug(sym, comp_name, candles, strategy=strategy, timeframe=tf)
+    diag = strategies.get_strategy_debug(
+        sym,
+        comp_name,
+        candles,
+        strategy=strategy,
+        timeframe=tf,
+        daily_candles=d_candles,
+        weekly_candles=w_candles,
+    )
     return jsonify({
         "symbol": sym,
         "company": comp_name,
@@ -1098,12 +1254,18 @@ def api_chart(symbol: str):
     asc = None
     symm = None
     poleflag = None
+    liq = None
 
     tri_cached = _SCAN_TRIANGLES_CACHE.get(f"nifty500_{tf}") or next(
         (v for k, v in _SCAN_TRIANGLES_CACHE.items() if k.endswith(f"_{tf}")), None
     )
     flag_cached = _SCAN_POLEFLAG_CACHE.get(f"nifty500_{tf}") or next(
         (v for k, v in _SCAN_POLEFLAG_CACHE.items() if k.endswith(f"_{tf}")), None
+    )
+    liq_cached = _SCAN_LIQUIDITY_CACHE.get(
+        f"nifty500_{tf}_{LIQ_MIN_PRICE}_{LIQ_MIN_AVG_TRADED_VALUE_20D}_{LIQ_MIN_RR}"
+    ) or next(
+        (v for k, v in _SCAN_LIQUIDITY_CACHE.items() if f"_{tf}_" in k), None
     )
 
     if strategy in ("ascending", "asc"):
@@ -1118,12 +1280,27 @@ def api_chart(symbol: str):
         poleflag = _find_cached_pattern(flag_cached, "results", sym)
         if poleflag is None:
             poleflag = strategies.detect_pole_and_flag(sym, comp_name, candles, timeframe=tf)
+    elif strategy in ("liquidity", "liq", "liquidity_scanner"):
+        liq = _find_cached_pattern(liq_cached, "confirmed_buys", sym) or _find_cached_pattern(liq_cached, "pre_setups", sym)
+        if liq is None:
+            htf_c = None if tf == "weekly" else w_candles
+            liq = strategies.detect_liquidity_setup(
+                sym, comp_name, candles, htf_candles=htf_c, timeframe=tf, daily_candles_for_filter=d_candles
+            )
     elif strategy in ("44ma", "ma44"):
         pass
     else:
         asc = _find_cached_pattern(tri_cached, "ascending", sym) or strategies.detect_ascending_triangle(sym, comp_name, candles, timeframe=tf)
         symm = _find_cached_pattern(tri_cached, "symmetrical", sym) or strategies.detect_symmetrical_triangle(sym, comp_name, candles, timeframe=tf)
         poleflag = _find_cached_pattern(flag_cached, "results", sym) or strategies.detect_pole_and_flag(sym, comp_name, candles, timeframe=tf)
+        htf_c = None if tf == "weekly" else w_candles
+        liq = (
+            _find_cached_pattern(liq_cached, "confirmed_buys", sym)
+            or _find_cached_pattern(liq_cached, "pre_setups", sym)
+            or strategies.detect_liquidity_setup(
+                sym, comp_name, candles, htf_candles=htf_c, timeframe=tf, daily_candles_for_filter=d_candles
+            )
+        )
 
     payload = {
         "symbol": sym,
@@ -1140,6 +1317,7 @@ def api_chart(symbol: str):
         "ascending_pattern": asc,
         "symmetrical_pattern": symm,
         "pole_and_flag_pattern": poleflag,
+        "liquidity_pattern": liq,
     }
 
     if len(_CHART_CACHE) >= 150:
@@ -1158,6 +1336,33 @@ def api_export_csv():
 
     output = io.StringIO()
     writer = csv.writer(output)
+
+    # Liquidity Scanner export
+    if "liquidity" in tab:
+        is_weekly = "weekly" in tab
+        tf_str = "weekly" if is_weekly else "daily"
+        liq_res = run_scan_liquidity(index_param=index_param, tf=tf_str)
+        writer.writerow([
+            "Symbol", "Company", "Stage", "Status", "Timeframe", "CMP",
+            "Liquidity Type", "Liquidity Level", "FVG Zone", "FVG Status",
+            "Entry Price", "Stop Loss", "Target (BSL)", "R:R", "Confidence",
+            "HTF Context", "Signal Date",
+        ])
+        for row in liq_res.get("confirmed_buys", []) + liq_res.get("pre_setups", []):
+            fvg_str = (
+                f"{row['fvg_low']} - {row['fvg_high']}"
+                if row.get("fvg_low") is not None and row.get("fvg_high") is not None
+                else "—"
+            )
+            writer.writerow([
+                row["symbol"], row["company"], row["stage"], row["status"], row["timeframe"],
+                row["cmp"], row.get("liquidity_type", ""), row.get("liquidity_level", ""),
+                fvg_str, row.get("fvg_status", ""), row["buy_price"], row["stop_loss"],
+                row["target"], row["risk_reward"], f"{row['confidence']}%",
+                row.get("htf_context", ""), row.get("breakout_date") or row.get("pattern_end_date", ""),
+            ])
+        filename = f"Liquidity_{tab}_{index_param}_{dt.date.today().strftime('%Y%m%d')}.csv"
+        return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename={filename}"})
 
     # Pole and Flag export
     if "pole" in tab or "flag" in tab:

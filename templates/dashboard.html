@@ -598,6 +598,10 @@
           <span>44 MA</span>
           <span id="badge-main-ma44" class="tv-nav-count">0</span>
         </button>
+        <button data-section="liquidity" class="tv-nav-btn">
+          <span>Liquidity Scanner</span>
+          <span id="badge-main-liq" class="tv-nav-count">0</span>
+        </button>
       </nav>
 
       <!-- Right: Universe, Actions & Logout -->
@@ -691,8 +695,8 @@
       <div style="padding:0.75rem 1rem;border-bottom:1px solid var(--tv-border);display:flex;align-items:center;justify-content:space-between;background:var(--tv-surface);" id="watchlistHeader">
         <div class="flex items-center gap-2">
           <span style="width:8px;height:8px;border-radius:9999px;background:var(--tv-orange);display:inline-block;"></span>
-          <span style="font-size:0.875rem;font-weight:700;color:var(--tv-ink);">Forming Watchlist</span>
-          <span style="font-size:0.75rem;color:var(--tv-muted);">Coiling near breakout trigger</span>
+          <span id="watchlistTitle" style="font-size:0.875rem;font-weight:700;color:var(--tv-ink);">Forming Watchlist</span>
+          <span id="watchlistSubtitle" style="font-size:0.75rem;color:var(--tv-muted);">Coiling near breakout trigger</span>
           <span id="watchlistCountBadge" class="font-mono" style="padding:1px 8px;border-radius:9999px;font-size:0.6875rem;font-weight:700;background:var(--tv-orange-soft);color:#b45309;">0</span>
         </div>
         <button id="btnToggleWatchlist" onclick="toggleWatchlistSection()" class="tv-btn tv-btn-soft">
@@ -804,6 +808,7 @@
             <option value="symmetrical">Symmetrical Triangle</option>
             <option value="pole_and_flag">Pole &amp; Flag</option>
             <option value="44ma">44 MA Scanner</option>
+            <option value="liquidity">Liquidity Scanner</option>
           </select>
           <button id="btnRunDebug" class="tv-btn tv-btn-primary" style="padding:0.525rem 1rem;">
             Diagnose
@@ -836,6 +841,8 @@
 
       let ma44RisingFilter = true;
       let ma44GreenFilter = false;
+      let liqStatusFilter = "all";
+      let liqFvgFilter = "all";
       let isCacheWarming = false;
       let totalScannedCount = 0;
 
@@ -843,7 +850,11 @@
         ascending: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         symmetrical: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         pole_and_flag: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
-        ma44: { both: [], daily: [], weekly: [] }
+        ma44: { both: [], daily: [], weekly: [] },
+        liquidity: {
+          daily: { confirmed: [], forming: [], alerts: [], history: [], filters: {} },
+          weekly: { confirmed: [], forming: [], alerts: [], history: [], filters: {} }
+        }
       };
 
       let searchQuery = "";
@@ -924,6 +935,8 @@
           store.pole_and_flag.daily.confirmed.length + store.pole_and_flag.weekly.confirmed.length;
         document.getElementById("badge-main-ma44").textContent =
           store.ma44.both.length + store.ma44.daily.length + store.ma44.weekly.length;
+        document.getElementById("badge-main-liq").textContent =
+          store.liquidity.daily.confirmed.length + store.liquidity.weekly.confirmed.length;
       }
 
       let cacheCheckTimer = null;
@@ -1045,6 +1058,18 @@
               loadedKeys.add(`ma44_both_${currentIndex}_${ma44RisingFilter}_${ma44GreenFilter}`);
               if (res.last_updated && updateText) updateText.textContent = res.last_updated;
             }
+          } else if (activeSection === "liquidity") {
+            const res = await fetch(`/api/scanner/liquidity?index=${currentIndex}&timeframe=${tf}${refreshParam}`).then(r => r.json());
+            if (res) {
+              store.liquidity[tf].confirmed = res.confirmed_buys || [];
+              store.liquidity[tf].forming = res.pre_setups || [];
+              store.liquidity[tf].alerts = res.alerts || [];
+              store.liquidity[tf].history = res.signal_history || [];
+              store.liquidity[tf].filters = res.filters || {};
+              totalScannedCount = res.total_scanned || totalScannedCount;
+              loadedKeys.add(cacheKey);
+              if (res.last_updated && updateText) updateText.textContent = res.last_updated;
+            }
           }
 
           updateMainBadges();
@@ -1081,8 +1106,10 @@
         const jobs = [
           { key: `ma44_daily_${suffix}`, url: `/api/scanner/44ma?index=${currentIndex}&rising_only=${ma44RisingFilter ? '1' : '0'}&green_only=${ma44GreenFilter ? '1' : '0'}`, type: "ma44" },
           { key: `pole_and_flag_daily_${suffix}`, url: `/api/scanner/pole_and_flag?index=${currentIndex}&timeframe=daily`, type: "flag", tf: "daily" },
+          { key: `liquidity_daily_${suffix}`, url: `/api/scanner/liquidity?index=${currentIndex}&timeframe=daily`, type: "liq", tf: "daily" },
           { key: `ascending_weekly_${suffix}`, url: `/api/scanner/triangles?index=${currentIndex}&timeframe=weekly`, type: "tri", tf: "weekly" },
           { key: `pole_and_flag_weekly_${suffix}`, url: `/api/scanner/pole_and_flag?index=${currentIndex}&timeframe=weekly`, type: "flag", tf: "weekly" },
+          { key: `liquidity_weekly_${suffix}`, url: `/api/scanner/liquidity?index=${currentIndex}&timeframe=weekly`, type: "liq", tf: "weekly" },
           { key: `ascending_daily_${suffix}`, url: `/api/scanner/triangles?index=${currentIndex}&timeframe=daily`, type: "tri", tf: "daily" },
         ];
 
@@ -1110,6 +1137,13 @@
               loadedKeys.add(`ma44_daily_${suffix}`);
               loadedKeys.add(`ma44_weekly_${suffix}`);
               loadedKeys.add(`ma44_both_${suffix}`);
+            } else if (job.type === "liq") {
+              store.liquidity[job.tf].confirmed = res.confirmed_buys || [];
+              store.liquidity[job.tf].forming = res.pre_setups || [];
+              store.liquidity[job.tf].alerts = res.alerts || [];
+              store.liquidity[job.tf].history = res.signal_history || [];
+              store.liquidity[job.tf].filters = res.filters || {};
+              loadedKeys.add(job.key);
             }
             updateMainBadges();
             if ((activeSection === "ascending" || activeSection === "symmetrical") && job.type === "tri" && activeTimeframe === job.tf) {
@@ -1117,6 +1151,8 @@
             } else if (activeSection === "pole_and_flag" && job.type === "flag" && activeTimeframe === job.tf) {
               scheduleRenderView();
             } else if (activeSection === "ma44" && job.type === "ma44") {
+              scheduleRenderView();
+            } else if (activeSection === "liquidity" && job.type === "liq" && activeTimeframe === job.tf) {
               scheduleRenderView();
             }
           } catch (e) {}
@@ -1183,6 +1219,42 @@
         const secData = store[activeSection];
         const tf = (activeTimeframe === "weekly") ? "weekly" : "daily";
         const formingList = secData[tf].forming;
+
+        if (activeSection === "liquidity") {
+          const alCount = (secData[tf].alerts || []).length;
+          container.innerHTML = `
+            <div class="tv-seg-control">
+              ${mkBtn('Daily (' + secData.daily.confirmed.length + ')', 'daily', tf === 'daily')}
+              ${mkBtn('Weekly (' + secData.weekly.confirmed.length + ')', 'weekly', tf === 'weekly')}
+            </div>
+            <button onclick="toggleWatchlistSection()" class="tv-btn tv-btn-soft" style="font-size:0.75rem;">
+              <span style="width:7px;height:7px;border-radius:9999px;background:var(--tv-orange);display:inline-block;"></span>
+              <span>PRE-SETUP BUY (${formingList.length})</span>
+            </button>
+            <label class="tv-select-pill">
+              <span style="color:var(--tv-muted);">Pre-Setup:</span>
+              <select onchange="setLiqFilter('status', this.value)" aria-label="Filter pre-setup status">
+                <option value="all" ${liqStatusFilter === 'all' ? 'selected' : ''}>All Stages</option>
+                <option value="Bullish Setup Developing" ${liqStatusFilter === 'Bullish Setup Developing' ? 'selected' : ''}>Setup Developing</option>
+                <option value="Liquidity Swept – Awaiting Confirmation" ${liqStatusFilter === 'Liquidity Swept – Awaiting Confirmation' ? 'selected' : ''}>Swept – Awaiting</option>
+                <option value="Potential Liquidity Sweep" ${liqStatusFilter === 'Potential Liquidity Sweep' ? 'selected' : ''}>Potential Sweep</option>
+                <option value="Approaching Liquidity" ${liqStatusFilter === 'Approaching Liquidity' ? 'selected' : ''}>Approaching</option>
+                <option value="Liquidity Identified" ${liqStatusFilter === 'Liquidity Identified' ? 'selected' : ''}>Identified</option>
+              </select>
+            </label>
+            <label class="tv-select-pill">
+              <span style="color:var(--tv-muted);">FVG:</span>
+              <select onchange="setLiqFilter('fvg', this.value)" aria-label="Filter FVG status">
+                <option value="all" ${liqFvgFilter === 'all' ? 'selected' : ''}>All FVGs</option>
+                <option value="Fresh" ${liqFvgFilter === 'Fresh' ? 'selected' : ''}>Fresh</option>
+                <option value="Partially Filled" ${liqFvgFilter === 'Partially Filled' ? 'selected' : ''}>Partially Filled</option>
+                <option value="Fully Filled" ${liqFvgFilter === 'Fully Filled' ? 'selected' : ''}>Fully Filled</option>
+              </select>
+            </label>
+            ${alCount > 0 ? `<span class="tv-ticker-pill" style="background:var(--tv-blue-soft);color:var(--tv-blue);">${alCount} Alerts Tracked</span>` : ''}
+          `;
+          return;
+        }
 
         container.innerHTML = `
           <div class="tv-seg-control">
@@ -1321,6 +1393,105 @@
           return;
         }
 
+        if (mode === "liquidity") {
+          const { confirmedList, formingList, alertsList, historyList, tf } = dataCtx;
+          const confCount = confirmedList.length;
+          const sweepDevCount = formingList.filter(x =>
+            x.status === "Bullish Setup Developing" ||
+            x.status === "Liquidity Swept – Awaiting Confirmation" ||
+            x.status === "Potential Liquidity Sweep"
+          ).length;
+          const watchCount = formingList.length - sweepDevCount;
+          const totalAll = confCount + sweepDevCount + watchCount || 1;
+
+          const pctConf = ((confCount / totalAll) * 100).toFixed(1);
+          const pctSweep = ((sweepDevCount / totalAll) * 100).toFixed(1);
+          const pctWatch = ((watchCount / totalAll) * 100).toFixed(1);
+
+          const byConf = [...confirmedList].sort((a, b) => (b.confidence || 0) - (a.confidence || 0));
+          const byRR = [...confirmedList, ...formingList].sort((a, b) => (b.rr_ratio || 0) - (a.rr_ratio || 0));
+          const topPick = byConf[0] || formingList[0];
+
+          col1.innerHTML = `
+            ${renderMiniSpark(topPick, true, topPick ? `${topPick.symbol} • Liquidity Lead` : 'Liquidity Scanner')}
+            <div class="tv-col-heading"><span>Liquidity pipeline</span><span class="tv-col-heading-sub">${(historyList || []).length} history</span></div>
+            <div class="tv-legend-row">
+              <div>
+                <div class="tv-legend-label"><span class="tv-legend-dot" style="background:var(--tv-green);"></span>Confirmed BUY</div>
+                <div class="tv-legend-val">${pctConf}%</div>
+              </div>
+              <div>
+                <div class="tv-legend-label"><span class="tv-legend-dot" style="background:var(--tv-blue);"></span>Sweeps</div>
+                <div class="tv-legend-val">${pctSweep}%</div>
+              </div>
+              <div>
+                <div class="tv-legend-label"><span class="tv-legend-dot" style="background:var(--tv-orange);"></span>Watchlist</div>
+                <div class="tv-legend-val">${pctWatch}%</div>
+              </div>
+            </div>
+            <div class="tv-seg-bar">
+              <div class="tv-seg-part" style="width:${pctConf}%;background:var(--tv-green);"></div>
+              <div class="tv-seg-part" style="width:${pctSweep}%;background:var(--tv-blue);"></div>
+              <div class="tv-seg-part" style="width:${pctWatch}%;background:var(--tv-orange);"></div>
+            </div>
+            ${byConf.slice(0, 2).map(it => renderTvRow(
+              it,
+              `<span style="color:var(--tv-green);">${it.risk_reward} &bull; ${it.fvg_status || 'FVG'}</span>`,
+              tf
+            )).join("") || `<div style="font-size:0.75rem;color:var(--tv-muted);padding:0.5rem 0;">${isCacheWarming ? 'Loading NSE data...' : 'No Confirmed BUY setups yet.'}</div>`}
+            <a class="tv-see-all" onclick="document.getElementById('tableHead').scrollIntoView({behavior:'smooth'})">See all confirmed (${confCount}) &rsaquo;</a>
+          `;
+
+          const col2List = confirmedList.length > 0 ? confirmedList.slice(0, 4) : formingList.slice(0, 4);
+          col2.innerHTML = `
+            ${renderMiniSpark(col2List[0], true, col2List[0] ? `${col2List[0].symbol} • ${col2List[0].stage}` : 'Active Liquidity')}
+            <div class="tv-col-heading"><span>${confirmedList.length > 0 ? 'Confirmed BUY (FVG + MSS)' : 'Pre-Setup BUY Watch'} &rsaquo;</span><span class="tv-col-heading-sub">${tf.toUpperCase()}</span></div>
+            ${col2List.map(it => {
+              const upside = it.target && it.cmp ? (((it.target - it.cmp) / it.cmp) * 100).toFixed(1) : null;
+              return renderTvRow(
+                it,
+                upside != null ? `<span style="color:var(--tv-green);">+${upside}% BSL tgt</span>` : `<span style="color:var(--tv-muted);">${it.risk_reward}</span>`,
+                tf
+              );
+            }).join("") || `<div style="font-size:0.75rem;color:var(--tv-muted);padding:1rem 0;">No qualifying liquid NSE setups right now.</div>`}
+            <a class="tv-see-all" onclick="changeSort('rr_ratio')">Sort by Risk : Reward &rsaquo;</a>
+          `;
+
+          const col3List = byRR.slice(0, 3);
+          col3.innerHTML = `
+            ${renderMiniSpark(col3List[0] || topPick, true, `${totalScannedCount || 500} stocks • ${(alertsList || []).length} alerts`)}
+            <div class="tv-col-heading"><span>Best R:R Liquidity Pools &rsaquo;</span><span class="tv-col-heading-sub">₹50+ &bull; ₹10Cr+</span></div>
+            ${col3List.map(it => {
+              const rrNum = Math.min(8, Math.max(1, Number(it.rr_ratio || 2)));
+              const rewardShare = Math.round((rrNum / (rrNum + 1)) * 100);
+              const riskShare = 100 - rewardShare;
+              return `
+                <div class="tv-spread-row" onclick="openChartModal('${it.symbol}', '${tf}')">
+                  <div class="flex items-center justify-between gap-2">
+                    <div class="tv-item-left">
+                      <div class="tv-avatar" style="background:${getAvatarStyle(it.symbol).bg};color:${getAvatarStyle(it.symbol).fg};">${it.symbol.slice(0, 2)}</div>
+                      <div>
+                        <div class="tv-item-title">${it.symbol}</div>
+                        <div style="font-size:0.72rem;color:var(--tv-muted);">SSL &#8377;${fmt(it.liquidity_level)} &bull; BSL &#8377;${fmt(it.target)}</div>
+                      </div>
+                    </div>
+                    <div class="tv-item-right">
+                      <div class="tv-price-main">${it.risk_reward}</div>
+                      <div class="tv-chg-sub" style="color:${it.stage === 'CONFIRMED BUY' ? 'var(--tv-green)' : 'var(--tv-orange)'};">${it.fvg_status || it.status}</div>
+                    </div>
+                  </div>
+                  <div class="tv-split-bar">
+                    <div style="width:${rewardShare}%;background:var(--tv-blue);"></div>
+                    <div style="width:${riskShare}%;background:var(--tv-orange);"></div>
+                  </div>
+                </div>
+              `;
+            }).join("") || `<div style="font-size:0.75rem;color:var(--tv-muted);padding:1rem 0;">Run Why Rejected? to inspect any symbol.</div>`}
+            <a class="tv-see-all" onclick="document.getElementById('btnOpenDebugger').click()">Inspect any symbol &rsaquo;</a>
+          `;
+          return;
+        }
+
         // Pattern Modes (Ascending, Symmetrical, Pole & Flag)
         const { titleName, confirmedList, formingList, tf } = dataCtx;
         const boCount = confirmedList.filter(x => !(x.status || "").includes("Retest")).length;
@@ -1420,6 +1591,12 @@
         loadDataForCurrentView(false);
       };
 
+      window.setLiqFilter = function(kind, val) {
+        if (kind === "status") liqStatusFilter = val || "all";
+        if (kind === "fvg") liqFvgFilter = val || "all";
+        scheduleRenderView();
+      };
+
       window.toggleFilter = function(f) {
         if (f === "rising") ma44RisingFilter = !ma44RisingFilter;
         if (f === "green") ma44GreenFilter = !ma44GreenFilter;
@@ -1498,6 +1675,50 @@
           render44MaTable(list, myToken);
           return;
         }
+
+        const wlTitle = document.getElementById("watchlistTitle");
+        const wlSub = document.getElementById("watchlistSubtitle");
+        if (activeSection === "liquidity") {
+          if (wlTitle) wlTitle.textContent = "PRE-SETUP BUY Watchlist";
+          if (wlSub) wlSub.textContent = "Early liquidity sweeps, trendlines & FVG setups awaiting confirmation";
+
+          watchlistWrap.classList.remove("hidden");
+          const wlContent = document.getElementById("watchlistContent");
+          if (wlContent) wlContent.classList.toggle("hidden", !showWatchlist);
+
+          const tf = (activeTimeframe === "weekly") ? "weekly" : "daily";
+          const secData = store.liquidity[tf];
+          const applyLiqFilters = (arr) => arr.filter(item => {
+            if (liqFvgFilter !== "all" && item.fvg_status !== liqFvgFilter) return false;
+            return true;
+          });
+          const confirmedList = filterAndSort(applyLiqFilters(secData.confirmed || []));
+          let rawPre = applyLiqFilters(secData.forming || []);
+          if (liqStatusFilter !== "all") {
+            rawPre = rawPre.filter(item => item.status === liqStatusFilter);
+          }
+          const formingList = filterAndSort(rawPre);
+
+          countText.textContent = confirmedList.length;
+          document.getElementById("watchlistCountBadge").textContent = formingList.length;
+
+          renderOverviewColumns("liquidity", {
+            confirmedList,
+            formingList,
+            alertsList: secData.alerts || [],
+            historyList: secData.history || [],
+            tf
+          });
+          const htfDesc = tf === "weekly" ? "Monthly HTF" : "Weekly HTF";
+          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">Liquidity Scanner (${tf.toUpperCase()} &bull; ${htfDesc})</b> &bull; Price &ge; &#8377;50 &bull; 20D Val &ge; &#8377;10Cr &bull; Min 1:2.0 R:R`;
+
+          renderLiquidityTable(confirmedList, "tableHead", "tableBody", false, myToken);
+          renderLiquidityTable(formingList, "watchTableHead", "watchTableBody", true, myToken);
+          return;
+        }
+
+        if (wlTitle) wlTitle.textContent = "Forming Watchlist";
+        if (wlSub) wlSub.textContent = "Coiling near breakout trigger";
 
         watchlistWrap.classList.remove("hidden");
         const wlContent = document.getElementById("watchlistContent");
@@ -1604,6 +1825,126 @@
                 <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${statusBg};color:${statusColor};">${item.status}</span>
               </td>
               <td class="font-mono" style="text-align:center;color:var(--tv-muted);font-size:0.75rem;">${item.breakout_date || item.pattern_end_date || 'Recent'}</td>
+              <td style="text-align:center;">${generateAreaSparklineSvg(item.sparkline, isUp)}</td>
+              <td style="text-align:center;">
+                <button class="tv-btn-chart">Chart</button>
+              </td>
+            </tr>
+          `;
+        });
+        injectRowsSmoothly(tbody, rows, token);
+      }
+
+      function renderLiquidityTable(list, headId, bodyId, isWatchlist, token) {
+        const thead = document.getElementById(headId);
+        const tbody = document.getElementById(bodyId);
+
+        thead.innerHTML = `
+          <tr>
+            <th class="sortable" onclick="changeSort('symbol')">Symbol${sortArrow('symbol')}</th>
+            <th style="text-align:left;">Liquidity Level</th>
+            <th style="text-align:center;">FVG Zone &amp; Status</th>
+            <th class="sortable" style="text-align:right;" onclick="changeSort('cmp')">CMP${sortArrow('cmp')}</th>
+            <th style="text-align:right;">${isWatchlist ? 'Entry Zone' : 'Entry'}</th>
+            <th style="text-align:right;">Stop-Loss</th>
+            <th style="text-align:right;">Target (BSL)</th>
+            <th class="sortable" style="text-align:center;" onclick="changeSort('rr_ratio')">R:R${sortArrow('rr_ratio')}</th>
+            <th class="sortable" style="text-align:center;" onclick="changeSort('confidence')">Conf${sortArrow('confidence')}</th>
+            <th style="text-align:center;">Status</th>
+            <th style="text-align:center;">Trend (12B)</th>
+            <th style="text-align:center;">Action</th>
+          </tr>
+        `;
+
+        if (list.length === 0) {
+          let emptyMsg = isWatchlist
+            ? 'No PRE-SETUP BUY liquidity setups matching current filters.'
+            : 'No CONFIRMED BUY liquidity signals matching all 9 criteria.';
+          if (!isWatchlist) {
+            const tfKey = activeTimeframe === 'weekly' ? 'weekly' : 'daily';
+            const fCount = store.liquidity[tfKey] ? (store.liquidity[tfKey].forming || []).length : 0;
+            if (fCount > 0) emptyMsg = `No Confirmed BUY today — view ${fCount} Pre-Setup BUY candidate${fCount > 1 ? 's' : ''} in watchlist below.`;
+          }
+          if (isCacheWarming) emptyMsg = 'Downloading NSE market data in the background — setups will appear automatically.';
+          tbody.innerHTML = `<tr><td colspan="12" style="padding:2.5rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
+          return;
+        }
+
+        const tfArg = activeTimeframe === "weekly" ? "weekly" : "daily";
+        const rows = list.map(item => {
+          const isUp = (item.cmp >= (item.liquidity_level || 0));
+          const av = getAvatarStyle(item.symbol);
+
+          let statusColor = 'var(--tv-green)';
+          let statusBg = 'var(--tv-green-soft)';
+          if (isWatchlist) {
+            if (item.status === "Bullish Setup Developing") {
+              statusColor = '#1e53e5'; statusBg = 'var(--tv-blue-soft)';
+            } else if (item.status && item.status.includes("Swept")) {
+              statusColor = '#6d28d9'; statusBg = '#f3eefe';
+            } else {
+              statusColor = '#b45309'; statusBg = 'var(--tv-orange-soft)';
+            }
+          }
+
+          let fvgBadgeBg = 'var(--tv-pill)', fvgBadgeCol = 'var(--tv-muted)';
+          if (item.fvg_status === "Fresh") {
+            fvgBadgeBg = 'var(--tv-green-soft)'; fvgBadgeCol = 'var(--tv-green)';
+          } else if (item.fvg_status === "Partially Filled") {
+            fvgBadgeBg = 'var(--tv-blue-soft)'; fvgBadgeCol = 'var(--tv-blue)';
+          } else if (item.fvg_status === "Fully Filled") {
+            fvgBadgeBg = 'var(--tv-orange-soft)'; fvgBadgeCol = '#b45309';
+          }
+
+          const hasFvgRange = (item.fvg_low != null && item.fvg_high != null);
+          const fvgRangeHtml = hasFvgRange
+            ? `<div class="font-mono" style="font-size:0.72rem;font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.fvg_low)}–&#8377;${fmt(item.fvg_high)}</div>`
+            : `<div style="font-size:0.7rem;color:var(--tv-light-muted);">Pending FVG</div>`;
+
+          const entrySub = (item.entry_zone && item.entry_zone.low != null && item.entry_zone.high != null)
+            ? `<div style="font-size:0.65rem;color:var(--tv-muted);">Zone &#8377;${fmt(item.entry_zone.low)}–&#8377;${fmt(item.entry_zone.high)}</div>`
+            : '';
+
+          return `
+            <tr class="cursor-pointer" onclick="openChartModal('${item.symbol}', '${tfArg}')">
+              <td>
+                <div class="flex items-center gap-2">
+                  <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${item.symbol.slice(0, 2)}</div>
+                  <div>
+                    <div class="flex items-center gap-1" style="font-weight:700;color:var(--tv-ink);">
+                      <span>${item.symbol}</span>
+                      ${item.promoted_from_presetup ? '<span style="font-size:0.625rem;padding:1px 5px;border-radius:4px;background:var(--tv-green-soft);color:var(--tv-green);font-weight:700;">UPGRADED</span>' : ''}
+                    </div>
+                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${item.company}</div>
+                  </div>
+                </div>
+              </td>
+              <td style="text-align:left;">
+                <div class="font-mono" style="font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.liquidity_level)}</div>
+                <div style="font-size:0.6875rem;color:var(--tv-muted);">${item.liquidity_type || 'SSL'}</div>
+              </td>
+              <td style="text-align:center;">
+                ${fvgRangeHtml}
+                <span style="display:inline-block;margin-top:2px;padding:1px 7px;border-radius:9999px;font-size:0.65rem;font-weight:600;background:${fvgBadgeBg};color:${fvgBadgeCol};">${item.fvg_status || '—'}</span>
+              </td>
+              <td class="font-mono" style="text-align:right;font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.cmp)}</td>
+              <td class="font-mono" style="text-align:right;color:var(--tv-blue);font-weight:600;">
+                &#8377;${fmt(item.buy_price)}
+                ${entrySub}
+              </td>
+              <td class="font-mono" style="text-align:right;color:var(--tv-red);font-weight:500;">&#8377;${fmt(item.stop_loss)}</td>
+              <td class="font-mono" style="text-align:right;color:var(--tv-green);font-weight:700;">
+                &#8377;${fmt(item.target)}
+                <div style="font-size:0.65rem;font-weight:500;color:var(--tv-muted);">${item.target_type || 'BSL'}</div>
+              </td>
+              <td class="font-mono" style="text-align:center;font-weight:700;color:var(--tv-ink);">${item.risk_reward}</td>
+              <td class="font-mono" style="text-align:center;">
+                <span style="padding:2px 8px;border-radius:9999px;font-size:0.6875rem;font-weight:700;${item.confidence >= 80 ? 'background:var(--tv-green-soft);color:var(--tv-green);' : 'background:var(--tv-pill);color:var(--tv-muted);'}">${item.confidence}%</span>
+              </td>
+              <td style="text-align:center;">
+                <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${statusBg};color:${statusColor};">${item.status}</span>
+                <div style="font-size:0.64rem;color:var(--tv-muted);margin-top:2px;max-width:165px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${item.htf_context || ''}">${item.htf_context || item.timeframe}</div>
+              </td>
               <td style="text-align:center;">${generateAreaSparklineSvg(item.sparkline, isUp)}</td>
               <td style="text-align:center;">
                 <button class="tv-btn-chart">Chart</button>
@@ -1799,8 +2140,10 @@
         const lowerLineSeries = chart.addLineSeries({ color: "#2962ff", lineWidth: 2, title: "Lower Trendline" });
 
         candleSeries.setData(data.candles);
-        if (data.ma44_line && data.ma44_line.length > 0) ma44Series.setData(data.ma44_line);
-        if (data.ma44_high_line && data.ma44_high_line.length > 0) ma44HighSeries.setData(data.ma44_high_line);
+        if (requestedSection !== "liquidity") {
+          if (data.ma44_line && data.ma44_line.length > 0) ma44Series.setData(data.ma44_line);
+          if (data.ma44_high_line && data.ma44_high_line.length > 0) ma44HighSeries.setData(data.ma44_high_line);
+        }
 
         document.getElementById("modalCompany").textContent = data.company || "";
         document.getElementById("modalCmp").textContent = `₹${fmt(data.cmp)}`;
@@ -1809,10 +2152,23 @@
         if (requestedSection === "ascending") pat = data.ascending_pattern;
         else if (requestedSection === "symmetrical") pat = data.symmetrical_pattern;
         else if (requestedSection === "pole_and_flag") pat = data.pole_and_flag_pattern;
-        if (!pat) pat = data.ascending_pattern || data.symmetrical_pattern || data.pole_and_flag_pattern;
+        else if (requestedSection === "liquidity") pat = data.liquidity_pattern;
+        if (!pat) pat = data.ascending_pattern || data.symmetrical_pattern || data.pole_and_flag_pattern || data.liquidity_pattern;
 
         const statusLabel = pat ? `${pat.pattern} - ${pat.status}` : (data.status_44ma || "44 MA Active");
         document.getElementById("modalStatusBadge").textContent = statusLabel;
+
+        const planNotesEl = document.getElementById("planNotes");
+        if (pat && pat.liquidity_level != null) {
+          const fvgText = (pat.fvg_low != null && pat.fvg_high != null)
+            ? `FVG ₹${fmt(pat.fvg_low)}–₹${fmt(pat.fvg_high)} (${pat.fvg_status || ''})`
+            : (pat.fvg_status || 'Watch');
+          if (planNotesEl) {
+            planNotesEl.textContent = `SSL ₹${fmt(pat.liquidity_level)} (${pat.liquidity_type || ''}) • ${fvgText} • ${pat.htf_context || ''}`;
+          }
+        } else if (planNotesEl) {
+          planNotesEl.textContent = "Fitted trendlines & confirmed swing pivots";
+        }
 
         if (pat && pat.buy_price) {
           document.getElementById("planEntry").textContent = `₹${fmt(pat.buy_price)}`;
@@ -1821,8 +2177,19 @@
           document.getElementById("planRR").textContent = pat.risk_reward || "—";
 
           candleSeries.createPriceLine({ price: pat.buy_price, color: "#2962ff", lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Solid, title: `ENTRY: ₹${pat.buy_price}` });
-          candleSeries.createPriceLine({ price: pat.target, color: "#089981", lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed, title: `TARGET: ₹${pat.target}` });
+          candleSeries.createPriceLine({ price: pat.target, color: "#089981", lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed, title: `TARGET BSL: ₹${pat.target}` });
           candleSeries.createPriceLine({ price: pat.stop_loss, color: "#f23645", lineWidth: 2, lineStyle: LightweightCharts.LineStyle.Dashed, title: `STOP LOSS: ₹${pat.stop_loss}` });
+
+          if (pat.liquidity_level != null) {
+            candleSeries.createPriceLine({ price: pat.liquidity_level, color: "#ff9800", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, title: `SSL: ₹${pat.liquidity_level}` });
+          }
+          if (pat.mss_level != null) {
+            candleSeries.createPriceLine({ price: pat.mss_level, color: "#6d28d9", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, title: `MSS: ₹${pat.mss_level}` });
+          }
+          if (pat.fvg_low != null && pat.fvg_high != null) {
+            candleSeries.createPriceLine({ price: pat.fvg_high, color: "#089981", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, title: `FVG TOP: ₹${pat.fvg_high}` });
+            candleSeries.createPriceLine({ price: pat.fvg_low, color: "#089981", lineWidth: 1, lineStyle: LightweightCharts.LineStyle.Dotted, title: `FVG BOT: ₹${pat.fvg_low}` });
+          }
         } else {
           document.getElementById("planEntry").textContent = `₹${fmt(data.cmp)}`;
           document.getElementById("planTarget").textContent = "—";
@@ -1830,25 +2197,47 @@
           document.getElementById("planRR").textContent = "—";
         }
 
-        if (pat && pat.upper_line_points && pat.upper_line_points.length > 0) upperLineSeries.setData(pat.upper_line_points);
-        if (pat && pat.lower_line_points && pat.lower_line_points.length > 0) lowerLineSeries.setData(pat.lower_line_points);
+        const minCandleTime = data.candles[0].time;
+        const sanitizeLinePts = (pts) => {
+          if (!pts || pts.length < 2) return [];
+          const p0 = { ...pts[0] };
+          const p1 = { ...pts[pts.length - 1] };
+          if (p0.time < minCandleTime) p0.time = minCandleTime;
+          if (p0.time >= p1.time) return [];
+          return [p0, p1];
+        };
+
+        const upPts = pat && pat.upper_line_points ? sanitizeLinePts(pat.upper_line_points) : [];
+        const loPts = pat && pat.lower_line_points ? sanitizeLinePts(pat.lower_line_points) : [];
+        if (upPts.length >= 2) upperLineSeries.setData(upPts);
+        if (loPts.length >= 2) lowerLineSeries.setData(loPts);
 
         const markers = [];
-        if (pat && pat.upper_touches) {
-          pat.upper_touches.forEach(tp => {
-            markers.push({ time: tp.time, position: "aboveBar", color: "#2962ff", shape: "circle", text: `Touch ₹${tp.price}` });
+        if (pat && pat.markers && pat.markers.length > 0) {
+          pat.markers.forEach(m => {
+            if (m.time >= minCandleTime) markers.push(m);
           });
-        }
-        if (pat && pat.lower_touches) {
-          pat.lower_touches.forEach(tp => {
-            markers.push({ time: tp.time, position: "belowBar", color: "#2962ff", shape: "circle", text: `Touch ₹${tp.price}` });
-          });
-        }
-        if (pat && pat.breakout_date) {
-          markers.push({ time: pat.breakout_date, position: "aboveBar", color: "#089981", shape: "arrowDown", text: "BREAKOUT", size: 2 });
+        } else {
+          if (pat && pat.upper_touches) {
+            pat.upper_touches.forEach(tp => {
+              if (tp.time >= minCandleTime) {
+                markers.push({ time: tp.time, position: "aboveBar", color: "#2962ff", shape: "circle", text: `Touch ₹${tp.price}` });
+              }
+            });
+          }
+          if (pat && pat.lower_touches) {
+            pat.lower_touches.forEach(tp => {
+              if (tp.time >= minCandleTime) {
+                markers.push({ time: tp.time, position: "belowBar", color: "#2962ff", shape: "circle", text: `Touch ₹${tp.price}` });
+              }
+            });
+          }
+          if (pat && pat.breakout_date && pat.breakout_date >= minCandleTime) {
+            markers.push({ time: pat.breakout_date, position: "aboveBar", color: "#089981", shape: "arrowDown", text: "BREAKOUT", size: 2 });
+          }
         }
         if (markers.length > 0) {
-          markers.sort((a, b) => (a.time > b.time ? 1 : -1));
+          markers.sort((a, b) => (a.time > b.time ? 1 : (a.time < b.time ? -1 : 0)));
           candleSeries.setMarkers(markers);
         }
 
@@ -1868,7 +2257,7 @@
         document.getElementById("debugModal").classList.remove("hidden");
         document.getElementById("debugModal").classList.add("flex");
         const stratSelect = document.getElementById("debugStrategySelect");
-        if (stratSelect && ["ascending", "symmetrical", "pole_and_flag", "ma44"].includes(activeSection)) {
+        if (stratSelect && ["ascending", "symmetrical", "pole_and_flag", "ma44", "liquidity"].includes(activeSection)) {
           stratSelect.value = activeSection === "ma44" ? "44ma" : activeSection;
         }
         const input = document.getElementById("debugSymbolInput");
@@ -1910,7 +2299,11 @@
 
           if (data.qualified && data.setup) {
             out += `<div style="padding:0.5rem 0.75rem;border-radius:0.5rem;background:var(--tv-green-soft);color:var(--tv-green);font-weight:600;">`;
-            out += `Status: ${data.setup.status} | Entry: ₹${data.setup.buy_price} | Target: ₹${data.setup.target} | Stop: ₹${data.setup.stop_loss} | R:R: ${data.setup.risk_reward}`;
+            out += `${data.stage ? data.stage + ' — ' : ''}Status: ${data.setup.status} | Entry: ₹${data.setup.buy_price} | Target: ₹${data.setup.target} | Stop: ₹${data.setup.stop_loss} | R:R: ${data.setup.risk_reward}`;
+            out += `</div>`;
+          } else if (data.pre_setup_qualified && data.setup) {
+            out += `<div style="padding:0.5rem 0.75rem;border-radius:0.5rem;background:var(--tv-orange-soft);color:#b45309;font-weight:600;">`;
+            out += `${data.stage || 'PRE-SETUP BUY'} — Status: ${data.setup.status} | Est. Entry: ₹${data.setup.buy_price} | Target: ₹${data.setup.target} | Stop: ₹${data.setup.stop_loss} | R:R: ${data.setup.risk_reward}`;
             out += `</div>`;
           }
 

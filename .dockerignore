@@ -8,6 +8,7 @@ __pycache__/
 *.pyd
 .pytest_cache
 paper_journal.json
+liquidity_signals.json
 candle_cache.json.gz
 venv/
 .venv/

@@ -63,6 +63,10 @@ from patterns.pole_and_flag import (
     detect_pole_and_flag,
     get_pole_and_flag_debug,
 )
+from patterns.liquidity import (
+    detect_liquidity_setup,
+    get_liquidity_debug,
+)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -495,6 +499,8 @@ def get_strategy_debug(
     candles: list,
     strategy: str = "ascending",
     timeframe: str = "daily",
+    daily_candles: Optional[list] = None,
+    weekly_candles: Optional[list] = None,
 ) -> Dict[str, Any]:
     """
     Returns detailed diagnostics and reject reasons for a stock and strategy.
@@ -508,5 +514,15 @@ def get_strategy_debug(
         return get_pole_and_flag_debug(symbol, company, candles, timeframe=timeframe)
     elif strat in ["44ma", "ma44"]:
         return get_44ma_debug(symbol, company, candles, timeframe=timeframe)
+    elif strat in ["liquidity", "liq", "liquidity_scanner"]:
+        htf = weekly_candles if timeframe.lower() == "daily" else None
+        return get_liquidity_debug(
+            symbol,
+            company,
+            candles,
+            htf_candles=htf,
+            timeframe=timeframe,
+            daily_candles_for_filter=daily_candles,
+        )
     else:
         return {"qualified": False, "setup": None, "reject_reasons": [f"Unknown strategy: {strategy}"]}

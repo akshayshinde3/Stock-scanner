@@ -11,6 +11,7 @@ __pycache__/
 
 # Local user/app data
 paper_journal.json
+liquidity_signals.json
 *.tmp
 eod_cache.json
 

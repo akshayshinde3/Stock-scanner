@@ -36,6 +36,15 @@ from strategies import (
     evaluate_44ma_stock,
     get_44ma_debug,
 )
+from patterns.liquidity import (
+    passes_liquidity_filter,
+    identify_liquidity_levels,
+    detect_descending_trendline_liquidity,
+    detect_bullish_liquidity_sweeps,
+    detect_bullish_fvgs,
+    detect_liquidity_setup,
+)
+from patterns.liquidity_signals import LiquiditySignalManager
 
 
 def _generate_synthetic_candle(date_str, o, h, l, c, v):
@@ -399,3 +408,342 @@ def test_chartink_pmpatil_44ma_strategy():
     assert debug_info["qualified"] is True
     assert len(debug_info["reject_reasons"]) == 1
     assert "passed" in debug_info["reject_reasons"][0].lower()
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 7. LIQUIDITY SCANNER TESTS (NSE FILTERS, FVG, SWEEP, TRENDLINE, 2-STAGE)
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _build_weekday_dates(n: int, start: dt.date = dt.date(2024, 1, 1)) -> list:
+    dates = []
+    cur = start
+    while len(dates) < n:
+        if cur.weekday() < 5:
+            dates.append(cur.isoformat())
+        cur += dt.timedelta(days=1)
+    return dates
+
+
+def test_liquidity_universe_filters():
+    """Verifies NSE liquidity filters: >= ₹50 price, >= ₹10 Cr 20D avg value, min bars, active volume."""
+    dates = _build_weekday_dates(110)
+
+    # 1. Penny stock < ₹50 rejected even with high share count
+    penny = [_generate_synthetic_candle(d, 40.0, 41.0, 39.5, 40.5, 5_000_000) for d in dates]
+    ok, _, reasons = passes_liquidity_filter(penny, timeframe="daily")
+    assert ok is False and any("50" in r for r in reasons)
+
+    # 2. Illiquid stock < ₹10 Cr 20D avg traded value rejected (₹100 * 500k = ₹5 Cr)
+    illiquid = [_generate_synthetic_candle(d, 100.0, 102.0, 98.0, 100.0, 500_000) for d in dates]
+    ok, metrics, reasons = passes_liquidity_filter(illiquid, timeframe="daily")
+    assert ok is False and metrics["avg_traded_value_cr"] == pytest.approx(5.0, rel=0.05)
+    assert any("10" in r for r in reasons)
+
+    # 3. Insufficient history rejected
+    short_hist = [_generate_synthetic_candle(d, 250.0, 255.0, 246.0, 252.0, 600_000) for d in dates[:60]]
+    ok, _, reasons = passes_liquidity_filter(short_hist, timeframe="daily")
+    assert ok is False and any("Insufficient" in r for r in reasons)
+
+    # 4. Liquid NSE stock (₹250 * 600k = ₹15 Cr) passes cleanly
+    liquid = [_generate_synthetic_candle(d, 250.0, 254.0, 247.0, 251.0, 600_000) for d in dates]
+    ok, metrics, reasons = passes_liquidity_filter(liquid, timeframe="daily")
+    assert ok is True and reasons == []
+    assert metrics["avg_traded_value_cr"] >= 10.0
+
+
+def test_liquidity_fvg_detection_and_fill_tracking():
+    """Verifies bullish 3-candle FVG (C1 High < C3 Low) and Fresh / Partial / Full / Invalid states."""
+    dates = _build_weekday_dates(10)
+    # Base: C1 (idx 0) high=102, C2 (idx 1) impulse 102->109, C3 (idx 2) low=106 => FVG [102, 106]
+    base = [
+        _generate_synthetic_candle(dates[0], 100.0, 102.0, 99.5, 101.5, 600_000),
+        _generate_synthetic_candle(dates[1], 102.0, 110.0, 101.8, 109.0, 900_000),
+        _generate_synthetic_candle(dates[2], 108.5, 111.5, 106.0, 110.5, 700_000),
+    ]
+    # Fresh (price stays above 106)
+    fresh_seq = base + [_generate_synthetic_candle(dates[3], 110.5, 112.0, 107.0, 111.0, 600_000)]
+    fvgs_fresh = detect_bullish_fvgs(fresh_seq, atr_val=3.0)
+    assert len(fvgs_fresh) == 1
+    assert fvgs_fresh[0]["fvg_low"] == 102.0
+    assert fvgs_fresh[0]["fvg_high"] == 106.0
+    assert fvgs_fresh[0]["fill_status"] == "Fresh"
+    assert fvgs_fresh[0]["retraced"] is False
+
+    # Partially Filled + Bullish Reaction
+    partial_seq = base + [
+        _generate_synthetic_candle(dates[3], 110.0, 110.2, 104.2, 104.5, 550_000),
+        _generate_synthetic_candle(dates[4], 104.5, 108.5, 104.0, 107.8, 800_000),
+    ]
+    fvgs_partial = detect_bullish_fvgs(partial_seq, atr_val=3.0)
+    assert fvgs_partial[0]["fill_status"] == "Partially Filled"
+    assert fvgs_partial[0]["retraced"] is True
+    assert fvgs_partial[0]["reaction_confirmed"] is True
+
+    # Invalidated (closed below fvg_low 102.0)
+    inv_seq = base + [_generate_synthetic_candle(dates[3], 105.0, 105.5, 99.0, 99.5, 900_000)]
+    fvgs_inv = detect_bullish_fvgs(inv_seq, atr_val=3.0)
+    assert fvgs_inv[0]["invalidated"] is True
+    assert fvgs_inv[0]["fill_status"] == "Invalidated"
+
+
+def test_liquidity_sweep_reclaim_vs_bearish_breakdown():
+    """Verifies SSL sweep + reclaim passes while sustained bearish breakdown is rejected."""
+    dates = _build_weekday_dates(45)
+    # Build EQL at 200.0 (pivots at bar 10 and bar 25)
+    candles = []
+    for i in range(40):
+        c_p = 212.0
+        if i in (10, 25):
+            candles.append(_generate_synthetic_candle(dates[i], 204.0, 206.0, 200.0, 205.0, 600_000))
+        elif i in (9, 11, 24, 26):
+            candles.append(_generate_synthetic_candle(dates[i], 206.0, 209.0, 203.0, 207.0, 600_000))
+        else:
+            candles.append(_generate_synthetic_candle(dates[i], c_p - 1.0, c_p + 2.0, c_p - 2.0, c_p, 600_000))
+
+    levels = identify_liquidity_levels(candles, lookback=45, atr_val=4.0)
+    assert len(levels["eql"]) >= 1
+    assert levels["eql"][0]["price"] == pytest.approx(200.0, abs=0.5)
+
+    # Case 1: Clean wick sweep below 200.0 + immediate reclaim
+    sweep_candles = list(candles) + [
+        _generate_synthetic_candle(dates[40], 203.0, 204.0, 197.0, 201.8, 900_000),
+    ]
+    sweeps = detect_bullish_liquidity_sweeps(sweep_candles, levels["ssl"], atr_val=4.0)
+    assert len(sweeps) >= 1
+    assert sweeps[0]["reclaimed"] is True
+    assert sweeps[0]["sweep_low"] == 197.0
+
+    # Case 2: Bearish breakdown (closes below 200.0 and stays below for 4+ bars) -> MUST be rejected!
+    bd_candles = list(candles) + [
+        _generate_synthetic_candle(dates[40], 201.0, 201.5, 196.0, 197.0, 900_000),
+        _generate_synthetic_candle(dates[41], 197.0, 198.0, 194.0, 195.0, 800_000),
+        _generate_synthetic_candle(dates[42], 195.0, 196.0, 192.0, 193.0, 800_000),
+        _generate_synthetic_candle(dates[43], 193.0, 194.0, 190.0, 191.0, 800_000),
+    ]
+    bd_sweeps = detect_bullish_liquidity_sweeps(bd_candles, levels["ssl"], atr_val=4.0)
+    assert len(bd_sweeps) == 0
+
+
+def test_descending_trendline_liquidity():
+    """Verifies descending trendline detection with 3 touches and BSL highs."""
+    dates = _build_weekday_dates(50)
+    candles = []
+    # Touch 1 at bar 5 (high=280), Touch 2 at bar 20 (high=265), Touch 3 at bar 35 (high=250) -> slope = -1.0/bar
+    for i in range(45):
+        tl = 285.0 - float(i)
+        if i in (5, 20, 35):
+            candles.append(_generate_synthetic_candle(dates[i], tl - 4.0, tl, tl - 6.0, tl - 2.0, 650_000))
+        elif i in (4, 6, 19, 21, 34, 36):
+            candles.append(_generate_synthetic_candle(dates[i], tl - 8.0, tl - 4.0, tl - 10.0, tl - 6.0, 600_000))
+        else:
+            candles.append(_generate_synthetic_candle(dates[i], tl - 12.0, tl - 8.0, tl - 15.0, tl - 10.0, 600_000))
+
+    levels = identify_liquidity_levels(candles, lookback=50, atr_val=5.0)
+    tl_info = detect_descending_trendline_liquidity(candles, levels["swing_highs"], atr_val=5.0)
+    assert tl_info is not None
+    assert tl_info["touches_count"] >= 3
+    assert tl_info["slope_norm"] < 0
+    assert len(tl_info["line_points"]) == 2
+
+
+def test_liquidity_two_stage_presetup_and_confirmed_buy():
+    """
+    Tests full progression from Stage 1 PRE-SETUP BUY -> Stage 2 CONFIRMED BUY
+    plus LiquiditySignalManager lifecycle tracking, deduplication, and invalidation.
+    """
+    dates = _build_weekday_dates(110)
+    candles = []
+
+    # Bars 0..89: Liquid ₹250 stock establishing EQH (BSL @ 290.0) and EQL (SSL @ 225.0)
+    for i in range(90):
+        d = dates[i]
+        vol = 650_000  # ~₹15 Cr/day >= ₹10 Cr
+        if i in (25, 45):
+            # Equal Highs around 290.0
+            h = 290.0 if i == 25 else 290.1
+            candles.append(_generate_synthetic_candle(d, 282.0, h, 280.0, 286.0, vol))
+        elif i in (23, 24, 26, 27, 43, 44, 46, 47):
+            candles.append(_generate_synthetic_candle(d, 275.0, 281.0, 272.0, 277.0, vol))
+        elif i in (35, 70):
+            # Equal Lows around 225.0
+            lo = 225.0 if i == 35 else 225.2
+            candles.append(_generate_synthetic_candle(d, 229.0, 232.0, lo, 230.0, vol))
+        elif i in (33, 34, 36, 37, 68, 69, 71, 72):
+            candles.append(_generate_synthetic_candle(d, 233.0, 236.0, 229.5, 234.0, vol))
+        elif i == 80:
+            # Lower Swing High at 240.0 before the sweep leg (MSS reference!)
+            candles.append(_generate_synthetic_candle(d, 236.0, 240.0, 235.0, 238.0, vol))
+        elif i in (78, 79, 81, 82):
+            candles.append(_generate_synthetic_candle(d, 233.0, 236.0, 231.0, 234.0, vol))
+        elif 83 <= i <= 89:
+            # Pullback approaching EQL 225.0
+            px = 234.0 - (i - 83) * 0.9  # ends at 228.6 (+1.6% above 225.0)
+            candles.append(_generate_synthetic_candle(d, px + 0.6, px + 1.4, px - 0.8, px, vol))
+        else:
+            candles.append(_generate_synthetic_candle(d, 246.0, 250.0, 243.0, 247.0, vol))
+
+    mgr = LiquiditySignalManager(persist=False)
+
+    # Stage 1A: Approaching Liquidity (bars 0..89)
+    setup_approach = detect_liquidity_setup("LIQTEST", "Liquidity Test Ltd.", candles[:90], timeframe="daily")
+    assert setup_approach is not None
+    assert setup_approach["stage"] == "PRE-SETUP BUY"
+    assert setup_approach["status"] in ("Approaching Liquidity", "Liquidity Identified")
+    mgr.reconcile_scan("daily", [setup_approach], candle_map={"LIQTEST": candles[:90]})
+
+    # Bar 90: SSL Sweep below 225.0 (wick to 221.0) & immediate reclaim to 226.5
+    candles.append(_generate_synthetic_candle(dates[90], 228.0, 229.0, 221.0, 226.5, 950_000))
+    setup_swept = detect_liquidity_setup("LIQTEST", "Liquidity Test Ltd.", candles[:91], timeframe="daily")
+    assert setup_swept is not None
+    assert setup_swept["stage"] == "PRE-SETUP BUY"
+    assert setup_swept["status"] == "Liquidity Swept – Awaiting Confirmation"
+    mgr.reconcile_scan("daily", [setup_swept], candle_map={"LIQTEST": candles[:91]})
+
+    # Bars 91-93: Displacement + Bullish MSS (> 240.0) + Bullish FVG [231.0, 237.0]
+    candles.append(_generate_synthetic_candle(dates[91], 226.5, 231.0, 226.0, 230.0, 800_000))
+    candles.append(_generate_synthetic_candle(dates[92], 230.2, 241.5, 229.8, 240.8, 1_300_000))
+    candles.append(_generate_synthetic_candle(dates[93], 240.8, 244.0, 237.0, 243.0, 900_000))
+
+    setup_dev = detect_liquidity_setup("LIQTEST", "Liquidity Test Ltd.", candles[:94], timeframe="daily")
+    assert setup_dev is not None
+    assert setup_dev["stage"] == "PRE-SETUP BUY"
+    assert setup_dev["status"] == "Bullish Setup Developing"
+    assert setup_dev["fvg_status"] == "Fresh"
+    assert setup_dev["fvg_low"] == 231.0
+    assert setup_dev["fvg_high"] == 237.0
+    mgr.reconcile_scan("daily", [setup_dev], candle_map={"LIQTEST": candles[:94]})
+
+    # Bar 94: Retracement into FVG (red pullback candle) -> still Pre-Setup Developing
+    candles.append(_generate_synthetic_candle(dates[94], 242.0, 242.5, 233.5, 234.2, 620_000))
+    setup_retrace = detect_liquidity_setup("LIQTEST", "Liquidity Test Ltd.", candles[:95], timeframe="daily")
+    assert setup_retrace is not None
+    assert setup_retrace["stage"] == "PRE-SETUP BUY"
+    assert setup_retrace["fvg_status"] == "Partially Filled"
+
+    # Bar 95: Bullish Reaction Confirmation inside FVG -> Stage 2 CONFIRMED BUY!
+    candles.append(_generate_synthetic_candle(dates[95], 234.5, 239.5, 233.8, 238.5, 1_100_000))
+    setup_conf = detect_liquidity_setup("LIQTEST", "Liquidity Test Ltd.", candles[:96], timeframe="daily")
+    assert setup_conf is not None
+    assert setup_conf["stage"] == "CONFIRMED BUY"
+    assert setup_conf["status"] == "Confirmed BUY"
+    assert setup_conf["stop_loss"] < 221.0
+    assert setup_conf["target"] >= 290.0
+    assert setup_conf["rr_ratio"] >= 2.0
+    assert setup_conf["fvg_status"] == "Partially Filled"
+
+    # Lifecycle check: promoted in-place, zero duplicate records, deduplicated alerts
+    res1 = mgr.reconcile_scan("daily", [setup_conf], candle_map={"LIQTEST": candles[:96]})
+    assert len(res1["new_alerts"]) == 1
+    assert setup_conf["promoted_from_presetup"] is True
+    assert len(mgr.active_signals) == 1
+
+    # Re-scanning same state must NOT create duplicate alerts or duplicate records
+    res2 = mgr.reconcile_scan("daily", [setup_conf], candle_map={"LIQTEST": candles[:96]})
+    assert len(res2["new_alerts"]) == 0
+    assert len(mgr.active_signals) == 1
+
+    # Invalidation on stop-loss break moves record cleanly into history
+    candles.append(_generate_synthetic_candle(dates[96], 235.0, 235.5, 214.0, 215.0, 1_200_000))
+    mgr.reconcile_scan("daily", [], candle_map={"LIQTEST": candles[:97]})
+    assert len(mgr.active_signals) == 0
+    assert len(mgr.history) == 1
+    assert "Invalidated" in mgr.history[0]["outcome"]
+
+
+def test_liquidity_random_walk_no_confirmed_false_positives():
+    """Random walk data must NOT generate spurious Stage 2 CONFIRMED BUY signals."""
+    np.random.seed(123)
+    dates = _build_weekday_dates(140)
+    price = 250.0
+    candles = []
+    for d in dates:
+        ret = np.random.normal(0, 0.012)
+        price = price * (1.0 + ret)
+        rng = price * 0.012
+        candles.append(_generate_synthetic_candle(d, price - 0.5, price + rng / 2, price - rng / 2, price, 600_000))
+
+    setup = detect_liquidity_setup("RAND_LIQ", "Random Liquid Corp", candles, timeframe="daily")
+    assert setup is None or setup["stage"] != "CONFIRMED BUY"
+
+
+def test_liquidity_video_cisd_and_presweep_fvg_confluence():
+    """
+    Tests the two specific video patterns observed in the supplied video:
+      1) Reaccumulation + EQL sweep + Down-Closed Candle Break (CISD) + Post-Sweep Bullish FVG
+      2) Pre-existing +FVG sitting below EQL, swept directly into the +FVG and reclaimed
+    """
+    dates = _build_weekday_dates(105)
+    vol = 650_000
+
+    # Case 1: Down-Closed Candle CISD + Post-Sweep FVG
+    c_cisd = []
+    for i in range(87):
+        d = dates[i]
+        if i in (20, 40):
+            c_cisd.append(_generate_synthetic_candle(d, 286.0, 295.0 if i == 20 else 295.1, 284.0, 288.0, vol))
+        elif i in (18, 19, 21, 22, 38, 39, 41, 42):
+            c_cisd.append(_generate_synthetic_candle(d, 278.0, 283.0, 276.0, 279.0, vol))
+        elif i in (30, 65):
+            c_cisd.append(_generate_synthetic_candle(d, 229.0, 232.0, 225.0 if i == 30 else 225.1, 230.0, vol))
+        elif i in (28, 29, 31, 32, 63, 64, 66, 67):
+            c_cisd.append(_generate_synthetic_candle(d, 233.0, 236.0, 230.0, 234.0, vol))
+        elif 75 <= i <= 86:
+            px = 248.0 - (i - 75) * 1.4  # smooth drift down to ~232.6, green close on 86 to isolate 3-bar sweep leg
+            o_px = (px - 0.3) if i >= 85 else (px + 0.5)
+            c_cisd.append(_generate_synthetic_candle(d, o_px, px + 1.2, px - 0.8, px, vol))
+        else:
+            c_cisd.append(_generate_synthetic_candle(d, 250.0, 253.0, 248.0, 251.0, vol))
+
+    # Consecutive down-closed red candles sweeping EQL 225.0 (CISD level = 231.0)
+    c_cisd.append(_generate_synthetic_candle(dates[87], 231.0, 231.5, 227.0, 228.0, vol))
+    c_cisd.append(_generate_synthetic_candle(dates[88], 228.0, 228.5, 225.5, 226.0, vol))
+    c_cisd.append(_generate_synthetic_candle(dates[89], 226.0, 226.5, 221.0, 223.5, 950_000))
+    # Reclaim + Displacement above CISD (231.0) + Bullish FVG [229.0, 234.0]
+    c_cisd.append(_generate_synthetic_candle(dates[90], 223.8, 229.0, 223.5, 228.5, 850_000))
+    c_cisd.append(_generate_synthetic_candle(dates[91], 228.5, 238.5, 228.0, 237.5, 1_300_000))
+    c_cisd.append(_generate_synthetic_candle(dates[92], 237.5, 241.0, 234.0, 239.5, 900_000))
+    # Retracement + Bullish Reaction in FVG
+    c_cisd.append(_generate_synthetic_candle(dates[93], 238.5, 239.0, 231.0, 231.5, 620_000))
+    c_cisd.append(_generate_synthetic_candle(dates[94], 231.8, 236.5, 231.2, 235.5, 1_100_000))
+
+    res_cisd = detect_liquidity_setup("CISDTEST", "CISD Test Ltd.", c_cisd, timeframe="daily")
+    assert res_cisd is not None
+    assert res_cisd["stage"] == "CONFIRMED BUY"
+    assert res_cisd["mss_level"] == pytest.approx(231.0, abs=0.5)
+    assert res_cisd["rr_ratio"] >= 2.0
+
+    # Case 2: Pre-Existing +FVG [220.0, 224.0] below EQL 225.0, swept into FVG & reclaimed
+    c_pre = []
+    for i in range(90):
+        d = dates[i]
+        if i in (20, 40):
+            c_pre.append(_generate_synthetic_candle(d, 284.0, 290.0 if i == 20 else 290.1, 282.0, 286.0, vol))
+        elif i in (18, 19, 21, 22, 38, 39, 41, 42):
+            c_pre.append(_generate_synthetic_candle(d, 275.0, 280.0, 273.0, 276.0, vol))
+        elif i == 68:
+            c_pre.append(_generate_synthetic_candle(d, 216.0, 220.0, 215.5, 219.5, vol))
+        elif i == 69:
+            c_pre.append(_generate_synthetic_candle(d, 219.8, 229.0, 219.5, 228.5, 1_100_000))
+        elif i == 70:
+            c_pre.append(_generate_synthetic_candle(d, 228.5, 231.0, 224.0, 229.0, vol))  # +FVG [220.0, 224.0]
+        elif i in (74, 85):
+            c_pre.append(_generate_synthetic_candle(d, 227.5, 229.0, 225.0 if i == 74 else 225.2, 228.0, vol))
+        elif i in (72, 73, 75, 76, 83, 84, 86, 87):
+            c_pre.append(_generate_synthetic_candle(d, 228.5, 230.0, 226.5, 228.8, vol))
+        elif i == 80:
+            c_pre.append(_generate_synthetic_candle(d, 229.0, 230.5, 228.0, 229.5, vol))
+        elif i >= 71:
+            c_pre.append(_generate_synthetic_candle(d, 228.0, 229.2, 226.5, 228.2, vol))
+        else:
+            c_pre.append(_generate_synthetic_candle(d, 235.0, 238.0, 233.0, 236.0, vol))
+
+    # Sweep below EQL 225.0 directly into +FVG [220.0, 224.0], reclaim + displace above MSS 230.5
+    c_pre.append(_generate_synthetic_candle(dates[90], 226.5, 227.0, 221.5, 225.8, 950_000))
+    c_pre.append(_generate_synthetic_candle(dates[91], 226.0, 232.0, 225.5, 231.2, 1_200_000))
+
+    res_pre = detect_liquidity_setup("PREFVGTEST", "Pre-FVG Confluence Ltd.", c_pre, timeframe="daily")
+    assert res_pre is not None
+    assert res_pre["stage"] == "CONFIRMED BUY"
+    assert "Pre-Sweep FVG" in res_pre["entry_type"]
+    assert res_pre["fvg_low"] == 220.0
+    assert res_pre["fvg_high"] == 224.0
