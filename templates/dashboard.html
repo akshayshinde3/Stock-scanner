@@ -1761,12 +1761,44 @@
         let data = chartCache.get(key);
         if (!data) {
           container.innerHTML = `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.8125rem;color:var(--tv-muted);">Loading interactive chart...</div>`;
-          try {
-            const res = await fetch(`/api/chart/${symbol}?tf=${tf}&strategy=${requestedSection}`);
-            data = await res.json();
-            if (data && data.candles) chartCache.set(key, data);
-          } catch (e) {
-            container.innerHTML = `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.8125rem;color:var(--tv-red);">Failed to load chart.</div>`;
+          const chartUrl = `/api/chart/${encodeURIComponent(symbol)}?tf=${encodeURIComponent(tf)}&strategy=${encodeURIComponent(requestedSection)}`;
+          let lastErr = "Failed to load chart.";
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const res = await fetch(chartUrl);
+              if (res.status === 401) {
+                window.location.href = "/login";
+                return;
+              }
+              const rawText = await res.text();
+              let parsed = null;
+              try { parsed = JSON.parse(rawText); } catch (_) { parsed = null; }
+              if (res.ok && parsed && parsed.candles) {
+                data = parsed;
+                chartCache.set(key, data);
+                break;
+              }
+              if (parsed && parsed.error) {
+                lastErr = parsed.error;
+                break;
+              }
+              lastErr = `Server returned HTTP ${res.status}.`;
+              if (res.status >= 500 && attempt === 0) {
+                await new Promise(r => setTimeout(r, 400));
+                continue;
+              }
+              break;
+            } catch (e) {
+              lastErr = (e && e.message) ? `Failed to load chart (${e.message}).` : "Failed to load chart.";
+              if (attempt === 0) {
+                await new Promise(r => setTimeout(r, 400));
+                continue;
+              }
+            }
+          }
+          if (!data) {
+            if (currentStockForModal !== symbol || modal.classList.contains("hidden")) return;
+            container.innerHTML = `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.8125rem;color:var(--tv-red);">${lastErr}</div>`;
             return;
           }
         }
@@ -1824,7 +1856,20 @@
           priceLineVisible: false
         });
 
-        const chartCandles = data.candles.map(c => ({ ...c, time: toChartTime(c.time) }));
+        const rawCandles = data.candles.map(c => ({ ...c, time: toChartTime(c.time) })).filter(c => c.time != null && c.open != null && c.high != null && c.low != null && c.close != null);
+        rawCandles.sort((a, b) => (a.time > b.time ? 1 : (a.time < b.time ? -1 : 0)));
+        const chartCandles = [];
+        for (const c of rawCandles) {
+          if (chartCandles.length > 0 && chartCandles[chartCandles.length - 1].time === c.time) {
+            chartCandles[chartCandles.length - 1] = c;
+          } else {
+            chartCandles.push(c);
+          }
+        }
+        if (chartCandles.length === 0) {
+          container.innerHTML = `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.8125rem;color:var(--tv-muted);">No candle data available.</div>`;
+          return;
+        }
         candleSeries.setData(chartCandles);
         volumeSeries.setData(
           chartCandles.map(c => ({
@@ -1835,7 +1880,14 @@
         );
         if (tf !== "1h" && tf !== "4h") {
           if (data.ma44_line && data.ma44_line.length > 0) {
-            ma44Series.setData(data.ma44_line.map(pt => ({ ...pt, time: toChartTime(pt.time) })));
+            const rawMa = data.ma44_line.map(pt => ({ ...pt, time: toChartTime(pt.time) })).filter(pt => pt.time != null && pt.value != null);
+            rawMa.sort((a, b) => (a.time > b.time ? 1 : (a.time < b.time ? -1 : 0)));
+            const maPts = [];
+            for (const pt of rawMa) {
+              if (maPts.length > 0 && maPts[maPts.length - 1].time === pt.time) maPts[maPts.length - 1] = pt;
+              else maPts.push(pt);
+            }
+            if (maPts.length > 0) ma44Series.setData(maPts);
           }
         }
 
@@ -1911,28 +1963,32 @@
         };
 
         const hasShadedTriangle = !!(pat && pat.triangle_overlay);
-        if (!hasShadedTriangle) {
-          const upPts = pat && pat.upper_line_points ? sanitizeLinePts(pat.upper_line_points) : [];
-          const loPts = pat && pat.lower_line_points ? sanitizeLinePts(pat.lower_line_points) : [];
-          if (upPts.length >= 2) upperLineSeries.setData(upPts);
-          if (loPts.length >= 2) lowerLineSeries.setData(loPts);
-        }
-
-        const markers = [];
-        if (pat && pat.markers && pat.markers.length > 0) {
-          pat.markers.forEach(m => {
-            const mt = toChartTime(m.time);
-            if (mt >= minCandleTime) markers.push({ ...m, time: mt });
-          });
-        } else if (pat && pat.breakout_date && !hasShadedTriangle) {
-          const bt = toChartTime(pat.breakout_date);
-          if (bt >= minCandleTime) {
-            markers.push({ time: bt, position: "aboveBar", color: "#089981", shape: "arrowDown", text: "BREAKOUT", size: 2 });
+        try {
+          if (!hasShadedTriangle) {
+            const upPts = pat && pat.upper_line_points ? sanitizeLinePts(pat.upper_line_points) : [];
+            const loPts = pat && pat.lower_line_points ? sanitizeLinePts(pat.lower_line_points) : [];
+            if (upPts.length >= 2) upperLineSeries.setData(upPts);
+            if (loPts.length >= 2) lowerLineSeries.setData(loPts);
           }
-        }
-        if (markers.length > 0) {
-          markers.sort((a, b) => (a.time > b.time ? 1 : (a.time < b.time ? -1 : 0)));
-          candleSeries.setMarkers(markers);
+
+          const markers = [];
+          if (pat && pat.markers && pat.markers.length > 0) {
+            pat.markers.forEach(m => {
+              const mt = toChartTime(m.time);
+              if (mt >= minCandleTime) markers.push({ ...m, time: mt });
+            });
+          } else if (pat && pat.breakout_date && !hasShadedTriangle) {
+            const bt = toChartTime(pat.breakout_date);
+            if (bt >= minCandleTime) {
+              markers.push({ time: bt, position: "aboveBar", color: "#089981", shape: "arrowDown", text: "BREAKOUT", size: 2 });
+            }
+          }
+          if (markers.length > 0) {
+            markers.sort((a, b) => (a.time > b.time ? 1 : (a.time < b.time ? -1 : 0)));
+            candleSeries.setMarkers(markers);
+          }
+        } catch (ovErr) {
+          console.warn("Chart overlay render warning:", ovErr);
         }
 
         chart.timeScale().fitContent();
@@ -2122,7 +2178,7 @@
         resBox.innerHTML = `Running diagnostics for <b>${sym}</b> on <b>${strat}</b> (${tf})...`;
 
         try {
-          const res = await fetch(`/api/debug/${sym}?strategy=${strat}&timeframe=${tf}`);
+          const res = await fetch(`/api/debug/${encodeURIComponent(sym)}?strategy=${encodeURIComponent(strat)}&timeframe=${encodeURIComponent(tf)}`);
           const data = await res.json();
           if (data.error) {
             resBox.innerHTML = `<span style="color:var(--tv-red);font-weight:600;">Error: ${data.error}</span>`;

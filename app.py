@@ -432,19 +432,25 @@ def fetch_stock_candles_yf(symbol: str) -> tuple:
                 volumes = quotes.get("volume", [])
 
                 daily = []
+                seen_dates: Dict[str, int] = {}
                 for ts, o, h, l, c, v in zip(timestamps, opens, highs, lows, closes, volumes):
                     if o is None or h is None or l is None or c is None:
                         continue
                     ist_d = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)
                     d_str = ist_d.strftime("%Y-%m-%d")
-                    daily.append([
+                    bar = [
                         d_str,
                         round(float(o), 2),
                         round(float(h), 2),
                         round(float(l), 2),
                         round(float(c), 2),
-                        int(v or 0)
-                    ])
+                        int(v or 0),
+                    ]
+                    if d_str in seen_dates:
+                        daily[seen_dates[d_str]] = bar
+                    else:
+                        seen_dates[d_str] = len(daily)
+                        daily.append(bar)
                 if len(daily) >= 45:
                     weekly = resample_to_weekly(daily)[-WEEKLY_CACHE_MAX_BARS:]
                     daily_trimmed = daily[-DAILY_CACHE_MAX_BARS:]
@@ -1671,13 +1677,26 @@ def api_debug_symbol(symbol: str):
     })
 
 
-def _find_cached_pattern(scan_dict: Optional[dict], list_key: str, sym: str) -> Optional[dict]:
-    if not scan_dict:
-        return None
-    for item in scan_dict.get(list_key, ()):
-        if item.get("symbol") == sym:
-            return item
+def _find_cached_pattern_any(cache_dict: dict, suffix: str, list_keys: Tuple[str, ...], sym: str) -> Optional[dict]:
+    """Looks up a symbol across all cached index buckets for a given timeframe suffix."""
+    for ck, scan_dict in list(cache_dict.items()):
+        if suffix and not ck.endswith(suffix):
+            continue
+        if not scan_dict:
+            continue
+        for lk in list_keys:
+            hit = _find_cached_pattern(scan_dict, lk, sym)
+            if hit is not None:
+                return hit
     return None
+
+
+def _safe_detect_pattern(detector_fn: Any, sym: str, comp_name: str, *args, **kwargs) -> Optional[dict]:
+    try:
+        return detector_fn(sym, comp_name, *args, **kwargs)
+    except Exception as exc:
+        print(f"Chart overlay detector warning ({sym}): {exc}")
+        return None
 
 
 def _to_daily_fib_overlay(fib_pat: Optional[dict], daily_candles: list) -> Optional[dict]:
@@ -1745,8 +1764,10 @@ def api_chart(symbol: str):
         tf = tf_in
 
     cache_key = f"{sym}_{tf}_{strategy}"
-    if cache_key in _CHART_CACHE:
-        return jsonify(_CHART_CACHE[cache_key])
+    with _cache_lock:
+        cached_payload = _CHART_CACHE.get(cache_key)
+    if cached_payload is not None:
+        return jsonify(cached_payload)
 
     d_candles, w_candles = get_cached_candles(sym)
     h1_c, h4_c = (None, None)
@@ -1804,7 +1825,7 @@ def api_chart(symbol: str):
 
     comp_name = get_company_name(sym)
 
-    # Check warm scan cache first before doing extra geometry calculation
+    # Check warm scan cache first (across all cached indices) before falling back to live geometry
     asc = None
     symm = None
     falling_wedge = None
@@ -1812,71 +1833,62 @@ def api_chart(symbol: str):
     poleflag = None
     fib_pat = None
     cup = None
-
-    asc_cached = _SCAN_ASCENDING_CACHE.get(f"nifty500_{tf}") or next(
-        (v for k, v in _SCAN_ASCENDING_CACHE.items() if k.endswith(f"_{tf}")), None
-    )
-    tri_cached = _SCAN_TRIANGLES_CACHE.get(f"nifty500_{tf}") or next(
-        (v for k, v in _SCAN_TRIANGLES_CACHE.items() if k.endswith(f"_{tf}")), None
-    )
-    fw_cached = _SCAN_FALLING_WEDGE_CACHE.get(f"nifty500_{tf}") or next(
-        (v for k, v in _SCAN_FALLING_WEDGE_CACHE.items() if k.endswith(f"_{tf}")), None
-    )
-    dc_cached = _SCAN_DOWNWARD_CHANNEL_CACHE.get(f"nifty500_{tf}") or next(
-        (v for k, v in _SCAN_DOWNWARD_CHANNEL_CACHE.items() if k.endswith(f"_{tf}")), None
-    )
-    flag_cached = _SCAN_POLEFLAG_CACHE.get(f"nifty500_{tf}") or next(
-        (v for k, v in _SCAN_POLEFLAG_CACHE.items() if k.endswith(f"_{tf}")), None
-    )
-    fib_cached = _SCAN_FIB_CACHE.get(
-        f"nifty500_1h_{FIB_MIN_PRICE}_{FIB_MIN_AVG_VOL}"
-    ) or next(
-        (v for v in _SCAN_FIB_CACHE.values()), None
-    )
-    cup_cached = _SCAN_CUP_CACHE.get(f"nifty500_{tf}") or next(
-        (v for k, v in _SCAN_CUP_CACHE.items() if k.endswith(f"_{tf}")), None
-    )
+    tf_suffix = f"_{tf}"
 
     if strategy in ("ascending", "asc", "ascending_triangle"):
-        asc = _find_cached_pattern(asc_cached, "results", sym)
-        if asc is None:
-            asc = strategies.detect_ascending_triangle(sym, comp_name, candles, timeframe=tf)
+        asc = _find_cached_pattern_any(_SCAN_ASCENDING_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
+            strategies.detect_ascending_triangle, sym, comp_name, candles, timeframe=tf
+        )
     elif strategy in ("symmetrical", "symm"):
-        symm = _find_cached_pattern(tri_cached, "symmetrical", sym)
-        if symm is None:
-            symm = strategies.detect_symmetrical_triangle(sym, comp_name, candles, timeframe=tf)
+        symm = _find_cached_pattern_any(_SCAN_TRIANGLES_CACHE, tf_suffix, ("symmetrical",), sym) or _safe_detect_pattern(
+            strategies.detect_symmetrical_triangle, sym, comp_name, candles, timeframe=tf
+        )
     elif strategy in ("falling_wedge", "wedge", "fw"):
-        falling_wedge = _find_cached_pattern(fw_cached, "results", sym)
-        if falling_wedge is None:
-            falling_wedge = strategies.detect_falling_wedge(sym, comp_name, candles, timeframe=tf)
+        falling_wedge = _find_cached_pattern_any(_SCAN_FALLING_WEDGE_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
+            strategies.detect_falling_wedge, sym, comp_name, candles, timeframe=tf
+        )
     elif strategy in ("downward_channel", "falling_channel", "rising_channel", "channel", "dc"):
-        downward_channel = _find_cached_pattern(dc_cached, "results", sym)
-        if downward_channel is None:
-            downward_channel = strategies.detect_downward_channel(sym, comp_name, candles, timeframe=tf)
+        downward_channel = _find_cached_pattern_any(_SCAN_DOWNWARD_CHANNEL_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
+            strategies.detect_downward_channel, sym, comp_name, candles, timeframe=tf
+        )
     elif strategy in ("pole_and_flag", "flag"):
-        poleflag = _find_cached_pattern(flag_cached, "results", sym)
-        if poleflag is None:
-            poleflag = strategies.detect_pole_and_flag(sym, comp_name, candles, timeframe=tf)
+        poleflag = _find_cached_pattern_any(_SCAN_POLEFLAG_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
+            strategies.detect_pole_and_flag, sym, comp_name, candles, timeframe=tf
+        )
     elif is_fib_strat:
-        raw_fib = _find_cached_pattern(fib_cached, "results", sym)
+        raw_fib = _find_cached_pattern_any(_SCAN_FIB_CACHE, "", ("results",), sym)
         if raw_fib is None and d_candles and h1_c:
-            raw_fib = strategies.detect_fib_pullback(sym, comp_name, d_candles, h1_c)
+            raw_fib = _safe_detect_pattern(strategies.detect_fib_pullback, sym, comp_name, d_candles, h1_c)
         fib_pat = _to_daily_fib_overlay(raw_fib, d_candles) if (raw_fib and tf == "daily") else raw_fib
     elif strategy in ("cup_and_handle", "cup", "cuphandle"):
-        cup = _find_cached_pattern(cup_cached, "confirmed", sym) or _find_cached_pattern(cup_cached, "forming", sym)
-        if cup is None:
-            cup = strategies.detect_cup_and_handle(sym, comp_name, candles, timeframe=tf)
+        cup = _find_cached_pattern_any(_SCAN_CUP_CACHE, tf_suffix, ("confirmed", "forming"), sym) or _safe_detect_pattern(
+            strategies.detect_cup_and_handle, sym, comp_name, candles, timeframe=tf
+        )
     elif strategy in ("44ma", "ma44"):
         pass
     else:
-        asc = _find_cached_pattern(asc_cached, "results", sym) or strategies.detect_ascending_triangle(sym, comp_name, candles, timeframe=tf)
-        symm = _find_cached_pattern(tri_cached, "symmetrical", sym) or strategies.detect_symmetrical_triangle(sym, comp_name, candles, timeframe=tf)
-        falling_wedge = _find_cached_pattern(fw_cached, "results", sym) or strategies.detect_falling_wedge(sym, comp_name, candles, timeframe=tf)
-        downward_channel = _find_cached_pattern(dc_cached, "results", sym) or strategies.detect_downward_channel(sym, comp_name, candles, timeframe=tf)
-        poleflag = _find_cached_pattern(flag_cached, "results", sym) or strategies.detect_pole_and_flag(sym, comp_name, candles, timeframe=tf)
+        asc = _find_cached_pattern_any(_SCAN_ASCENDING_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
+            strategies.detect_ascending_triangle, sym, comp_name, candles, timeframe=tf
+        )
+        symm = _find_cached_pattern_any(_SCAN_TRIANGLES_CACHE, tf_suffix, ("symmetrical",), sym) or _safe_detect_pattern(
+            strategies.detect_symmetrical_triangle, sym, comp_name, candles, timeframe=tf
+        )
+        falling_wedge = _find_cached_pattern_any(_SCAN_FALLING_WEDGE_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
+            strategies.detect_falling_wedge, sym, comp_name, candles, timeframe=tf
+        )
+        downward_channel = _find_cached_pattern_any(_SCAN_DOWNWARD_CHANNEL_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
+            strategies.detect_downward_channel, sym, comp_name, candles, timeframe=tf
+        )
+        poleflag = _find_cached_pattern_any(_SCAN_POLEFLAG_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
+            strategies.detect_pole_and_flag, sym, comp_name, candles, timeframe=tf
+        )
         if tf == "1h" and d_candles and h1_c:
-            fib_pat = _find_cached_pattern(fib_cached, "results", sym) or strategies.detect_fib_pullback(sym, comp_name, d_candles, h1_c)
-        cup = _find_cached_pattern(cup_cached, "confirmed", sym) or _find_cached_pattern(cup_cached, "forming", sym) or strategies.detect_cup_and_handle(sym, comp_name, candles, timeframe=tf)
+            fib_pat = _find_cached_pattern_any(_SCAN_FIB_CACHE, "", ("results",), sym) or _safe_detect_pattern(
+                strategies.detect_fib_pullback, sym, comp_name, d_candles, h1_c
+            )
+        cup = _find_cached_pattern_any(_SCAN_CUP_CACHE, tf_suffix, ("confirmed", "forming"), sym) or _safe_detect_pattern(
+            strategies.detect_cup_and_handle, sym, comp_name, candles, timeframe=tf
+        )
 
     payload = {
         "symbol": sym,
@@ -1899,9 +1911,10 @@ def api_chart(symbol: str):
         "cup_and_handle_pattern": cup,
     }
 
-    if len(_CHART_CACHE) >= 150:
-        _CHART_CACHE.pop(next(iter(_CHART_CACHE)))
-    _CHART_CACHE[cache_key] = payload
+    with _cache_lock:
+        if len(_CHART_CACHE) >= 150:
+            _CHART_CACHE.pop(next(iter(_CHART_CACHE)), None)
+        _CHART_CACHE[cache_key] = payload
 
     return jsonify(payload)
 

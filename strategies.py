@@ -199,7 +199,7 @@ def get_status(
       2. 'Above (0–3%)' (Green): Close >= MA44 and Distance % <= +3.0%.
       3. 'Near Below (−1–0%)' (Orange): Close < MA44 and Distance % >= -1.0%.
     """
-    if not is_in_44ma_band(dist_pct):
+    if ma44 is None or close is None or not is_in_44ma_band(dist_pct):
         return None
 
     if touch:

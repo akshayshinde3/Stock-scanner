@@ -444,7 +444,7 @@ def detect_pole_and_flag(
 
         if avg_pole_vol < (FLAG_POLE_VOL_MULT * avg_pre_vol):
             if collect_diagnostics:
-                diag_reasons.append(f"Pole volume surge {avg_pole_vol / avg_pre_vol:.2f}x below required {FLAG_POLE_VOL_MULT:.2f}x.")
+                diag_reasons.append(f"Pole volume surge {avg_pole_vol / max(1.0, avg_pre_vol):.2f}x below required {FLAG_POLE_VOL_MULT:.2f}x.")
             continue
 
         # 4. Flag consolidation (starts strictly AFTER pole_top_idx)
@@ -626,6 +626,8 @@ def detect_pole_and_flag(
         line_end_x = fit_used_len - 1
         upper_line_now = upper_slope * flag_last_x + upper_intercept
         lower_line_now = lower_slope * flag_last_x + lower_intercept
+        if upper_line_now <= 0:
+            continue
 
         target = round(entry_price + pole_height, 2)
         risk = entry_price - stop_loss
