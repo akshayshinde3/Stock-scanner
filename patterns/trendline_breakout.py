@@ -276,8 +276,10 @@ def detect_trendline_breakout(
                     diag_reasons.append("Weekly breakout lacked >= 1.15x volume confirmation.")
                     continue
 
-                # Subsequent weeks must hold breakout and not chase > 18% above trendline
-                if any(closes[m] < (line_value(tl_slope, tl_int, m) * 0.99) for m in range(b_idx, n)):
+                # Subsequent weeks must hold above broken trendline (no failed breakout) and not chase > 18%
+                if any(closes[m] < line_value(tl_slope, tl_int, m) for m in range(b_idx, n)):
+                    continue
+                if b_offset == 2 and cmp_price < opens[-1] and cmp_price < (b_open + b_close) / 2.0:
                     continue
                 if cmp_price > (b_line * (1.0 + TL_MAX_CHASE_PCT)):
                     diag_reasons.append(f"Price ₹{cmp_price:.2f} already extended > 18% above trendline breakout.")
@@ -355,11 +357,16 @@ def detect_trendline_breakout(
                         }]
                         break
 
-            # C. Near Trendline Breakout (Forming Watchlist)
+            # C. Near Trendline Breakout (Forming Watchlist - reject failed breakouts)
             if status is None and (n - 1 - first_x) >= TL_MIN_SPAN_WEEKS and (n - 1) > last_touch_x:
-                if ((first_y - tl_at_n) / first_y) >= TL_MIN_DECLINE_PCT and _bodies_contained_until(n):
+                if (
+                    ((first_y - tl_at_n) / first_y) >= TL_MIN_DECLINE_PCT
+                    and _bodies_contained_until(n)
+                    and not any(closes[k] > line_value(tl_slope, tl_int, k) * (1.0 + TL_BREAKOUT_BUFFER) for k in range(first_x, n))
+                ):
                     approaching_rally = cmp_price >= (min(lows[max(first_x, n - 8) : n]) * 1.04)
-                    if approaching_rally and (tl_at_n * (1.0 - TL_FORMING_BAND_PCT)) <= cmp_price <= (tl_at_n * (1.0 + TL_BREAKOUT_BUFFER)):
+                    failed_intraday_tl = (highs[-1] > tl_at_n * 1.006 and cmp_price < opens[-1])
+                    if approaching_rally and not failed_intraday_tl and (tl_at_n * (1.0 - TL_FORMING_BAND_PCT)) <= cmp_price < tl_at_n:
                         status = "Near Trendline"
                         is_confirmed = False
                         breakout_idx = n - 1

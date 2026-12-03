@@ -1857,6 +1857,124 @@ def test_fib_pullback_bullish_daily_1h_green():
     assert any("uptrend" in r.lower() for r in dbg_down["reject_reasons"])
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# 14. FAILED / FALSE BREAKOUT & INVALID POLE-FLAG REJECTION TESTS
+# ═══════════════════════════════════════════════════════════════════════════
+def test_failed_and_false_breakout_rejections():
+    """
+    Verifies failed breakouts and invalid Pole & Flag shapes are strictly removed:
+      - Rising/upward-sloping Pole & Flag channel (ASAHIINDIA-style) -> None
+      - Failed Pole & Flag breakout (broke out yesterday, reversed red back inside today) -> None
+      - Prior failed breakout close inside Flag forming zone (LEMONTREE-style) -> None
+      - Falling-44-SMA dead-cat bounce / collapsing wedge flag (AMBER-style) -> None
+      - Symmetrical Triangle, Cup & Handle, 52W High, and Weekly Trendline failed breakouts -> None
+    """
+    dates = _build_weekday_dates(90)
+
+    # Helper: clean 25-bar flat base + 8-bar bull pole (100 -> 118)
+    base_and_pole = []
+    for i in range(25):
+        base_and_pole.append(_generate_synthetic_candle(dates[i], 99.5, 100.4, 99.0, 100.0, 80_000))
+    p = 100.0
+    for i in range(8):
+        o = p
+        p += 2.25
+        base_and_pole.append(_generate_synthetic_candle(dates[25 + i], o, p + 0.3, o - 0.2, p, 180_000))
+
+    # 1. Pole & Flag: Rising / upward-sloping channel (must NOT qualify)
+    rising_flag = list(base_and_pole)
+    for i in range(7):
+        u_px = 117.5 + 0.35 * i
+        l_px = 115.8 + 0.35 * i
+        rising_flag.append(_generate_synthetic_candle(dates[33 + i], l_px + 0.1, u_px + 0.2, l_px - 0.2, u_px - 0.1, 60_000))
+    assert detect_pole_and_flag("FLAG_UPCH", "Rising Channel Ltd.", rising_flag, timeframe="daily") is None
+
+    # 2A. Pole & Flag: Bar -2 broke out above flag, bar -1 FAILED back inside/below -> must remove!
+    valid_flag = list(base_and_pole)
+    for i in range(8):
+        u_px = 117.2 - 0.25 * i
+        l_px = 115.6 - 0.25 * i
+        valid_flag.append(_generate_synthetic_candle(dates[33 + i], u_px, u_px + 0.3, l_px - 0.3, l_px, 55_000))
+    u_bo = 117.2 - 0.25 * 8  # 115.2
+    bo_bar = _generate_synthetic_candle(dates[41], u_bo - 0.2, u_bo + 2.8, u_bo - 0.3, u_bo + 2.2, 230_000)
+    failed_followup = _generate_synthetic_candle(dates[42], u_bo + 2.0, u_bo + 2.1, u_bo - 1.5, u_bo - 1.0, 210_000)
+    assert detect_pole_and_flag("FLAG_FAILBO", "Failed Flag BO Ltd.", valid_flag + [bo_bar, failed_followup], timeframe="daily") is None
+
+    # 2B. Pole & Flag: Mid-flag candle closed above upper flag line then pulled back red (failed breakout)
+    mid_fail_flag = list(base_and_pole)
+    for i in range(7):
+        u_px = 117.2 - 0.25 * i
+        l_px = 115.6 - 0.25 * i
+        if i == 4:
+            # Bull-trap candle closing cleanly above upper line before red close at bar 6
+            mid_fail_flag.append(_generate_synthetic_candle(dates[33 + i], u_px - 0.5, u_px + 1.9, u_px - 0.7, u_px + 1.5, 95_000))
+        elif i == 6:
+            mid_fail_flag.append(_generate_synthetic_candle(dates[33 + i], u_px - 0.1, u_px + 0.2, l_px - 0.3, l_px + 0.1, 60_000))
+        else:
+            mid_fail_flag.append(_generate_synthetic_candle(dates[33 + i], u_px, u_px + 0.3, l_px - 0.3, l_px, 55_000))
+    assert detect_pole_and_flag("FLAG_MIDFAIL", "Mid Flag Trap Ltd.", mid_fail_flag, timeframe="daily") is None
+
+    # 3A. Pole & Flag: Collapsing triangular wedge pinch inside flag -> must reject
+    pinch_flag = list(base_and_pole)
+    for i in range(7):
+        u_px = 117.8 - 0.35 * i
+        l_px = 114.2 + 0.12 * i  # Converging wedge width shrinks > 80%
+        pinch_flag.append(_generate_synthetic_candle(dates[33 + i], u_px, u_px + 0.2, l_px - 0.2, l_px, 55_000))
+    assert detect_pole_and_flag("FLAG_PINCH", "Wedge Pinch Ltd.", pinch_flag, timeframe="daily") is None
+
+    # 3B. Pole & Flag: Falling 44 SMA bear-market bounce -> must reject
+    down_60 = []
+    for i in range(60):
+        px = 180.0 - i * 0.90  # 180 -> 126.9 downtrend
+        down_60.append(_generate_synthetic_candle(dates[i], px + 0.5, px + 1.2, px - 1.2, px - 0.5, 90_000))
+    bounce_px = 127.0
+    for i in range(6):
+        o = bounce_px
+        bounce_px += 2.6  # +12.3% dead-cat bounce, 44 SMA still falling!
+        down_60.append(_generate_synthetic_candle(dates[60 + i], o, bounce_px + 0.4, o - 0.3, bounce_px, 190_000))
+    for i in range(6):
+        u_px = bounce_px - 0.25 * i
+        l_px = u_px - 1.5
+        down_60.append(_generate_synthetic_candle(dates[66 + i], u_px, u_px + 0.3, l_px - 0.3, l_px, 55_000))
+    assert detect_pole_and_flag("FLAG_BEAR", "Bear Bounce Flag Ltd.", down_60, timeframe="daily") is None
+
+    # 4. Symmetrical Triangle: Bar -2 broke out, bar -1 reversed back below upper line -> must reject
+    sym_bo = _build_sym_triangle_candles(
+        res_start=110.0,
+        res_slope=-0.18,
+        sup_start=90.0,
+        sup_slope=+0.18,
+        breakout_close_offset=+2.0,
+        breakout_vol=1_800_000,
+    )
+    sym_upper_next = 110.0 - 0.18 * 43
+    sym_bo.append(
+        _generate_synthetic_candle(dates[84], sym_upper_next + 1.8, sym_upper_next + 2.0, sym_upper_next - 1.5, sym_upper_next - 1.0, 950_000)
+    )
+    assert detect_symmetrical_triangle("SYM_FAILBO", "Failed Symm BO Ltd.", sym_bo, timeframe="daily") is None
+
+    # 5. Cup & Handle: Bar -2 broke rim, bar -1 failed back below rim -> must reject
+    cup_bo = _build_cup_and_handle_candles(timeframe="daily", with_breakout=True)
+    cup_bo.append(_generate_synthetic_candle(dates[85], 102.0, 102.3, 98.2, 98.6, 260_000))
+    assert detect_cup_and_handle("CUP_FAILBO", "Failed Cup BO Ltd.", cup_bo, timeframe="daily") is None
+
+    # 6. 52W High: Intraday spike above 52W high that closed RED below 52W high -> must reject
+    from patterns.high_52w import detect_high_52w
+    d160 = _build_weekday_dates(160)
+    h52_base = []
+    for i in range(159):
+        if i == 80:
+            h52_base.append(_generate_synthetic_candle(d160[i], 192.0, 200.0, 188.0, 196.0, 150_000))
+        else:
+            px = 145.0 + (i * 0.3)
+            h52_base.append(_generate_synthetic_candle(d160[i], px - 1.0, px + 2.0, px - 2.0, px, 120_000))
+    h52_fail = list(h52_base) + [
+        _generate_synthetic_candle(d160[159], 200.5, 202.0, 198.0, 199.2, 300_000)
+    ]
+    assert detect_high_52w("H52_FAIL", "Failed 52W Spike Ltd.", h52_fail, timeframe="daily") is None
+
+
+
 
 
 

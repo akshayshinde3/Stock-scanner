@@ -509,22 +509,32 @@ def detect_symmetrical_triangle(
         breakout_date = None
         breakout_bar_idx = None
 
-        # Check Confirmed Bullish Breakout in last 2 completed bars
+        # Check Confirmed Bullish Breakout in last 2 completed bars (no failed breakouts)
+        close_viol_tol = max(cur_atr * 0.20, avg_price * 0.002)
         for b_offset in (1, 2):
             b_idx = pat_len - b_offset
             if b_idx < 4:
                 continue
             b_close = window_closes[b_idx]
             b_open = window_opens[b_idx]
+            b_range = max(1e-9, window_highs[b_idx] - window_lows[b_idx])
             b_vol = window_volumes[b_idx]
             b_upper = line_value(res_slope, res_intercept, b_idx)
             b_start = max(0, b_idx - 20)
             b_v20 = sum(window_volumes[b_start:b_idx]) / max(1, b_idx - b_start)
 
-            if b_close > b_open and b_close > (b_upper * (1.0 + SYM_BREAKOUT_PRICE_BUFFER)):
+            if (
+                b_close > b_open
+                and ((b_close - b_open) / b_range) >= 0.30
+                and b_close > (b_upper * (1.0 + SYM_BREAKOUT_PRICE_BUFFER))
+            ):
                 if b_vol >= (SYM_BREAKOUT_VOL_MULT * b_v20) and cur_close <= (b_upper * (1.0 + SYM_MAX_CHASE_PCT)):
-                    if b_offset == 2 and cur_close < upper_now:
-                        continue
+                    if b_offset == 2:
+                        if (
+                            cur_close < max(upper_now, b_upper) * (1.0 + SYM_BREAKOUT_PRICE_BUFFER)
+                            or (cur_close < cur_open and cur_close < (b_open + b_close) / 2.0)
+                        ):
+                            continue
                     pre_ok, _ = _validate_symmetrical_touches(
                         res_sh, sl_in_pat, res_touches, sup_touches,
                         res_slope, res_intercept, sup_slope, sup_intercept,
@@ -533,7 +543,7 @@ def detect_symmetrical_triangle(
                     )
                     if not pre_ok:
                         continue
-                    if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(res_touches[0][0], b_idx)):
+                    if any(window_closes[k] > line_value(res_slope, res_intercept, k) + close_viol_tol for k in range(res_touches[0][0], b_idx)):
                         continue
                     apex_progress = b_idx / x_apex
                     if SYM_APEX_PROGRESS_MIN <= apex_progress <= SYM_APEX_PROGRESS_MAX:
@@ -569,7 +579,9 @@ def detect_symmetrical_triangle(
                     )
                     if not pre_ok:
                         continue
-                    if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(res_touches[0][0], prior_idx)):
+                    if any(window_closes[k] > line_value(res_slope, res_intercept, k) + close_viol_tol for k in range(res_touches[0][0], prior_idx)):
+                        continue
+                    if any(window_closes[m] < line_value(res_slope, res_intercept, m) * 0.995 for m in range(prior_idx + 1, pat_len)):
                         continue
                     apex_progress = prior_idx / x_apex
                     if SYM_APEX_PROGRESS_MIN <= apex_progress <= SYM_APEX_PROGRESS_MAX:
@@ -590,13 +602,14 @@ def detect_symmetrical_triangle(
                                 stop_loss = round(retest_low - (SYM_STOP_ATR_MULT * cur_atr), 2)
                                 break
 
-        # Check Forming (Bullish Breakout Watch near apex)
+        # Check Forming (Bullish Breakout Watch near apex, rejecting failed breakouts)
         if not status:
-            if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(res_touches[0][0], pat_len)):
+            if any(window_closes[k] > line_value(res_slope, res_intercept, k) + close_viol_tol for k in range(res_touches[0][0], pat_len)):
                 if collect_diagnostics:
-                    diag_reasons.append("Upper descending body line violated prior to forming zone.")
+                    diag_reasons.append("Upper descending body line violated (failed breakout) prior to forming zone.")
                 continue
-            if (upper_now * (1.0 - SYM_FORMING_BAND_PCT)) <= cur_close < (upper_now * (1.0 + SYM_BREAKOUT_PRICE_BUFFER)):
+            failed_intraday_bo = (cur_high > upper_now * 1.005 and cur_close < cur_open)
+            if not failed_intraday_bo and (upper_now * (1.0 - SYM_FORMING_BAND_PCT)) <= cur_close < upper_now:
                 current_progress = (pat_len - 1) / x_apex
                 if SYM_APEX_PROGRESS_MIN <= current_progress <= SYM_APEX_PROGRESS_MAX:
                     status = "Forming"

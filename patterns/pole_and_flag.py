@@ -65,7 +65,7 @@ def _select_strong_body_flag_line(
     (never wicks), selecting the outer body envelope so normal wicks may protrude
     while real candle bodies stay tightly aligned along the channel boundary.
     """
-    body_tol = max(tolerance * 0.85, avg_flag_price * 0.004)
+    body_tol = max(avg_flag_price * 0.0025, min(tolerance * 0.45, avg_flag_price * 0.0045))
     min_span = max(2, fit_len // 3)
 
     # Prefer strong-body confirmed pivots first, then all confirmed body pivots
@@ -78,7 +78,7 @@ def _select_strong_body_flag_line(
         cand_indices = list(range(fit_len))
 
     # Build candidate pivot list: combine confirmed body pivots with strong-body half-extrema
-    best_score = (-1, -1, -1.0)
+    best_score = (-1, -1, -1, -1, -1.0)
     best_line: Optional[Tuple[float, float, float]] = None
 
     for i_idx in range(len(cand_indices) - 1):
@@ -139,7 +139,7 @@ def _select_strong_body_flag_line(
     if best_line is not None:
         return best_line
 
-    # Fallback: half-split selecting strong-body extrema first, then any body extrema
+    # Fallback: half-split selecting strong-body extrema first, then checking slope & containment
     half = max(1, fit_len // 2)
     left_pool = [k for k in range(half) if is_strong[k]] or list(range(half))
     right_pool = [k for k in range(half, fit_len) if is_strong[k]] or list(range(half, fit_len))
@@ -153,6 +153,15 @@ def _select_strong_body_flag_line(
         return None
     pts = [(i1, c_body_vals[i1]), (i2, c_body_vals[i2])]
     s, b, r2, _ = fit_line_through_pivots(pts)
+    norm_s = s / avg_flag_price
+    if not (FLAG_SLOPE_NORM_MIN <= norm_s <= FLAG_SLOPE_NORM_MAX):
+        return None
+    if line_type == "upper":
+        if any(c_body_vals[k] > (s * k + b + body_tol) for k in range(fit_len)):
+            return None
+    else:
+        if any(c_body_vals[k] < (s * k + b - body_tol) for k in range(fit_len)):
+            return None
     return s, b, r2
 
 
@@ -228,28 +237,33 @@ def _fit_flag_channel(
         return None
     if not (FLAG_SLOPE_NORM_MIN <= norm_lower_slope <= FLAG_SLOPE_NORM_MAX):
         return None
+    # Bull flag channel cannot drift noticeably upward overall
+    if (norm_upper_slope + norm_lower_slope) > 0.0001:
+        return None
     if upper_r2 < FLAG_MIN_R2 and lower_r2 < FLAG_MIN_R2:
         return None
     if abs(norm_upper_slope - norm_lower_slope) > FLAG_MAX_SLOPE_DIFF_NORM:
         return None
 
-    # Prevent diverging megaphone shapes, overly wide boxes, & floating lines
+    # Prevent diverging megaphones, collapsing wedges, overly wide boxes, & floating lines
     width_start = upper_intercept - lower_intercept
     width_end = (upper_slope * (fit_len - 1) + upper_intercept) - (lower_slope * (fit_len - 1) + lower_intercept)
     if width_start <= 0 or width_end <= 0:
         return None
     if (width_start / avg_flag_price) > 0.065:
         return None
-    if width_end > (1.25 * width_start):
+    if width_end > (1.15 * width_start) or width_end < (0.50 * width_start):
         return None
 
-    # Candle bodies inside the flag must stay bounded inside the body channel (allowing normal wicks)
-    body_tol = tolerance * 0.95
-    wick_tol = tolerance * 2.60
+    # Strict body containment + reject prior failed breakout / breakdown closes inside flag
+    body_tol = max(avg_flag_price * 0.0025, min(tolerance * 0.40, avg_flag_price * 0.0045))
+    wick_tol = max(avg_flag_price * 0.013, min(tolerance * 2.0, width_start * 1.15))
     for k in range(fit_len):
         u_k = upper_slope * k + upper_intercept
         l_k = lower_slope * k + lower_intercept
         if c_body_highs[k] > (u_k + body_tol) or c_body_lows[k] < (l_k - body_tol):
+            return None
+        if c_closes[k] > (u_k * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER)) or c_closes[k] < (l_k * 0.998):
             return None
         if c_highs[k] > (u_k + wick_tol) or c_lows[k] < (l_k - wick_tol):
             return None
@@ -285,7 +299,7 @@ def detect_pole_and_flag(
     min_fit_len = 3 if is_weekly else 5
 
     total_candles = len(candles)
-    min_required_bars = pole_max_bars + flag_max_bars + 25
+    min_required_bars = (20 if is_weekly else 40)
     diag_reasons: List[str] = []
 
     if total_candles < min_required_bars:
@@ -294,7 +308,7 @@ def detect_pole_and_flag(
             return None, [reason]
         return None
 
-    eval_len = min(total_candles, pole_max_bars + flag_max_bars + 60)
+    eval_len = min(total_candles, pole_max_bars + flag_max_bars + 75)
     eval_candles = candles[-eval_len:]
     opens = [float(c[1]) for c in eval_candles]
     highs = [float(c[2]) for c in eval_candles]
@@ -306,6 +320,17 @@ def detect_pole_and_flag(
 
     cmp_price = closes[-1]
     last_idx = len(eval_candles) - 1
+
+    # When full market history is present, reject downtrending / falling-44-SMA dead-cat bounces
+    if total_candles >= 55 and len(closes) >= 54:
+        sma44_now = sum(closes[-44:]) / 44.0
+        sma44_prev10 = sum(closes[-54:-10]) / 44.0
+        if cmp_price <= sma44_now or sma44_now < (sma44_prev10 * 0.998):
+            reason = (
+                f"Downtrend / falling 44 SMA rejected (CMP ₹{cmp_price:.2f}, "
+                f"44 SMA now ₹{sma44_now:.2f} vs 10B ago ₹{sma44_prev10:.2f})."
+            )
+            return (None, [reason]) if collect_diagnostics else None
 
     # Fast pre-filter
     look_start = max(0, last_idx - (flag_max_bars + pole_max_bars))
@@ -346,12 +371,15 @@ def detect_pole_and_flag(
         pole_top_high = highs[pole_top_idx]
         pole_top_close = closes[pole_top_idx]
 
-        # Ensure pole top is near at least a 50-bar high (filters out mid-downtrend bounces like HIKAL)
+        # Ensure pole top is near prior macro highs (filters dead-cat bounces off deeper highs)
         prior_50_high = max(highs[max(0, pole_top_idx - 50) : pole_top_idx + 1])
-        if prior_50_high > 0 and pole_top_high < (0.92 * prior_50_high):
+        prior_90_high = max(highs[max(0, pole_top_idx - 90) : pole_top_idx + 1])
+        if (prior_50_high > 0 and pole_top_high < (0.92 * prior_50_high)) or (
+            total_candles >= 75 and prior_90_high > 0 and pole_top_close < (0.89 * prior_90_high)
+        ):
             if collect_diagnostics:
                 diag_reasons.append(
-                    f"Pole top ₹{pole_top_high:.2f} is below 92% of 50-bar high ₹{prior_50_high:.2f} (not near momentum highs)."
+                    f"Pole top ₹{pole_top_high:.2f} is below momentum highs (50B ₹{prior_50_high:.2f} / 90B ₹{prior_90_high:.2f})."
                 )
             continue
 
@@ -453,7 +481,7 @@ def detect_pole_and_flag(
         channel_fit = None
         fit_used_len = flag_len
 
-        # A. Confirmed Breakout in last 2 bars
+        # A. Confirmed Breakout in last 2 bars (must hold breakout above upper flag line without failing)
         for b_offset in (1, 2):
             b_idx = flag_len - b_offset
             if b_idx < min_fit_len:
@@ -466,15 +494,32 @@ def detect_pole_and_flag(
                 continue
             u_slope, u_int, u_r2, l_slope, l_int, l_r2, avg_f_vol = fit_res
             b_upper = u_slope * b_idx + u_int
+            upper_now_b = u_slope * (flag_len - 1) + u_int
+            lower_now_b = l_slope * (flag_len - 1) + l_int
             b_open = flag_opens[b_idx]
+            b_high = flag_highs[b_idx]
+            b_low = flag_lows[b_idx]
             b_close = flag_closes[b_idx]
             b_vol = flag_vols[b_idx]
+            b_range = max(1e-9, b_high - b_low)
             global_b_idx = flag_start_idx + b_idx
             b_start_v = max(0, global_b_idx - 20)
             b_v20 = sum(volumes[b_start_v:global_b_idx]) / max(1, global_b_idx - b_start_v)
 
-            if b_close > b_open and b_close > (b_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER)):
+            if (
+                b_close > b_open
+                and ((b_close - b_open) / b_range) >= 0.38
+                and b_close > (b_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER))
+            ):
                 if b_vol >= (FLAG_BREAKOUT_VOL_MULT * b_v20) and cmp_price <= (b_upper * (1.0 + FLAG_MAX_CHASE_PCT)):
+                    # Subsequent bar (when b_offset == 2) must hold breakout cleanly (no failed breakout!)
+                    if b_offset == 2:
+                        if (
+                            cmp_price < max(upper_now_b, b_upper) * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER)
+                            or flag_lows[-1] < lower_now_b
+                            or (cmp_price < flag_opens[-1] and cmp_price < (b_open + b_close) / 2.0)
+                        ):
+                            continue
                     status = "Pole & Flag Breakout"
                     entry_type = "Flag Breakout Direct"
                     entry_price = round(cmp_price, 2)
@@ -485,7 +530,7 @@ def detect_pole_and_flag(
                     fit_used_len = b_idx
                     break
 
-        # B. Retest Entry (requires volume-confirmed breakout + recent pullback near upper body line)
+        # B. Retest Entry (requires volume-confirmed breakout + recent pullback holding above upper body line)
         if not status and flag_len >= (min_fit_len + FLAG_RETEST_LOOKBACK_MIN):
             for r_offset in range(FLAG_RETEST_LOOKBACK_MIN, min(flag_len - min_fit_len, FLAG_RETEST_LOOKBACK_MAX) + 1):
                 p_idx = flag_len - 1 - r_offset
@@ -508,10 +553,20 @@ def detect_pole_and_flag(
                 if flag_vols[p_idx] < (FLAG_BREAKOUT_VOL_MULT * p_v20):
                     continue
 
-                if flag_closes[p_idx] > flag_opens[p_idx] and flag_closes[p_idx] > (p_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER)):
-                    # Retest must be active in last 2 bars and price still within 2.5% of breakout level
+                p_range = max(1e-9, flag_highs[p_idx] - flag_lows[p_idx])
+                if (
+                    flag_closes[p_idx] > flag_opens[p_idx]
+                    and ((flag_closes[p_idx] - flag_opens[p_idx]) / p_range) >= 0.35
+                    and flag_closes[p_idx] > (p_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER))
+                ):
+                    # Ensure post-breakout bars did not fail deep back inside the flag
+                    if any(flag_closes[m] < (u_slope * m + u_int) * 0.995 for m in range(p_idx + 1, flag_len)):
+                        continue
                     recent_retest_low = min(flag_lows[-2:])
-                    if recent_retest_low <= (upper_now_r + tolerance) and cmp_price >= upper_now_r:
+                    cur_rng = max(1e-9, flag_highs[-1] - flag_lows[-1])
+                    cur_lwick = min(flag_opens[-1], cmp_price) - flag_lows[-1]
+                    cur_bullish_react = (cmp_price > flag_opens[-1]) or ((cur_lwick / cur_rng) >= 0.35)
+                    if recent_retest_low <= (upper_now_r + tolerance) and cmp_price >= upper_now_r and cur_bullish_react:
                         if cmp_price <= (upper_now_r * 1.025):
                             status = "Pole & Flag Retest"
                             entry_type = "Flag Retest Entry"
@@ -522,7 +577,7 @@ def detect_pole_and_flag(
                             fit_used_len = p_idx
                             break
 
-        # C. Forming Watchlist (coiling cleanly inside strong-body flag channel)
+        # C. Forming Watchlist (coiling cleanly inside strong-body flag channel with NO failed breakout)
         if not status and flag_len <= flag_max_bars:
             fit_res = _fit_flag_channel(
                 flag_opens, flag_highs, flag_lows, flag_closes, flag_vols, flag_len,
@@ -531,7 +586,17 @@ def detect_pole_and_flag(
             if fit_res:
                 u_slope, u_int, u_r2, l_slope, l_int, l_r2, avg_f_vol = fit_res
                 upper_now_f = u_slope * (flag_len - 1) + u_int
-                if (upper_now_f * (1.0 - FLAG_FORMING_BAND_PCT)) <= cmp_price < (upper_now_f * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER)):
+                lower_now_f = l_slope * (flag_len - 1) + l_int
+                # Reject failed intraday breakout rejection on final candle or weak close below lower support
+                failed_intraday_bo = (
+                    (flag_highs[-1] > upper_now_f * 1.005 and cmp_price < flag_opens[-1])
+                    or (flag_len >= 2 and flag_closes[-2] > (u_slope * (flag_len - 2) + u_int) and cmp_price < flag_opens[-1])
+                )
+                if (
+                    not failed_intraday_bo
+                    and cmp_price >= lower_now_f
+                    and (upper_now_f * (1.0 - FLAG_FORMING_BAND_PCT)) <= cmp_price < upper_now_f
+                ):
                     status = "Pole & Flag Forming"
                     entry_type = "Flag Forming Watchlist"
                     entry_price = round(upper_now_f * 1.002, 2)

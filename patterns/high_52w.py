@@ -109,16 +109,19 @@ def detect_high_52w(
     prev_close = float(window[-2][4]) if len(window) >= 2 else cur_open
     day_change_pct = round(((cur_close - prev_close) / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
 
-    # Determine status
+    # Determine status (strictly excluding failed intraday 52W High reversals closing red below 52W high)
     status = None
     is_confirmed = False
-    if cur_close > prior_52w_high:
+    cur_rng = max(1e-9, cur_high - cur_low)
+    failed_52w_reversal = (cur_high >= prior_52w_high * 1.003 and cur_close < cur_open and cur_close < prior_52w_high)
+
+    if cur_close > prior_52w_high and (cur_close >= cur_open or cur_close >= (cur_low + 0.45 * cur_rng)):
         status = "52W High Breakout"
         is_confirmed = True
-    elif cur_high >= prior_52w_high and cur_close >= (high_52w * HIGH52_CLOSE_HOLD_MIN_PCT):
+    elif cur_high >= prior_52w_high and cur_close >= prior_52w_high and cur_close >= cur_open and cur_close >= (high_52w * HIGH52_CLOSE_HOLD_MIN_PCT):
         status = "New 52W High"
         is_confirmed = True
-    elif cur_close >= (prior_52w_high * (1.0 - HIGH52_NEAR_BAND_PCT)):
+    elif not failed_52w_reversal and cur_close < prior_52w_high and cur_close >= (prior_52w_high * (1.0 - HIGH52_NEAR_BAND_PCT)):
         status = "Near 52W High"
         is_confirmed = False
 

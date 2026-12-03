@@ -124,11 +124,11 @@ FLAG_DAILY_FLAG_MIN_BARS = 5
 FLAG_DAILY_FLAG_MAX_BARS = 20
 FLAG_MAX_RETRACE = 0.50            # Flag retrace <= 50% of pole
 
-# Flag shape: parallel downward or tight horizontal channel
+# Flag shape: parallel downward or flat horizontal channel (no rising bear wedges)
 FLAG_SLOPE_NORM_MIN = -0.008       # -0.8% per bar
-FLAG_SLOPE_NORM_MAX = 0.0008       # +0.08% per bar
+FLAG_SLOPE_NORM_MAX = 0.0001       # <= +0.01% per bar (flat or downward-sloping only)
 FLAG_MIN_R2 = 0.40
-FLAG_MAX_SLOPE_DIFF_NORM = 0.0018  # Parallel check: difference <= 0.18% per bar
+FLAG_MAX_SLOPE_DIFF_NORM = 0.0012  # Strict parallel check: difference <= 0.12% per bar
 
 FLAG_VOL_CONTRACTION_MAX = 0.85    # Flag consolidation avg vol < 85% of pole avg vol
 FLAG_BREAKOUT_PRICE_BUFFER = 0.002 # Close > upper line * 1.002
