@@ -35,8 +35,11 @@ from patterns.config import (
     FIB_ZONE_TOL_PCT,
     FIB_1H_MIN_BODY_RATIO,
     FIB_1H_MAX_UPPER_WICK_RATIO,
+    FIB_1H_MIN_BODY_PCT,
+    FIB_D1_MIN_VOL_MULT,
     FIB_MIN_PRICE,
     FIB_MIN_AVG_VOL,
+    MIN_AVG_DAILY_TURNOVER_INR,
 )
 from patterns.geometry import atr
 
@@ -285,11 +288,21 @@ def _evaluate_fib_pullback_core(
             diag.append(f"❌ CMP ₹{cmp_price:.2f} below ₹{min_price:.0f} minimum filter.")
         return None, diag
 
-    recent_daily_vols = [float(c[5]) for c in daily_candles[max(0, d1_idx - 19):d1_idx + 1]]
+    recent_daily_slice = daily_candles[max(0, d1_idx - 19):d1_idx + 1]
+    recent_daily_vols = [float(c[5]) for c in recent_daily_slice]
     avg_daily_vol = sum(recent_daily_vols) / max(1, len(recent_daily_vols))
     if avg_daily_vol < min_avg_vol:
         if collect_diagnostics:
             diag.append(f"❌ 20D avg volume {int(avg_daily_vol):,} below {min_avg_vol:,}.")
+        return None, diag
+
+    avg_daily_turnover = sum(float(c[4]) * float(c[5]) for c in recent_daily_slice) / max(1, len(recent_daily_slice))
+    if avg_daily_turnover < MIN_AVG_DAILY_TURNOVER_INR:
+        if collect_diagnostics:
+            diag.append(
+                f"❌ 20D avg turnover ₹{avg_daily_turnover / 1e7:.2f} Cr below "
+                f"₹{MIN_AVG_DAILY_TURNOVER_INR / 1e7:.1f} Cr liquidity floor."
+            )
         return None, diag
 
     # 1. Daily uptrend check
@@ -301,11 +314,22 @@ def _evaluate_fib_pullback_core(
     if collect_diagnostics:
         diag.append(f"✓ Daily Uptrend passed (+{trend_gain_pct:.1f}% advance, Close > 20 SMA > 50 SMA rising).")
 
-    # 2. Previous Daily green bullish candle check
+    # 2. Previous Daily green bullish candle check + D-1 volume support
     daily_pattern, candle_err = _classify_bullish_daily_candle(daily_candles, d1_idx)
     if not daily_pattern:
         if collect_diagnostics and candle_err:
             diag.append(f"❌ {candle_err}")
+        return None, diag
+
+    d1_vol = float(daily_candles[d1_idx][5])
+    prior_vols = [float(c[5]) for c in daily_candles[max(0, d1_idx - 20):d1_idx]]
+    avg_prior_20_vol = sum(prior_vols) / max(1, len(prior_vols)) if prior_vols else d1_vol
+    if d1_vol <= 0 or (avg_prior_20_vol > 0 and d1_vol < (FIB_D1_MIN_VOL_MULT * avg_prior_20_vol)):
+        if collect_diagnostics:
+            vr = d1_vol / max(1.0, avg_prior_20_vol)
+            diag.append(
+                f"❌ D-1 bullish daily candle volume {vr:.2f}x below {FIB_D1_MIN_VOL_MULT:.2f}x 20D average."
+            )
         return None, diag
 
     prev_bar = daily_candles[d1_idx]
@@ -343,12 +367,16 @@ def _evaluate_fib_pullback_core(
     qualifying_1h_bars: List[Tuple[int, list]] = []
     for idx, b in enumerate(d0_closed_bars):
         bo, bh, bl, bc = float(b[1]), float(b[2]), float(b[3]), float(b[4])
-        brng = max(1e-9, bh - bl)
+        if bh <= bl or bo <= 0:
+            continue
+        brng = bh - bl
         bbody = bc - bo
-        # Strict closing GREEN 1H candle
+        # Strict closing strong GREEN 1H candle (reject weak bodies & shooting-star upper wicks)
         if bbody <= 0:
             continue
         if (bbody / brng) < FIB_1H_MIN_BODY_RATIO:
+            continue
+        if (bbody / bo) < FIB_1H_MIN_BODY_PCT:
             continue
         if ((bh - bc) / brng) > FIB_1H_MAX_UPPER_WICK_RATIO:
             continue

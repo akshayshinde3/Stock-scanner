@@ -18,7 +18,126 @@ from patterns.config import (
     ATR_PERIOD,
     TOLERANCE_PRICE_PCT,
     TOLERANCE_ATR_MULT,
+    MIN_SCAN_PRICE,
+    MIN_AVG_DAILY_TURNOVER_INR,
+    MIN_ACTIVE_VOL_BARS_RATIO,
 )
+
+
+def current_ist_dt() -> dt.datetime:
+    """Returns current timezone-naive IST datetime (UTC + 05:30)."""
+    return dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)
+
+
+def adjusted_bar_volume(
+    vol: float,
+    bar_date_str: str,
+    timeframe: str = "daily",
+    now_ist: Optional[dt.datetime] = None,
+) -> float:
+    """
+    Normalizes partial volume on a live unclosed NSE session (Daily during 09:15–15:30 IST,
+    or Weekly during an unfinished Mon–Fri week) so early-session / Mon–Wed breakouts
+    are compared fairly against full-bar averages without inflating opening-minute ticks.
+    Historical closed bars are always returned verbatim.
+    """
+    raw_vol = float(vol)
+    if raw_vol <= 0 or not bar_date_str:
+        return raw_vol
+
+    ist = now_ist if now_ist is not None else current_ist_dt()
+    if ist.weekday() >= 5:
+        return raw_vol
+
+    try:
+        bar_d = dt.date.fromisoformat(str(bar_date_str)[:10])
+    except ValueError:
+        return raw_vol
+
+    tf_norm = timeframe.lower().strip()
+    now_mins = ist.hour * 60 + ist.minute
+    open_mins = 9 * 60 + 15
+    close_mins = 15 * 60 + 30
+
+    if tf_norm == "daily":
+        if bar_d == ist.date() and open_mins <= now_mins < close_mins:
+            elapsed_frac = (now_mins - open_mins) / 375.0
+            # Floor at 0.25 (max 4x projection) so opening-minute ticks cannot spoof a breakout
+            return raw_vol / max(elapsed_frac, 0.25)
+        return raw_vol
+
+    if tf_norm == "weekly":
+        if bar_d.isocalendar()[:2] == ist.date().isocalendar()[:2]:
+            before_fri_close = (ist.weekday() < 4) or (ist.weekday() == 4 and now_mins < close_mins)
+            if before_fri_close:
+                if now_mins < open_mins:
+                    day_frac = 0.0
+                elif now_mins < close_mins:
+                    day_frac = (now_mins - open_mins) / 375.0
+                else:
+                    day_frac = 1.0
+                week_elapsed_days = ist.weekday() + day_frac
+                week_frac = max(week_elapsed_days / 5.0, 0.25)
+                return raw_vol / week_frac
+        return raw_vol
+
+    return raw_vol
+
+
+def passes_basic_liquidity(
+    candles: list,
+    timeframe: str = "daily",
+    min_price: float = MIN_SCAN_PRICE,
+    min_daily_turnover: float = MIN_AVG_DAILY_TURNOVER_INR,
+) -> Tuple[bool, Optional[str]]:
+    """
+    Fast shared NSE liquidity & tradeability gate:
+      - Minimum CMP price (default ₹30)
+      - Non-zero latest volume and price range
+      - 20-bar trailing average daily traded value >= min_daily_turnover (default ₹2 Cr/day)
+      - Consistent non-zero volume & non-frozen sessions (excludes illiquid/circuit junk).
+    """
+    if not candles:
+        return False, "No candle data available."
+
+    cmp_price = float(candles[-1][4])
+    if min_price > 0 and cmp_price < min_price:
+        return False, f"Filtered out: CMP ₹{cmp_price:.2f} below ₹{min_price:.0f} minimum."
+
+    cur_vol = float(candles[-1][5])
+    if cur_vol <= 0:
+        return False, "Filtered out: zero latest trading volume."
+
+    n = len(candles)
+    # Use completed trailing bars when sufficient history exists so a live partial bar never skews averages
+    hist = candles[-21:-1] if n >= 21 else candles
+    win_len = len(hist)
+    is_weekly = (timeframe.lower().strip() == "weekly")
+
+    traded_vals = [float(c[4]) * float(c[5]) for c in hist]
+    avg_bar_tv = sum(traded_vals) / max(1, win_len)
+    avg_daily_tv = (avg_bar_tv / 5.0) if is_weekly else avg_bar_tv
+
+    if min_daily_turnover > 0 and avg_daily_tv < min_daily_turnover:
+        return (
+            False,
+            f"Low liquidity: 20-bar avg daily turnover ₹{avg_daily_tv / 1e7:.2f} Cr "
+            f"below ₹{min_daily_turnover / 1e7:.1f} Cr minimum.",
+        )
+
+    active_bars = sum(1 for c in hist if float(c[5]) > 0)
+    req_active = max(1, int(win_len * MIN_ACTIVE_VOL_BARS_RATIO))
+    if active_bars < req_active:
+        return (
+            False,
+            f"Illiquid counter: only {active_bars}/{win_len} recent bars had active volume.",
+        )
+
+    zero_rng_bars = sum(1 for c in hist if float(c[2]) <= float(c[3]))
+    if zero_rng_bars > max(2, int(win_len * 0.20)):
+        return False, f"Excluded frozen/circuit stock: {zero_rng_bars} zero-range sessions."
+
+    return True, None
 
 
 def atr(candles: Any, period: int = ATR_PERIOD) -> float:
@@ -184,6 +303,35 @@ def confirmed_pivots(
     filtered_sl = filter_separation(raw_sl, is_high=False)
 
     return filtered_sh, filtered_sl
+
+
+def merge_multiscale_pivots(
+    highs: List[float],
+    lows: List[float],
+    base_window: int = DEFAULT_PIVOT_WINDOW,
+    min_sep: int = DEFAULT_MIN_SEPARATION,
+) -> Tuple[List[Tuple[int, float]], List[Tuple[int, float]]]:
+    """Combines base and macro swing pivots so 6M–2Y patterns retain major outer bounds."""
+    sh2, sl2 = confirmed_pivots(highs, lows, window=base_window, min_separation=min_sep)
+    sh4, sl4 = confirmed_pivots(
+        highs, lows, window=max(3, base_window + 2), min_separation=max(4, min_sep + 2)
+    )
+
+    def _dedup(items: List[Tuple[int, float]], is_high: bool) -> List[Tuple[int, float]]:
+        merged: Dict[int, float] = {}
+        for idx, px in items:
+            merged[idx] = px
+        ordered = sorted(merged.items(), key=lambda x: x[0])
+        out: List[Tuple[int, float]] = []
+        for idx, px in ordered:
+            if out and (idx - out[-1][0]) < min_sep:
+                if (is_high and px > out[-1][1]) or ((not is_high) and px < out[-1][1]):
+                    out[-1] = (idx, px)
+            else:
+                out.append((idx, px))
+        return out
+
+    return _dedup(sh2 + sh4, is_high=True), _dedup(sl2 + sl4, is_high=False)
 
 
 def line_value(slope: float, intercept: float, i: Union[int, float]) -> float:

@@ -39,6 +39,7 @@ from patterns.config import (
     FLAG_WEEKLY_POLE_MAX_BARS,
     FLAG_WEEKLY_FLAG_MIN_BARS,
     FLAG_WEEKLY_FLAG_MAX_BARS,
+    MAX_BREAKOUT_GAP_OPEN_PCT,
 )
 from patterns.geometry import (
     atr,
@@ -46,6 +47,8 @@ from patterns.geometry import (
     fit_line_through_pivots,
     touches_on_line,
     compute_tolerance,
+    adjusted_bar_volume,
+    passes_basic_liquidity,
 )
 
 
@@ -308,6 +311,10 @@ def detect_pole_and_flag(
             return None, [reason]
         return None
 
+    liq_ok, liq_err = passes_basic_liquidity(candles, timeframe=timeframe)
+    if not liq_ok:
+        return (None, [liq_err or "Failed liquidity filter."]) if collect_diagnostics else None
+
     eval_len = min(total_candles, pole_max_bars + flag_max_bars + 75)
     eval_candles = candles[-eval_len:]
     opens = [float(c[1]) for c in eval_candles]
@@ -501,17 +508,21 @@ def detect_pole_and_flag(
             b_low = flag_lows[b_idx]
             b_close = flag_closes[b_idx]
             b_vol = flag_vols[b_idx]
-            b_range = max(1e-9, b_high - b_low)
+            b_span = b_high - b_low
+            b_range = max(1e-9, b_span)
             global_b_idx = flag_start_idx + b_idx
             b_start_v = max(0, global_b_idx - 20)
             b_v20 = sum(volumes[b_start_v:global_b_idx]) / max(1, global_b_idx - b_start_v)
+            eff_b_vol = adjusted_bar_volume(b_vol, flag_candles[b_idx][0], timeframe=timeframe)
 
             if (
-                b_close > b_open
+                b_span > 0
+                and b_close > b_open
                 and ((b_close - b_open) / b_range) >= 0.38
                 and b_close > (b_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER))
+                and b_open <= (b_upper * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
             ):
-                if b_vol >= (FLAG_BREAKOUT_VOL_MULT * b_v20) and cmp_price <= (b_upper * (1.0 + FLAG_MAX_CHASE_PCT)):
+                if eff_b_vol >= (FLAG_BREAKOUT_VOL_MULT * b_v20) and cmp_price <= (b_upper * (1.0 + FLAG_MAX_CHASE_PCT)):
                     # Subsequent bar (when b_offset == 2) must hold breakout cleanly (no failed breakout!)
                     if b_offset == 2:
                         if (
@@ -550,7 +561,8 @@ def detect_pole_and_flag(
                 global_p_idx = flag_start_idx + p_idx
                 p_start_v = max(0, global_p_idx - 20)
                 p_v20 = sum(volumes[p_start_v:global_p_idx]) / max(1, global_p_idx - p_start_v)
-                if flag_vols[p_idx] < (FLAG_BREAKOUT_VOL_MULT * p_v20):
+                eff_p_vol = adjusted_bar_volume(flag_vols[p_idx], flag_candles[p_idx][0], timeframe=timeframe)
+                if eff_p_vol < (FLAG_BREAKOUT_VOL_MULT * p_v20):
                     continue
 
                 p_range = max(1e-9, flag_highs[p_idx] - flag_lows[p_idx])

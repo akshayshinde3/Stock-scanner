@@ -14,8 +14,12 @@ from patterns.config import (
     HIGH52_MIN_WEEKLY_BARS,
     HIGH52_NEAR_BAND_PCT,
     HIGH52_CLOSE_HOLD_MIN_PCT,
+    HIGH52_BREAKOUT_VOL_MULT_DAILY,
+    HIGH52_BREAKOUT_VOL_MULT_WEEKLY,
+    HIGH52_MIN_BREAKOUT_BODY_RATIO,
+    MAX_BREAKOUT_GAP_OPEN_PCT,
 )
-from patterns.geometry import atr
+from patterns.geometry import atr, adjusted_bar_volume, passes_basic_liquidity
 
 
 def _get_52w_window(candles: list, is_weekly: bool) -> list:
@@ -67,6 +71,10 @@ def detect_high_52w(
         reason = f"Insufficient history: {total_candles} bars available, requires at least {min_bars} bars."
         return (None, [reason]) if collect_diagnostics else None
 
+    liq_ok, liq_err = passes_basic_liquidity(candles, timeframe=tf_norm)
+    if not liq_ok:
+        return (None, [liq_err or "Failed liquidity filter."]) if collect_diagnostics else None
+
     window = _get_52w_window(candles, is_weekly=is_weekly)
     if len(window) < 20:
         reason = f"Insufficient 52-week window bars: {len(window)}."
@@ -96,40 +104,90 @@ def detect_high_52w(
     cur_close = float(cur[4])
     cur_vol = float(cur[5])
 
-    if cur_close <= 0 or cur_vol <= 0:
-        reason = "Invalid latest price or zero trading volume."
+    if cur_close <= 0 or cur_vol <= 0 or cur_high <= cur_low:
+        reason = "Invalid latest price, zero trading volume, or zero-range locked bar."
         return (None, [reason]) if collect_diagnostics else None
 
-    # Average 20-bar volume prior to current bar
+    # Average 20-bar volume prior to current bar + time-normalized live bar volume
     vol_slice = [float(c[5]) for c in window[-21:-1]] if len(window) > 1 else [cur_vol]
     avg_vol = (sum(vol_slice) / len(vol_slice)) if vol_slice else cur_vol
-    vol_ratio = round(cur_vol / avg_vol, 2) if avg_vol > 0 else 1.0
+    eff_cur_vol = adjusted_bar_volume(cur_vol, cur_date, timeframe=tf_norm)
+    vol_ratio = round(eff_cur_vol / avg_vol, 2) if avg_vol > 0 else 1.0
+    req_vol_mult = HIGH52_BREAKOUT_VOL_MULT_WEEKLY if is_weekly else HIGH52_BREAKOUT_VOL_MULT_DAILY
 
     # Previous close for bar change %
     prev_close = float(window[-2][4]) if len(window) >= 2 else cur_open
     day_change_pct = round(((cur_close - prev_close) / prev_close) * 100.0, 2) if prev_close > 0 else 0.0
 
-    # Determine status (strictly excluding failed intraday 52W High reversals closing red below 52W high)
+    # Strict breakout quality: strong green close, small upper wick, no gap exhaustion, and volume surge
     status = None
     is_confirmed = False
-    cur_rng = max(1e-9, cur_high - cur_low)
+    cur_rng = cur_high - cur_low
+    body_ratio = (cur_close - cur_open) / cur_rng
+    close_pos = (cur_close - cur_low) / cur_rng
+    upper_wick_ratio = max(0.0, cur_high - max(cur_open, cur_close)) / cur_rng
+    is_strong_green_bo = (
+        cur_close > cur_open
+        and body_ratio >= HIGH52_MIN_BREAKOUT_BODY_RATIO
+        and close_pos >= 0.50
+        and upper_wick_ratio <= 0.45
+        and cur_open <= (prior_52w_high * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
+    )
+    has_vol_expansion = vol_ratio >= req_vol_mult
     failed_52w_reversal = (cur_high >= prior_52w_high * 1.003 and cur_close < cur_open and cur_close < prior_52w_high)
 
-    if cur_close > prior_52w_high and (cur_close >= cur_open or cur_close >= (cur_low + 0.45 * cur_rng)):
-        status = "52W High Breakout"
-        is_confirmed = True
-    elif cur_high >= prior_52w_high and cur_close >= prior_52w_high and cur_close >= cur_open and cur_close >= (high_52w * HIGH52_CLOSE_HOLD_MIN_PCT):
-        status = "New 52W High"
-        is_confirmed = True
-    elif not failed_52w_reversal and cur_close < prior_52w_high and cur_close >= (prior_52w_high * (1.0 - HIGH52_NEAR_BAND_PCT)):
+    # Constructive 44 SMA trend check for Near 52W High watchlist
+    all_closes = [float(c[4]) for c in candles]
+    constructive_trend = True
+    if len(all_closes) >= 50:
+        ma44_now = sum(all_closes[-44:]) / 44.0
+        ma44_prev5 = sum(all_closes[-49:-5]) / 44.0
+        if cur_close < (ma44_now * 0.99) or ma44_now < (ma44_prev5 * 0.995):
+            constructive_trend = False
+
+    heavy_red_distribution = (
+        cur_close < cur_open
+        and (((cur_open - cur_close) / max(1e-9, cur_open)) >= 0.015 or close_pos <= 0.30)
+    )
+
+    extra_reject_reason = None
+    if cur_close > prior_52w_high:
+        if is_strong_green_bo and has_vol_expansion:
+            status = "52W High Breakout"
+            is_confirmed = True
+        elif not is_strong_green_bo:
+            extra_reject_reason = (
+                f"Close ₹{cur_close:.2f} above 52W High rejected: weak/red candle or excessive gap-up opening."
+            )
+        else:
+            extra_reject_reason = (
+                f"52W High breakout lacked required volume surge ({vol_ratio:.2f}x < {req_vol_mult:.2f}x 20B avg)."
+            )
+    elif cur_high >= prior_52w_high and cur_close >= prior_52w_high and cur_close >= (high_52w * HIGH52_CLOSE_HOLD_MIN_PCT):
+        if is_strong_green_bo and has_vol_expansion:
+            status = "New 52W High"
+            is_confirmed = True
+        elif not is_strong_green_bo:
+            extra_reject_reason = "New 52W High rejected: weak close / red bar."
+        else:
+            extra_reject_reason = (
+                f"New 52W High lacked volume confirmation ({vol_ratio:.2f}x < {req_vol_mult:.2f}x 20B avg)."
+            )
+    elif (
+        not failed_52w_reversal
+        and not heavy_red_distribution
+        and constructive_trend
+        and cur_close < prior_52w_high
+        and cur_close >= (prior_52w_high * (1.0 - HIGH52_NEAR_BAND_PCT))
+    ):
         status = "Near 52W High"
         is_confirmed = False
 
     if status is None:
         dist_from_high = ((cur_close - high_52w) / high_52w) * 100.0
-        reason = (
-            f"Close ₹{cur_close:.2f} is {abs(dist_from_high):.2f}% below 52W High ₹{high_52w:.2f} "
-            f"(must break 52W High or trade within {HIGH52_NEAR_BAND_PCT * 100:.1f}% below)."
+        reason = extra_reject_reason or (
+            f"Close ₹{cur_close:.2f} is {abs(dist_from_high):.2f}% below 52W High ₹{high_52w:.2f}, "
+            f"or failed green-candle / constructive trend criteria."
         )
         return (None, [reason]) if collect_diagnostics else None
 

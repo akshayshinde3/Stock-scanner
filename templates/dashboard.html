@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Stock Screener — Swing Breakouts, 52W High, Range &amp; 44 MA</title>
+  <title>Stock Screener — Wedges, Channels, Triangles &amp; 44 MA</title>
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0%25' stop-color='%232962ff'/%3E%3Cstop offset='100%25' stop-color='%231e3a8a'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='url(%23g)'/%3E%3Cpath d='M6.5 25.5L12.5 22.5L17.5 24L25.5 20' fill='none' stroke='%2334d399' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='25.5' cy='20' r='1.6' fill='%2334d399'/%3E%3Ctext x='15.5' y='16.5' text-anchor='middle' font-family='Inter,system-ui,-apple-system,Segoe UI,Roboto,sans-serif' font-size='13.5' font-weight='800' letter-spacing='-0.5' fill='%23ffffff'%3ESC%3C/text%3E%3C/svg%3E">
 
   <!-- Lightweight Charts (TradingView) -->
@@ -456,19 +456,21 @@
 
       <!-- Center: Strategy Navigation Links -->
       <nav class="tv-nav-links" id="mainHeadingsContainer" aria-label="Scanner strategies">
-        <button data-section="all_breakouts" class="tv-nav-btn">
-          <span style="width:7px;height:7px;border-radius:9999px;background:var(--tv-green);display:inline-block;"></span>
-          <span>Breakout Stock</span>
-          <span id="badge-main-breakouts" class="tv-nav-count">0</span>
-        </button>
-        <button data-section="all_formations" class="tv-nav-btn">
-          <span style="width:7px;height:7px;border-radius:9999px;background:var(--tv-orange);display:inline-block;"></span>
-          <span>Formation Stock</span>
-          <span id="badge-main-formations" class="tv-nav-count">0</span>
+        <button data-section="ascending" class="tv-nav-btn">
+          <span>Ascending</span>
+          <span id="badge-main-asc" class="tv-nav-count">0</span>
         </button>
         <button data-section="symmetrical" class="tv-nav-btn active">
           <span>Symmetrical</span>
           <span id="badge-main-symm" class="tv-nav-count">0</span>
+        </button>
+        <button data-section="falling_wedge" class="tv-nav-btn">
+          <span>Falling Wedge</span>
+          <span id="badge-main-fw" class="tv-nav-count">0</span>
+        </button>
+        <button data-section="downward_channel" class="tv-nav-btn">
+          <span>Downward Channel</span>
+          <span id="badge-main-dc" class="tv-nav-count">0</span>
         </button>
         <button data-section="cup_and_handle" class="tv-nav-btn">
           <span>Cup &amp; Handle</span>
@@ -485,14 +487,6 @@
         <button data-section="fib_pullback" class="tv-nav-btn">
           <span>Bullish Fib (1H)</span>
           <span id="badge-main-fib" class="tv-nav-count">0</span>
-        </button>
-        <button data-section="high52" class="tv-nav-btn">
-          <span>52 Week High</span>
-          <span id="badge-main-high52" class="tv-nav-count">0</span>
-        </button>
-        <button data-section="trendline_breakout" class="tv-nav-btn">
-          <span>Trendline (W)</span>
-          <span id="badge-main-tl" class="tv-nav-count">0</span>
         </button>
       </nav>
 
@@ -631,12 +625,12 @@
 
       <!-- Chart Canvas -->
       <div style="padding:0.75rem 1rem;background:#ffffff;">
-        <div id="chartContainer" class="w-full h-[450px]"></div>
+        <div id="chartContainer" class="w-full h-[450px]" style="position:relative;"></div>
       </div>
 
       <!-- Clean Footer -->
       <div style="padding:0.625rem 1.25rem;border-top:1px solid var(--tv-border);background:var(--tv-surface);display:flex;align-items:center;justify-content:space-between;font-size:0.75rem;color:var(--tv-muted);flex-wrap:wrap;gap:0.5rem;">
-        <div class="flex items-center flex-wrap gap-4">
+        <div id="modalLegendArea" class="flex items-center flex-wrap gap-4">
           <span class="flex items-center gap-2">
             <span style="width:14px;height:3px;background:#f23645;border-radius:2px;display:inline-block;"></span>
             <span>44 MA Close</span>
@@ -666,13 +660,14 @@
             style="flex:1;min-width:140px;background:var(--tv-surface);border:1px solid var(--tv-border);border-radius:0.5rem;padding:0.5rem 0.75rem;color:var(--tv-ink);text-transform:uppercase;font-weight:600;outline:none;"
           />
           <select id="debugStrategySelect" style="background:var(--tv-surface);border:1px solid var(--tv-border);border-radius:0.5rem;padding:0.5rem 0.75rem;color:var(--tv-ink);font-weight:500;">
+            <option value="ascending">Ascending Triangle</option>
             <option value="symmetrical">Symmetrical Triangle</option>
+            <option value="falling_wedge">Falling Wedge</option>
+            <option value="downward_channel">Downward Channel</option>
             <option value="cup_and_handle">Cup &amp; Handle</option>
             <option value="pole_and_flag">Pole &amp; Flag</option>
             <option value="44ma">44 MA Scanner</option>
             <option value="fib_pullback">Bullish Fib 50%–61.8% (1H)</option>
-            <option value="high52">52 Week High</option>
-            <option value="trendline_breakout">Trendline Breakout (Weekly Only)</option>
           </select>
           <button id="btnRunDebug" class="tv-btn tv-btn-primary" style="padding:0.525rem 1rem;">
             Diagnose
@@ -693,24 +688,24 @@
       let activeTimeframe = "daily";
       let showWatchlist = true;
       let sectionMode = "all"; // "all" | "breakout" | "formation"
-      let aggStrategyFilter = "all";
-      let aggTfFilter = "all";
       let currentModalStrategy = null;
 
       let currentIndex = "nifty500";
       let chartInstance = null;
+      let redrawTriangleOverlayFn = null;
       let chartCache = new Map();
       let currentStockForModal = null;
       let isCacheWarming = false;
 
       const store = {
+        ascending: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         symmetrical: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
+        falling_wedge: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
+        downward_channel: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         cup_and_handle: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         pole_and_flag: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         ma44: { daily: [], weekly: [], totalUnique: 0 },
-        fib_pullback: { "1h": { results: [] } },
-        high52: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
-        trendline_breakout: { weekly: { confirmed: [], forming: [] } }
+        fib_pullback: { "1h": { results: [] } }
       };
 
       let searchQuery = "";
@@ -791,136 +786,27 @@
         }
       }
 
-      const AGG_STRATEGY_DEFS = [
-        { key: "symmetrical", label: "Symmetrical" },
-        { key: "cup_and_handle", label: "Cup & Handle" },
-        { key: "pole_and_flag", label: "Pole & Flag" },
-        { key: "high52", label: "52W High" },
-        { key: "trendline_breakout", label: "Trendline (W)" },
-        { key: "fib_pullback", label: "Bullish Fib (1H)" },
-        { key: "44ma", label: "44 MA" }
-      ];
-
-      function getAggregateItems(kind) {
-        const isForm = (kind === "formation");
-        const out = [];
-        const pushList = (arr, stratKey, stratLabel, tfLabel, chartTf, keyGetter, baseGetter) => {
-          for (const it of (arr || [])) {
-            out.push({
-              ...it,
-              _strategyKey: stratKey,
-              _strategyLabel: stratLabel,
-              _tfLabel: tfLabel,
-              _chartTf: chartTf,
-              _keyLevel: keyGetter(it),
-              _baseLevel: baseGetter(it),
-            });
-          }
-        };
-
-        for (const tf of ["daily", "weekly"]) {
-          const tfCap = tf === "weekly" ? "Weekly" : "Daily";
-          pushList(
-            isForm ? store.symmetrical[tf].forming : store.symmetrical[tf].confirmed,
-            "symmetrical", "Symmetrical", tfCap, tf,
-            x => x.resistance_level, x => x.support_level
-          );
-          pushList(
-            isForm ? store.cup_and_handle[tf].forming : store.cup_and_handle[tf].confirmed,
-            "cup_and_handle", "Cup & Handle", tfCap, tf,
-            x => x.rim_level, x => x.handle_low || x.cup_bottom
-          );
-          pushList(
-            isForm ? store.pole_and_flag[tf].forming : store.pole_and_flag[tf].confirmed,
-            "pole_and_flag", "Pole & Flag", tfCap, tf,
-            x => x.resistance_level, x => x.support_level
-          );
-          pushList(
-            isForm ? store.high52[tf].forming : store.high52[tf].confirmed,
-            "high52", "52W High", tfCap, tf,
-            x => x.high_52w, x => x.low_52w
-          );
-          for (const it of (store.ma44[tf] || [])) {
-            const st = it.status || "";
-            const isMaForm = st.includes("Touching") || st.includes("Near Below");
-            if (isMaForm === isForm) {
-              out.push({
-                ...it,
-                _strategyKey: "44ma",
-                _strategyLabel: "44 MA",
-                _tfLabel: tfCap,
-                _chartTf: tf,
-                _keyLevel: it.ma44,
-                _baseLevel: it.ma44,
-              });
-            }
-          }
-        }
-
-        pushList(
-          isForm ? store.trendline_breakout.weekly.forming : store.trendline_breakout.weekly.confirmed,
-          "trendline_breakout", "Trendline (W)", "Weekly", "weekly",
-          x => x.tl_level, x => x.first_peak_price
-        );
-
-        if (!isForm) {
-          pushList(
-            store.fib_pullback["1h"].results,
-            "fib_pullback", "Bullish Fib (1H)", "1H", "1h",
-            x => x.fib_50, x => x.fib_618
-          );
-        }
-
-        return out;
-      }
-
       function updateMainBadges() {
-        setNavBadge(
-          "badge-main-symm",
-          store.symmetrical.daily.confirmed.length + store.symmetrical.weekly.confirmed.length,
-          store.symmetrical.daily.forming.length + store.symmetrical.weekly.forming.length
-        );
-        setNavBadge(
-          "badge-main-cup",
-          store.cup_and_handle.daily.confirmed.length + store.cup_and_handle.weekly.confirmed.length,
-          store.cup_and_handle.daily.forming.length + store.cup_and_handle.weekly.forming.length
-        );
-        setNavBadge(
-          "badge-main-flag",
-          store.pole_and_flag.daily.confirmed.length + store.pole_and_flag.weekly.confirmed.length,
-          store.pole_and_flag.daily.forming.length + store.pole_and_flag.weekly.forming.length
-        );
+        const badgePairs = [
+          ["badge-main-asc", store.ascending],
+          ["badge-main-symm", store.symmetrical],
+          ["badge-main-fw", store.falling_wedge],
+          ["badge-main-dc", store.downward_channel],
+          ["badge-main-cup", store.cup_and_handle],
+          ["badge-main-flag", store.pole_and_flag],
+        ];
+        for (const [id, sec] of badgePairs) {
+          setNavBadge(
+            id,
+            sec.daily.confirmed.length + sec.weekly.confirmed.length,
+            sec.daily.forming.length + sec.weekly.forming.length
+          );
+        }
         const ma44El = document.getElementById("badge-main-ma44");
         if (ma44El) {
           ma44El.textContent = store.ma44.totalUnique || (store.ma44.daily.length + store.ma44.weekly.length);
         }
-        setNavBadge(
-          "badge-main-fib",
-          store.fib_pullback["1h"].results.length,
-          0
-        );
-        setNavBadge(
-          "badge-main-high52",
-          store.high52.daily.confirmed.length + store.high52.weekly.confirmed.length,
-          store.high52.daily.forming.length + store.high52.weekly.forming.length
-        );
-        setNavBadge(
-          "badge-main-tl",
-          store.trendline_breakout.weekly.confirmed.length,
-          store.trendline_breakout.weekly.forming.length
-        );
-        const brkEl = document.getElementById("badge-main-breakouts");
-        if (brkEl) {
-          const bCnt = getAggregateItems("breakout").length;
-          brkEl.textContent = bCnt;
-          if (brkEl.parentElement) brkEl.parentElement.title = `All Breakout Stocks across all strategies: ${bCnt}`;
-        }
-        const frmEl = document.getElementById("badge-main-formations");
-        if (frmEl) {
-          const fCnt = getAggregateItems("formation").length;
-          frmEl.textContent = fCnt;
-          if (frmEl.parentElement) frmEl.parentElement.title = `All Formation Stocks across all strategies: ${fCnt}`;
-        }
+        setNavBadge("badge-main-fib", store.fib_pullback["1h"].results.length, 0);
       }
 
       function hydrateMa44Results(results) {
@@ -1008,36 +894,44 @@
       }
 
       function getSectionTimeframe() {
-        if (activeSection === "all_breakouts" || activeSection === "all_formations") return "all";
-        if (activeSection === "trendline_breakout") return "weekly";
         if (activeSection === "fib_pullback") return "1h";
         return activeTimeframe === "weekly" ? "weekly" : "daily";
       }
 
+      const STD_PATTERN_ENDPOINTS = {
+        ascending: "/api/scanner/ascending",
+        falling_wedge: "/api/scanner/falling_wedge",
+        downward_channel: "/api/scanner/downward_channel",
+        cup_and_handle: "/api/scanner/cup_and_handle",
+      };
+
       const ALL_SCAN_JOBS = [
-        { key: "cup_and_handle_daily", type: "cup", tf: "daily", url: (idx, rp) => `/api/scanner/cup_and_handle?index=${idx}&timeframe=daily${rp}` },
-        { key: "ma44_daily", type: "ma44", tf: "daily", url: (idx, rp) => `/api/scanner/44ma?index=${idx}&rising_only=0&green_only=0${rp}` },
-        { key: "pole_and_flag_daily", type: "flag", tf: "daily", url: (idx, rp) => `/api/scanner/pole_and_flag?index=${idx}&timeframe=daily${rp}` },
-        { key: "fib_pullback_1h", type: "fib", tf: "1h", url: (idx, rp) => `/api/scanner/fib_pullback?index=${idx}${rp}` },
-        { key: "high52_daily", type: "high52", tf: "daily", url: (idx, rp) => `/api/scanner/high52?index=${idx}&timeframe=daily${rp}` },
-        { key: "symmetrical_weekly", type: "tri", tf: "weekly", url: (idx, rp) => `/api/scanner/triangles?index=${idx}&timeframe=weekly${rp}` },
-        { key: "cup_and_handle_weekly", type: "cup", tf: "weekly", url: (idx, rp) => `/api/scanner/cup_and_handle?index=${idx}&timeframe=weekly${rp}` },
-        { key: "pole_and_flag_weekly", type: "flag", tf: "weekly", url: (idx, rp) => `/api/scanner/pole_and_flag?index=${idx}&timeframe=weekly${rp}` },
-        { key: "high52_weekly", type: "high52", tf: "weekly", url: (idx, rp) => `/api/scanner/high52?index=${idx}&timeframe=weekly${rp}` },
-        { key: "trendline_breakout_weekly", type: "tl", tf: "weekly", url: (idx, rp) => `/api/scanner/trendline_breakout?index=${idx}${rp}` },
-        { key: "symmetrical_daily", type: "tri", tf: "daily", url: (idx, rp) => `/api/scanner/triangles?index=${idx}&timeframe=daily${rp}` }
+        { key: "symmetrical_daily", section: "symmetrical", type: "tri", tf: "daily", url: (idx, rp) => `/api/scanner/triangles?index=${idx}&timeframe=daily${rp}` },
+        { key: "falling_wedge_daily", section: "falling_wedge", type: "std", tf: "daily", url: (idx, rp) => `/api/scanner/falling_wedge?index=${idx}&timeframe=daily${rp}` },
+        { key: "downward_channel_daily", section: "downward_channel", type: "std", tf: "daily", url: (idx, rp) => `/api/scanner/downward_channel?index=${idx}&timeframe=daily${rp}` },
+        { key: "ascending_daily", section: "ascending", type: "std", tf: "daily", url: (idx, rp) => `/api/scanner/ascending?index=${idx}&timeframe=daily${rp}` },
+        { key: "cup_and_handle_daily", section: "cup_and_handle", type: "std", tf: "daily", url: (idx, rp) => `/api/scanner/cup_and_handle?index=${idx}&timeframe=daily${rp}` },
+        { key: "ma44_daily", section: "ma44", type: "ma44", tf: "daily", url: (idx, rp) => `/api/scanner/44ma?index=${idx}&rising_only=1&green_only=1${rp}` },
+        { key: "pole_and_flag_daily", section: "pole_and_flag", type: "flag", tf: "daily", url: (idx, rp) => `/api/scanner/pole_and_flag?index=${idx}&timeframe=daily${rp}` },
+        { key: "fib_pullback_1h", section: "fib_pullback", type: "fib", tf: "1h", url: (idx, rp) => `/api/scanner/fib_pullback?index=${idx}${rp}` },
+        { key: "symmetrical_weekly", section: "symmetrical", type: "tri", tf: "weekly", url: (idx, rp) => `/api/scanner/triangles?index=${idx}&timeframe=weekly${rp}` },
+        { key: "falling_wedge_weekly", section: "falling_wedge", type: "std", tf: "weekly", url: (idx, rp) => `/api/scanner/falling_wedge?index=${idx}&timeframe=weekly${rp}` },
+        { key: "downward_channel_weekly", section: "downward_channel", type: "std", tf: "weekly", url: (idx, rp) => `/api/scanner/downward_channel?index=${idx}&timeframe=weekly${rp}` },
+        { key: "ascending_weekly", section: "ascending", type: "std", tf: "weekly", url: (idx, rp) => `/api/scanner/ascending?index=${idx}&timeframe=weekly${rp}` },
+        { key: "cup_and_handle_weekly", section: "cup_and_handle", type: "std", tf: "weekly", url: (idx, rp) => `/api/scanner/cup_and_handle?index=${idx}&timeframe=weekly${rp}` },
+        { key: "pole_and_flag_weekly", section: "pole_and_flag", type: "flag", tf: "weekly", url: (idx, rp) => `/api/scanner/pole_and_flag?index=${idx}&timeframe=weekly${rp}` }
       ];
 
       function hydrateJobPayload(job, res) {
         if (!res) return;
-        if (job.type === "tri") {
+        if (job.type === "std") {
+          store[job.section][job.tf].confirmed = res.confirmed || [];
+          store[job.section][job.tf].forming = res.forming || [];
+          loadedKeys.add(`${job.key}_${currentIndex}`);
+        } else if (job.type === "tri") {
           store.symmetrical[job.tf].confirmed = res.symmetrical_confirmed || [];
           store.symmetrical[job.tf].forming = res.symmetrical_pre || [];
           loadedKeys.add(`symmetrical_${job.tf}_${currentIndex}`);
-        } else if (job.type === "cup") {
-          store.cup_and_handle[job.tf].confirmed = res.confirmed || [];
-          store.cup_and_handle[job.tf].forming = res.forming || [];
-          loadedKeys.add(`${job.key}_${currentIndex}`);
         } else if (job.type === "flag") {
           store.pole_and_flag[job.tf].confirmed = res.confirmed_breakouts || [];
           store.pole_and_flag[job.tf].forming = res.pre_breakouts || [];
@@ -1049,27 +943,14 @@
         } else if (job.type === "fib") {
           store.fib_pullback["1h"].results = res.results || [];
           loadedKeys.add(`fib_pullback_1h_${currentIndex}`);
-        } else if (job.type === "high52") {
-          store.high52[job.tf].confirmed = res.confirmed || [];
-          store.high52[job.tf].forming = res.forming || [];
-          loadedKeys.add(`${job.key}_${currentIndex}`);
-        } else if (job.type === "tl") {
-          store.trendline_breakout.weekly.confirmed = res.confirmed || [];
-          store.trendline_breakout.weekly.forming = res.forming || [];
-          loadedKeys.add(`${job.key}_${currentIndex}`);
         }
       }
 
       async function loadDataForCurrentView(forceRefresh = false) {
         const tf = getSectionTimeframe();
-        const isAggregate = (activeSection === "all_breakouts" || activeSection === "all_formations");
         const cacheKey = `${activeSection}_${tf}_${currentIndex}`;
 
-        if (!forceRefresh && !isAggregate && loadedKeys.has(cacheKey)) {
-          scheduleRenderView();
-          return;
-        }
-        if (!forceRefresh && isAggregate && ALL_SCAN_JOBS.every(j => loadedKeys.has(`${j.key}_${currentIndex}`))) {
+        if (!forceRefresh && loadedKeys.has(cacheKey)) {
           scheduleRenderView();
           return;
         }
@@ -1104,23 +985,14 @@
         }
 
         try {
-          if (isAggregate) {
-            const pendingJobs = ALL_SCAN_JOBS.filter(j => forceRefresh || !loadedKeys.has(`${j.key}_${currentIndex}`));
-            if (pendingJobs.length === 0) {
-              updateMainBadges();
-              scheduleRenderView();
-            } else {
-              await Promise.all(pendingJobs.map(async (job) => {
-                try {
-                  const res = await fetch(job.url(currentIndex, refreshParam)).then(r => r.json());
-                  if (res) {
-                    hydrateJobPayload(job, res);
-                    if (res.last_updated && updateText) updateText.textContent = res.last_updated;
-                    updateMainBadges();
-                    scheduleRenderView();
-                  }
-                } catch (err) {}
-              }));
+          if (STD_PATTERN_ENDPOINTS[activeSection]) {
+            const ep = STD_PATTERN_ENDPOINTS[activeSection];
+            const res = await fetch(`${ep}?index=${currentIndex}&timeframe=${tf}${refreshParam}`).then(r => r.json());
+            if (res) {
+              store[activeSection][tf].confirmed = res.confirmed || [];
+              store[activeSection][tf].forming = res.forming || [];
+              loadedKeys.add(cacheKey);
+              if (res.last_updated && updateText) updateText.textContent = res.last_updated;
             }
           } else if (activeSection === "symmetrical") {
             const res = await fetch(`/api/scanner/triangles?index=${currentIndex}&timeframe=${tf}${refreshParam}`).then(r => r.json());
@@ -1128,14 +1000,6 @@
               store.symmetrical[tf].confirmed = res.symmetrical_confirmed || [];
               store.symmetrical[tf].forming = res.symmetrical_pre || [];
               loadedKeys.add(`symmetrical_${tf}_${currentIndex}`);
-              if (res.last_updated && updateText) updateText.textContent = res.last_updated;
-            }
-          } else if (activeSection === "cup_and_handle") {
-            const res = await fetch(`/api/scanner/cup_and_handle?index=${currentIndex}&timeframe=${tf}${refreshParam}`).then(r => r.json());
-            if (res) {
-              store.cup_and_handle[tf].confirmed = res.confirmed || [];
-              store.cup_and_handle[tf].forming = res.forming || [];
-              loadedKeys.add(cacheKey);
               if (res.last_updated && updateText) updateText.textContent = res.last_updated;
             }
           } else if (activeSection === "pole_and_flag") {
@@ -1147,7 +1011,7 @@
               if (res.last_updated && updateText) updateText.textContent = res.last_updated;
             }
           } else if (activeSection === "ma44") {
-            const res = await fetch(`/api/scanner/44ma?index=${currentIndex}&rising_only=0&green_only=0${refreshParam}`).then(r => r.json());
+            const res = await fetch(`/api/scanner/44ma?index=${currentIndex}&rising_only=1&green_only=1${refreshParam}`).then(r => r.json());
             if (res && res.results) {
               hydrateMa44Results(res.results);
               loadedKeys.add(`ma44_daily_${currentIndex}`);
@@ -1159,22 +1023,6 @@
             if (res) {
               store.fib_pullback["1h"].results = res.results || [];
               loadedKeys.add(`fib_pullback_1h_${currentIndex}`);
-              if (res.last_updated && updateText) updateText.textContent = res.last_updated;
-            }
-          } else if (activeSection === "high52") {
-            const res = await fetch(`/api/scanner/high52?index=${currentIndex}&timeframe=${tf}${refreshParam}`).then(r => r.json());
-            if (res) {
-              store.high52[tf].confirmed = res.confirmed || [];
-              store.high52[tf].forming = res.forming || [];
-              loadedKeys.add(cacheKey);
-              if (res.last_updated && updateText) updateText.textContent = res.last_updated;
-            }
-          } else if (activeSection === "trendline_breakout") {
-            const res = await fetch(`/api/scanner/trendline_breakout?index=${currentIndex}${refreshParam}`).then(r => r.json());
-            if (res) {
-              store.trendline_breakout.weekly.confirmed = res.confirmed || [];
-              store.trendline_breakout.weekly.forming = res.forming || [];
-              loadedKeys.add(`trendline_breakout_weekly_${currentIndex}`);
               if (res.last_updated && updateText) updateText.textContent = res.last_updated;
             }
           }
@@ -1209,27 +1057,34 @@
       }
 
       async function preloadRemainingTabs(ver) {
-        for (const job of ALL_SCAN_JOBS) {
+        const pending = ALL_SCAN_JOBS.filter(job => !loadedKeys.has(`${job.key}_${currentIndex}`));
+        if (pending.length === 0) return;
+
+        // Fetch in parallel batches of 4 matching Gunicorn's 4 worker threads on Render
+        const BATCH_SIZE = 4;
+        for (let i = 0; i < pending.length; i += BATCH_SIZE) {
           if (ver !== preloadVersion) return;
-          if (loadedKeys.has(`${job.key}_${currentIndex}`)) continue;
-          try {
-            const res = await fetch(job.url(currentIndex, "")).then(r => r.json());
-            if (!res || ver !== preloadVersion) continue;
-            hydrateJobPayload(job, res);
-            updateMainBadges();
-            if (
-              activeSection === "all_breakouts" || activeSection === "all_formations" ||
-              (activeSection === "symmetrical" && job.type === "tri" && activeTimeframe === job.tf) ||
-              (activeSection === "cup_and_handle" && job.type === "cup" && activeTimeframe === job.tf) ||
-              (activeSection === "pole_and_flag" && job.type === "flag" && activeTimeframe === job.tf) ||
-              (activeSection === "ma44" && job.type === "ma44") ||
-              (activeSection === "fib_pullback" && job.type === "fib") ||
-              (activeSection === "high52" && job.type === "high52" && activeTimeframe === job.tf) ||
-              (activeSection === "trendline_breakout" && job.type === "tl")
-            ) {
-              scheduleRenderView();
-            }
-          } catch (e) {}
+          const batch = pending.slice(i, i + BATCH_SIZE);
+          let batchUpdated = false;
+          let activeViewAffected = false;
+
+          await Promise.all(batch.map(async (job) => {
+            try {
+              const res = await fetch(job.url(currentIndex, "")).then(r => r.json());
+              if (!res || ver !== preloadVersion) return;
+              hydrateJobPayload(job, res);
+              batchUpdated = true;
+              if (
+                (activeSection === job.section && (job.section === "ma44" || job.section === "fib_pullback" || activeTimeframe === job.tf))
+              ) {
+                activeViewAffected = true;
+              }
+            } catch (e) {}
+          }));
+
+          if (ver !== preloadVersion) return;
+          if (batchUpdated) updateMainBadges();
+          if (activeViewAffected) scheduleRenderView();
         }
       }
 
@@ -1268,60 +1123,25 @@
         const container = document.getElementById("childTabsContainer");
         const mkBtn = (label, tf, isActive) =>
           `<button class="tv-seg-btn ${isActive ? 'active' : ''}" onclick="setTimeframe('${tf}')">${label}</button>`;
-        const mkAggChip = (label, key, isActive) =>
-          `<button class="tv-seg-btn ${isActive ? 'active' : ''}" onclick="setAggStrategy('${key}')">${label}</button>`;
-        const mkAggTfBtn = (label, tfKey, isActive) =>
-          `<button class="tv-seg-btn ${isActive ? 'active' : ''}" onclick="setAggTf('${tfKey}')">${label}</button>`;
-
-        if (activeSection === "all_breakouts" || activeSection === "all_formations") {
-          const isForm = (activeSection === "all_formations");
-          const allItems = getAggregateItems(isForm ? "formation" : "breakout");
-          const countByStrat = {};
-          for (const it of allItems) {
-            countByStrat[it._strategyKey] = (countByStrat[it._strategyKey] || 0) + 1;
-          }
-          const stratChips = [mkAggChip(`All (${allItems.length})`, "all", aggStrategyFilter === "all")];
-          for (const sDef of AGG_STRATEGY_DEFS) {
-            const cnt = countByStrat[sDef.key] || 0;
-            if (cnt > 0 || aggStrategyFilter === sDef.key) {
-              stratChips.push(mkAggChip(`${sDef.label} (${cnt})`, sDef.key, aggStrategyFilter === sDef.key));
-            }
-          }
-          const tfChips = [
-            mkAggTfBtn("All TF", "all", aggTfFilter === "all"),
-            mkAggTfBtn("Daily", "daily", aggTfFilter === "daily"),
-            mkAggTfBtn("Weekly", "weekly", aggTfFilter === "weekly"),
-          ];
-          if (!isForm) {
-            tfChips.push(mkAggTfBtn("1H", "1h", aggTfFilter === "1h"));
-          }
-          container.innerHTML = `
-            <div class="tv-seg-control flex-wrap">${stratChips.join("")}</div>
-            <div class="tv-seg-control">${tfChips.join("")}</div>
-          `;
-          return;
-        }
 
         const tf = (activeTimeframe === "weekly") ? "weekly" : "daily";
-        const mkModePills = (bCnt, fCnt, allowFormation = true) => {
-          let html = `
-            <button onclick="setSectionMode('breakout')" class="tv-breakout-pill cursor-pointer ${sectionMode === 'breakout' ? 'pill-selected' : ''}" title="Click to show Breakout stocks only (click again for All)">
-              <span style="width:7px;height:7px;border-radius:9999px;background:var(--tv-green);display:inline-block;"></span>
-              <span class="font-mono">Breakout Stock: ${bCnt}</span>
-            </button>
-          `;
-          if (allowFormation) {
-            html += `
-              <button onclick="setSectionMode('formation')" class="tv-formation-pill cursor-pointer ${sectionMode === 'formation' ? 'pill-selected' : ''}" title="Click to show Formation stocks only (click again for All)">
-                <span style="width:7px;height:7px;border-radius:9999px;background:var(--tv-orange);display:inline-block;"></span>
-                <span class="font-mono">Formation Stock: ${fCnt}</span>
+        const mkChildModeBar = (bCnt, fCnt) => {
+          const allCnt = bCnt + fCnt;
+          return `
+            <div class="tv-seg-control" aria-label="Breakout and Formation child tabs">
+              <button class="tv-seg-btn ${sectionMode === 'all' ? 'active' : ''}" onclick="setSectionMode('all')">
+                All <span class="font-mono" style="opacity:0.75;">(${allCnt})</span>
               </button>
-            `;
-          }
-          if (sectionMode !== "all") {
-            html += `<button onclick="setSectionMode('all')" class="tv-btn tv-btn-soft" style="padding:0.28rem 0.65rem;font-size:0.72rem;">Show All</button>`;
-          }
-          return html;
+              <button class="tv-seg-btn ${sectionMode === 'breakout' ? 'active' : ''}" onclick="setSectionMode('breakout')" style="${sectionMode === 'breakout' ? 'color:#047857;' : ''}">
+                <span style="width:6px;height:6px;border-radius:9999px;background:var(--tv-green);display:inline-block;margin-right:4px;vertical-align:middle;"></span>
+                Breakout <span class="font-mono">(${bCnt})</span>
+              </button>
+              <button class="tv-seg-btn ${sectionMode === 'formation' ? 'active' : ''}" onclick="setSectionMode('formation')" style="${sectionMode === 'formation' ? 'color:#b45309;' : ''}">
+                <span style="width:6px;height:6px;border-radius:9999px;background:var(--tv-orange);display:inline-block;margin-right:4px;vertical-align:middle;"></span>
+                Formation <span class="font-mono">(${fCnt})</span>
+              </button>
+            </div>
+          `;
         };
 
         if (activeSection === "ma44") {
@@ -1339,7 +1159,7 @@
               ${mkBtn('Daily (' + dailyLen + ')', 'daily', tf === 'daily')}
               ${mkBtn('Weekly (' + weeklyLen + ')', 'weekly', tf === 'weekly')}
             </div>
-            ${mkModePills(bCnt, fCnt, true)}
+            ${mkChildModeBar(bCnt, fCnt)}
           `;
           return;
         }
@@ -1352,20 +1172,7 @@
             <div class="tv-seg-control">
               ${mkBtn('1H Only (' + store.fib_pullback["1h"].results.length + ')', '1h', true)}
             </div>
-            ${mkModePills(fibCount, 0, false)}
-          `;
-          return;
-        }
-
-        if (activeSection === "trendline_breakout") {
-          const weeklyTotal = store.trendline_breakout.weekly.confirmed.length + store.trendline_breakout.weekly.forming.length;
-          const brkCount = breakoutCountOverride != null ? breakoutCountOverride : store.trendline_breakout.weekly.confirmed.length;
-          const formingCount = formingCountOverride != null ? formingCountOverride : store.trendline_breakout.weekly.forming.length;
-          container.innerHTML = `
-            <div class="tv-seg-control">
-              ${mkBtn('Weekly (' + weeklyTotal + ')', 'weekly', true)}
-            </div>
-            ${mkModePills(brkCount, formingCount, true)}
+            ${mkChildModeBar(fibCount, 0)}
           `;
           return;
         }
@@ -1381,7 +1188,7 @@
             ${mkBtn('Daily (' + dailyTotal + ')', 'daily', tf === 'daily')}
             ${mkBtn('Weekly (' + weeklyTotal + ')', 'weekly', tf === 'weekly')}
           </div>
-          ${mkModePills(brkCount, formingCount, true)}
+          ${mkChildModeBar(brkCount, formingCount)}
         `;
       }
 
@@ -1395,33 +1202,9 @@
       };
 
       window.setSectionMode = function(mode) {
-        if (mode === sectionMode && mode !== "all") {
-          sectionMode = "all";
-        } else {
-          sectionMode = (mode === "breakout" || mode === "formation") ? mode : "all";
-        }
+        sectionMode = (mode === "breakout" || mode === "formation") ? mode : "all";
         if (sectionMode === "formation") showWatchlist = true;
         scheduleRenderView();
-      };
-
-      window.setAggStrategy = function(key) {
-        aggStrategyFilter = key || "all";
-        scheduleRenderView();
-      };
-
-      window.setAggTf = function(tfKey) {
-        aggTfFilter = tfKey || "all";
-        scheduleRenderView();
-      };
-
-      window.jumpToStrategySection = function(stratKey, chartTf) {
-        if (!stratKey) return;
-        activeSection = stratKey;
-        sectionMode = "all";
-        if (stratKey === "trendline_breakout") activeTimeframe = "weekly";
-        else if (stratKey === "fib_pullback") activeTimeframe = "1h";
-        else if (chartTf === "weekly" || chartTf === "daily") activeTimeframe = chartTf;
-        loadDataForCurrentView(false);
       };
 
       window.toggleWatchlistSection = function() {
@@ -1473,16 +1256,6 @@
           const hBars = item.handle_bars || 0;
           return `${cBars}B cup • ${hBars}B handle`;
         }
-        if (activeSection === "high52") {
-          const bars = item.formation_bars != null ? item.formation_bars : (item.pattern_bars || 0);
-          const tests = item.touches != null ? item.touches : 0;
-          return `${bars} bars • ${tests} tests`;
-        }
-        if (activeSection === "trendline_breakout") {
-          const wks = item.span_weeks || item.pattern_bars || 0;
-          const touches = item.touches || 0;
-          return `${wks}W • ${touches} touches`;
-        }
         const bars = item.pattern_bars || 0;
         const touches = item.touches || 0;
         if (bars && touches) return `${bars} bars • ${touches} touches`;
@@ -1500,27 +1273,6 @@
         const watchlistWrap = document.getElementById("watchlistContainer");
         const tf = getSectionTimeframe();
 
-        if (activeSection === "all_breakouts" || activeSection === "all_formations") {
-          const isForm = (activeSection === "all_formations");
-          if (mainResultsSec) mainResultsSec.classList.remove("hidden");
-          watchlistWrap.classList.add("hidden");
-          let items = getAggregateItems(isForm ? "formation" : "breakout");
-          if (aggStrategyFilter !== "all") {
-            items = items.filter(x => x._strategyKey === aggStrategyFilter);
-          }
-          if (aggTfFilter !== "all") {
-            items = items.filter(x => x._chartTf === aggTfFilter);
-          }
-          const filtered = filterAndSort(items);
-          renderChildBar(null, null);
-          countText.textContent = filtered.length;
-          bannerDesc.innerHTML = isForm
-            ? `<b style="color:var(--tv-ink);">All Formation Stocks (${filtered.length})</b> &bull; Combined forming setups across all strategies (click any row for chart or strategy tag to switch)`
-            : `<b style="color:var(--tv-ink);">All Breakout Stocks (${filtered.length})</b> &bull; Combined confirmed breakouts &amp; signals across all strategies (click any row for chart or strategy tag to switch)`;
-          renderAggregateTable(filtered, isForm, myToken);
-          return;
-        }
-
         if (activeSection === "ma44") {
           if (mainResultsSec) mainResultsSec.classList.remove("hidden");
           watchlistWrap.classList.add("hidden");
@@ -1536,7 +1288,7 @@
           const list = filterAndSort(maFiltered);
           renderChildBar(maFormCnt, maBreakoutCnt);
           countText.textContent = list.length;
-          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">44 MA (${tf.toUpperCase()})</b> &bull; Band -1.0% to +3.0%`;
+          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">44 MA (${tf.toUpperCase()})</b> &bull; Rising 44 SMA &bull; Green Candles &bull; Band -1.0% to +3.0%`;
           render44MaTable(list, myToken);
           return;
         }
@@ -1544,8 +1296,9 @@
         if (activeSection === "fib_pullback") {
           if (mainResultsSec) mainResultsSec.classList.remove("hidden");
           watchlistWrap.classList.add("hidden");
-          const list = filterAndSort(store.fib_pullback["1h"].results || []);
-          renderChildBar(0, list.length);
+          const allFib = filterAndSort(store.fib_pullback["1h"].results || []);
+          const list = (sectionMode === "formation") ? [] : allFib;
+          renderChildBar(0, allFib.length);
           countText.textContent = list.length;
           bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">Bullish Fib 50%–61.8% (1H)</b> &bull; Daily Uptrend + Engulfing / Harami / Strong Green &rarr; Next-Day 50%–61.8% Fib + 1H Closing Green Candle Only`;
           renderFibPullbackTable(list, myToken);
@@ -1557,7 +1310,10 @@
         const formingList = filterAndSort(secData[tf].forming || []);
 
         renderChildBar(formingList.length, confirmedList.length);
-        countText.textContent = sectionMode === "formation" ? formingList.length : confirmedList.length;
+        countText.textContent =
+          sectionMode === "formation"
+            ? formingList.length
+            : (sectionMode === "breakout" ? confirmedList.length : (confirmedList.length + formingList.length));
 
         const wlTitle = document.getElementById("watchlistTitle");
         const wlSub = document.getElementById("watchlistSubtitle");
@@ -1570,15 +1326,6 @@
         }
         if (wlBadge) wlBadge.textContent = `Formation Count: ${formingList.length}`;
 
-        if (activeSection === "high52") {
-          if (wlTitle) wlTitle.textContent = "Near 52-Week High Watchlist";
-          if (wlSub) wlSub.textContent = "Trading within 4% below 52-week high";
-          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">52 Week High (${tf.toUpperCase()})</b> &bull; Breakout / New 52W High &amp; Near-High Formations`;
-          renderHigh52Table(confirmedList, "tableHead", "tableBody", false, myToken);
-          renderHigh52Table(formingList, "watchTableHead", "watchTableBody", true, myToken);
-          return;
-        }
-
         if (activeSection === "cup_and_handle") {
           if (wlTitle) wlTitle.textContent = "Cup & Handle Forming Watchlist";
           if (wlSub) wlSub.textContent = "Rounded U-cup coiling in a shallow upper handle below the rim breakout level";
@@ -1588,22 +1335,22 @@
           return;
         }
 
-        if (activeSection === "trendline_breakout") {
-          if (wlTitle) wlTitle.textContent = "Near Weekly Trendline Breakout Watchlist";
-          if (wlSub) wlSub.textContent = "Coiling within 4.5% below descending strong-body weekly trendline (Min 3–4 Touches, Weekly Only)";
-          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">Trendline Breakout (WEEKLY ONLY)</b> &bull; Min 3–4 Strong-Body Touches (No Wicks) &bull; Breakout: ${confirmedList.length} &bull; Formation: ${formingList.length}`;
-          renderTrendlineBreakoutTable(confirmedList, "tableHead", "tableBody", false, myToken);
-          renderTrendlineBreakoutTable(formingList, "watchTableHead", "watchTableBody", true, myToken);
-          return;
-        }
+        const isStockEdgePoly = ["ascending", "symmetrical", "falling_wedge", "downward_channel"].includes(activeSection);
+        if (wlTitle) wlTitle.textContent = isStockEdgePoly ? "Near to Breakout Watchlist" : "Forming Watchlist";
+        if (wlSub) wlSub.textContent = isStockEdgePoly
+          ? "High-conviction tight setups coiling right at breakout doorstep"
+          : "Coiling near breakout trigger";
 
-        if (wlTitle) wlTitle.textContent = "Forming Watchlist";
-        if (wlSub) wlSub.textContent = "Coiling near breakout trigger";
+        const titleMap = {
+          ascending: "Ascending Triangle",
+          symmetrical: "Symmetrical Triangle",
+          falling_wedge: "Falling Wedge",
+          downward_channel: "Downward Channel",
+          pole_and_flag: "Pole & Flag",
+        };
+        const titleName = titleMap[activeSection] || "Pattern Scanner";
 
-        let titleName = "Symmetrical Triangle";
-        if (activeSection === "pole_and_flag") titleName = "Pole & Flag";
-
-        bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">${titleName} (${tf.toUpperCase()})</b> &bull; Confirmed: ${confirmedList.length} &bull; Forming: ${formingList.length}`;
+        bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">${titleName} (${tf.toUpperCase()})</b> &bull; Breakout: ${confirmedList.length} &bull; Formation: ${formingList.length}`;
         renderPatternTable(confirmedList, "tableHead", "tableBody", false, myToken);
         renderPatternTable(formingList, "watchTableHead", "watchTableBody", true, myToken);
       }
@@ -1635,7 +1382,11 @@
             const secData = store[activeSection];
             const tfKey = activeTimeframe === 'weekly' ? 'weekly' : 'daily';
             const fCount = secData && secData[tfKey] ? (secData[tfKey].forming || []).length : 0;
-            if (fCount > 0) emptyMsg = `No confirmed breakouts today — view ${fCount} forming setup${fCount > 1 ? 's' : ''} below.`;
+            if (fCount > 0) {
+              emptyMsg = sectionMode === "breakout"
+                ? `No confirmed breakouts today — click Formation (${fCount}) or All above.`
+                : `No confirmed breakouts today — view ${fCount} forming setup${fCount > 1 ? 's' : ''} below.`;
+            }
           }
           if (isCacheWarming) emptyMsg = 'Downloading NSE market data in the background — setups will appear automatically.';
           tbody.innerHTML = `<tr><td colspan="12" style="padding:2.5rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
@@ -1676,73 +1427,6 @@
               <td class="font-mono" style="text-align:center;">
                 <span style="padding:2px 8px;border-radius:9999px;font-size:0.6875rem;font-weight:700;${item.confidence >= 80 ? 'background:var(--tv-green-soft);color:var(--tv-green);' : 'background:var(--tv-pill);color:var(--tv-muted);'}">${item.confidence}%</span>
               </td>
-              <td style="text-align:center;">
-                <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${statusBg};color:${statusColor};">${item.status}</span>
-              </td>
-              <td class="font-mono" style="text-align:center;color:var(--tv-muted);font-size:0.75rem;">${item.breakout_date || item.pattern_end_date || 'Recent'}</td>
-              <td style="text-align:center;">${generateAreaSparklineSvg(item.sparkline, isUp)}</td>
-              <td style="text-align:center;">
-                <button class="tv-btn-chart">Chart</button>
-              </td>
-            </tr>
-          `;
-        });
-        injectRowsSmoothly(tbody, rows, token);
-      }
-
-      function renderHigh52Table(list, headId, bodyId, isWatchlist, token) {
-        const thead = document.getElementById(headId);
-        const tbody = document.getElementById(bodyId);
-
-        thead.innerHTML = `
-          <tr>
-            <th class="sortable" onclick="changeSort('symbol')">Symbol${sortArrow('symbol')}</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('cmp')">CMP${sortArrow('cmp')}</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('high_52w')">52W High${sortArrow('high_52w')}</th>
-            <th style="text-align:right;">52W Low</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('distance_pct')">vs Prior 52W High${sortArrow('distance_pct')}</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('pct_above_52w_low')">Above 52W Low${sortArrow('pct_above_52w_low')}</th>
-            <th class="sortable" style="text-align:center;" onclick="changeSort('formation_bars')">Formation${sortArrow('formation_bars')}</th>
-            <th class="sortable" style="text-align:center;" onclick="changeSort('vol_ratio')">Vol Ratio${sortArrow('vol_ratio')}</th>
-            <th style="text-align:center;">Status</th>
-            <th style="text-align:center;">Date</th>
-            <th style="text-align:center;">Trend (12B)</th>
-            <th style="text-align:center;">Action</th>
-          </tr>
-        `;
-
-        if (list.length === 0) {
-          let emptyMsg = isWatchlist ? 'No stocks within 4% below 52-Week High.' : 'No fresh 52-Week High breakouts on this timeframe.';
-          if (isCacheWarming) emptyMsg = 'Downloading NSE market data in the background — setups will appear automatically.';
-          tbody.innerHTML = `<tr><td colspan="12" style="padding:2.5rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
-          return;
-        }
-
-        const tfArg = activeTimeframe === "weekly" ? "weekly" : "daily";
-        const rows = list.map(item => {
-          const isUp = (item.day_change_pct || 0) >= 0;
-          const av = getAvatarStyle(item.symbol);
-          const statusColor = isWatchlist ? '#b45309' : 'var(--tv-green)';
-          const statusBg = isWatchlist ? 'var(--tv-orange-soft)' : 'var(--tv-green-soft)';
-
-          return `
-            <tr class="cursor-pointer" onclick="openChartModal('${item.symbol}', '${tfArg}')">
-              <td>
-                <div class="flex items-center gap-2">
-                  <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${item.symbol.slice(0, 2)}</div>
-                  <div>
-                    <div style="font-weight:700;color:var(--tv-ink);">${item.symbol}</div>
-                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:165px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${item.company}</div>
-                  </div>
-                </div>
-              </td>
-              <td class="font-mono" style="text-align:right;font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.cmp)}</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-blue);font-weight:600;">&#8377;${fmt(item.high_52w)}</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-muted);">&#8377;${fmt(item.low_52w)}</td>
-              <td class="font-mono" style="text-align:right;font-weight:600;color:${(item.distance_pct || 0) >= 0 ? 'var(--tv-green)' : 'var(--tv-muted)'};">${item.distance_pct > 0 ? '+' : ''}${Number(item.distance_pct || 0).toFixed(2)}%</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-green);font-weight:500;">+${Number(item.pct_above_52w_low || 0).toFixed(1)}%</td>
-              <td class="font-mono" style="text-align:center;color:var(--tv-ink);font-size:0.75rem;">${formatFormationCell(item)}</td>
-              <td class="font-mono" style="text-align:center;font-weight:600;color:${(item.vol_ratio || 1) >= 1.5 ? 'var(--tv-blue)' : 'var(--tv-muted)'};">${Number(item.vol_ratio || 1).toFixed(2)}x</td>
               <td style="text-align:center;">
                 <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${statusBg};color:${statusColor};">${item.status}</span>
               </td>
@@ -1838,163 +1522,6 @@
         injectRowsSmoothly(tbody, rows, token);
       }
 
-      function renderTrendlineBreakoutTable(list, headId, bodyId, isWatchlist, token) {
-        const thead = document.getElementById(headId);
-        const tbody = document.getElementById(bodyId);
-
-        thead.innerHTML = `
-          <tr>
-            <th class="sortable" onclick="changeSort('symbol')">Symbol${sortArrow('symbol')}</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('cmp')">CMP${sortArrow('cmp')}</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('tl_level')">Trendline${sortArrow('tl_level')}</th>
-            <th style="text-align:right;">First Body Peak</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('decline_pct')">Decline %${sortArrow('decline_pct')}</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('distance_pct')">Dist %${sortArrow('distance_pct')}</th>
-            <th class="sortable" style="text-align:center;" onclick="changeSort('span_weeks')">Formation${sortArrow('span_weeks')}</th>
-            <th class="sortable" style="text-align:center;" onclick="changeSort('vol_ratio')">Vol Ratio${sortArrow('vol_ratio')}</th>
-            <th style="text-align:center;">Status</th>
-            <th style="text-align:center;">Date</th>
-            <th style="text-align:center;">Trend (12W)</th>
-            <th style="text-align:center;">Action</th>
-          </tr>
-        `;
-
-        if (list.length === 0) {
-          let emptyMsg = isWatchlist
-            ? 'No stocks near Weekly strong-body trendline breakout right now.'
-            : 'No confirmed Weekly strong-body trendline breakouts matching criteria.';
-          if (!isWatchlist) {
-            const fCount = store.trendline_breakout.weekly.forming.length;
-            if (fCount > 0) emptyMsg = `No confirmed Weekly trendline breakout this week — view ${fCount} near-breakout setup${fCount > 1 ? 's' : ''} below.`;
-          }
-          if (isCacheWarming) emptyMsg = 'Downloading NSE market data in the background — setups will appear automatically.';
-          tbody.innerHTML = `<tr><td colspan="12" style="padding:2.5rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
-          return;
-        }
-
-        const rows = list.map(item => {
-          const isUp = (item.distance_pct || 0) >= 0;
-          const av = getAvatarStyle(item.symbol);
-          let statusColor = isWatchlist ? '#b45309' : 'var(--tv-green)';
-          let statusBg = isWatchlist ? 'var(--tv-orange-soft)' : 'var(--tv-green-soft)';
-          if (!isWatchlist && item.status && item.status.includes('Retest')) {
-            statusColor = '#6d28d9';
-            statusBg = '#f3eefe';
-          }
-
-          return `
-            <tr class="cursor-pointer" onclick="openChartModal('${item.symbol}', 'weekly')">
-              <td>
-                <div class="flex items-center gap-2">
-                  <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${item.symbol.slice(0, 2)}</div>
-                  <div>
-                    <div style="font-weight:700;color:var(--tv-ink);">${item.symbol}</div>
-                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:165px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${item.company}</div>
-                  </div>
-                </div>
-              </td>
-              <td class="font-mono" style="text-align:right;font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.cmp)}</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-blue);font-weight:600;">&#8377;${fmt(item.tl_level)}</td>
-              <td class="font-mono" style="text-align:right;">
-                <div style="color:var(--tv-ink);font-weight:500;">&#8377;${fmt(item.first_peak_price)}</div>
-                <div style="font-size:0.65rem;color:var(--tv-muted);">${item.first_peak_date || ''}</div>
-              </td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-muted);font-weight:600;">-${Number(item.decline_pct || 0).toFixed(1)}%</td>
-              <td class="font-mono" style="text-align:right;font-weight:600;color:${(item.distance_pct || 0) >= 0 ? 'var(--tv-green)' : 'var(--tv-muted)'};">${item.distance_pct > 0 ? '+' : ''}${Number(item.distance_pct || 0).toFixed(2)}%</td>
-              <td class="font-mono" style="text-align:center;color:var(--tv-ink);font-size:0.75rem;">${formatFormationCell(item)}</td>
-              <td class="font-mono" style="text-align:center;font-weight:600;color:${(item.vol_ratio || 1) >= 1.25 ? 'var(--tv-blue)' : 'var(--tv-muted)'};">${Number(item.vol_ratio || 1).toFixed(2)}x</td>
-              <td style="text-align:center;">
-                <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${statusBg};color:${statusColor};">${item.status}</span>
-                <div style="font-size:0.64rem;color:var(--tv-muted);margin-top:2px;">Conf ${item.confidence || 0}%</div>
-              </td>
-              <td class="font-mono" style="text-align:center;color:var(--tv-muted);font-size:0.75rem;">${item.breakout_date || item.pattern_end_date || 'Recent'}</td>
-              <td style="text-align:center;">${generateAreaSparklineSvg(item.sparkline, isUp)}</td>
-              <td style="text-align:center;">
-                <button class="tv-btn-chart">Chart</button>
-              </td>
-            </tr>
-          `;
-        });
-        injectRowsSmoothly(tbody, rows, token);
-      }
-
-      function renderAggregateTable(list, isFormation, token) {
-        const thead = document.getElementById("tableHead");
-        const tbody = document.getElementById("tableBody");
-
-        thead.innerHTML = `
-          <tr>
-            <th class="sortable" onclick="changeSort('symbol')">Symbol${sortArrow('symbol')}</th>
-            <th style="text-align:center;">Strategy</th>
-            <th style="text-align:center;">Timeframe</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('cmp')">CMP${sortArrow('cmp')}</th>
-            <th style="text-align:right;">Trigger / Level</th>
-            <th style="text-align:right;">Support / Base</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('distance_pct')">Dist %${sortArrow('distance_pct')}</th>
-            <th class="sortable" style="text-align:center;" onclick="changeSort('confidence')">Confidence${sortArrow('confidence')}</th>
-            <th style="text-align:center;">Status</th>
-            <th style="text-align:center;">Signal Date</th>
-            <th style="text-align:center;">Trend (12B)</th>
-            <th style="text-align:center;">Action</th>
-          </tr>
-        `;
-
-        if (list.length === 0) {
-          const emptyMsg = isCacheWarming
-            ? 'Downloading NSE market data in the background — setups will appear automatically.'
-            : (isFormation ? 'No forming setups matching your filter across scanners.' : 'No breakout stocks matching your filter across scanners.');
-          tbody.innerHTML = `<tr><td colspan="12" style="padding:3rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
-          return;
-        }
-
-        const rows = list.map(item => {
-          const isUp = (item.distance_pct != null ? item.distance_pct >= 0 : true);
-          const av = getAvatarStyle(item.symbol);
-          let statusColor = isFormation ? '#b45309' : 'var(--tv-green)';
-          let statusBg = isFormation ? 'var(--tv-orange-soft)' : 'var(--tv-green-soft)';
-          if (!isFormation && item.status && item.status.includes('Retest')) {
-            statusColor = '#6d28d9'; statusBg = '#f3eefe';
-          }
-          const confHtml = item.confidence != null
-            ? `<span style="padding:2px 8px;border-radius:9999px;font-size:0.6875rem;font-weight:700;${item.confidence >= 80 ? 'background:var(--tv-green-soft);color:var(--tv-green);' : 'background:var(--tv-pill);color:var(--tv-muted);'}">${item.confidence}%</span>`
-            : `<span style="color:var(--tv-light-muted);">—</span>`;
-
-          return `
-            <tr class="cursor-pointer" onclick="openChartModal('${item.symbol}', '${item._chartTf}', '${item._strategyKey}')">
-              <td>
-                <div class="flex items-center gap-2">
-                  <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${item.symbol.slice(0, 2)}</div>
-                  <div>
-                    <div style="font-weight:700;color:var(--tv-ink);">${item.symbol}</div>
-                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${item.company || ''}</div>
-                  </div>
-                </div>
-              </td>
-              <td style="text-align:center;">
-                <button type="button" onclick="event.stopPropagation(); jumpToStrategySection('${item._strategyKey}', '${item._chartTf}')" class="tv-ticker-pill cursor-pointer" style="background:var(--tv-blue-soft);color:var(--tv-blue);" title="Open ${item._strategyLabel} section">${item._strategyLabel}</button>
-              </td>
-              <td style="text-align:center;">
-                <span class="tv-ticker-pill">${item._tfLabel}</span>
-              </td>
-              <td class="font-mono" style="text-align:right;font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.cmp)}</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-blue);font-weight:600;">&#8377;${fmt(item._keyLevel)}</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-muted);">&#8377;${fmt(item._baseLevel)}</td>
-              <td class="font-mono" style="text-align:right;font-weight:600;color:${(item.distance_pct || 0) >= 0 ? 'var(--tv-green)' : 'var(--tv-muted)'};">${item.distance_pct > 0 ? '+' : ''}${Number(item.distance_pct || 0).toFixed(2)}%</td>
-              <td class="font-mono" style="text-align:center;">${confHtml}</td>
-              <td style="text-align:center;">
-                <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${statusBg};color:${statusColor};">${item.status || 'Active'}</span>
-              </td>
-              <td class="font-mono" style="text-align:center;color:var(--tv-muted);font-size:0.75rem;">${item.breakout_date || item.pattern_end_date || 'Recent'}</td>
-              <td style="text-align:center;">${generateAreaSparklineSvg(item.sparkline, isUp)}</td>
-              <td style="text-align:center;">
-                <button class="tv-btn-chart">Chart</button>
-              </td>
-            </tr>
-          `;
-        });
-        injectRowsSmoothly(tbody, rows, token);
-      }
-
       function renderFibPullbackTable(list, token) {
         const thead = document.getElementById("tableHead");
         const tbody = document.getElementById("tableBody");
@@ -2018,7 +1545,9 @@
         if (list.length === 0) {
           const emptyMsg = isCacheWarming
             ? 'Downloading NSE Daily &amp; 1H intraday data — qualifying Bullish Fib 1H stocks will appear automatically.'
-            : 'No stocks strictly matching Daily Uptrend + Bullish Candle (Engulfing / Harami / Strong Green) -> Next-Day Fib 50%–61.8% 1H closing green candle right now.';
+            : (sectionMode === "formation"
+              ? 'Bullish Fib (1H) shows confirmed 1H green close signals — select Breakout or All above.'
+              : 'No stocks strictly matching Daily Uptrend + Bullish Candle (Engulfing / Harami / Strong Green) -> Next-Day Fib 50%–61.8% 1H closing green candle right now.');
           tbody.innerHTML = `<tr><td colspan="11" style="padding:3rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
           return;
         }
@@ -2157,14 +1686,11 @@
 
       window.openChartModal = async function(symbol, tf = null, strategyOverride = null) {
         currentStockForModal = symbol;
-        const modalStrat = strategyOverride || ((activeSection === "all_breakouts" || activeSection === "all_formations") ? null : activeSection);
+        const modalStrat = strategyOverride || activeSection;
         currentModalStrategy = modalStrat;
-        const isTlOnly = (modalStrat === "trendline_breakout");
         const isFib = (modalStrat === "fib_pullback");
         let reqTf;
-        if (isTlOnly) {
-          reqTf = "weekly";
-        } else if (isFib) {
+        if (isFib) {
           reqTf = (tf === "daily") ? "daily" : "1h";
         } else {
           reqTf = tf || (activeTimeframe === "weekly" ? "weekly" : "daily");
@@ -2174,8 +1700,8 @@
         const btnWeekly = document.getElementById("btnModalTfWeekly");
         const btn1h = document.getElementById("btnModalTf1h");
         if (btnDaily) {
-          btnDaily.classList.toggle("hidden", isTlOnly);
-          btnDaily.classList.toggle("active", !isTlOnly && reqTf === "daily");
+          btnDaily.classList.remove("hidden");
+          btnDaily.classList.toggle("active", reqTf === "daily");
         }
         if (btnWeekly) {
           btnWeekly.classList.toggle("hidden", isFib);
@@ -2229,6 +1755,7 @@
           chartInstance.remove();
           chartInstance = null;
         }
+        redrawTriangleOverlayFn = null;
 
         const key = `${symbol.toUpperCase()}_${tf}_${requestedSection}`;
         let data = chartCache.get(key);
@@ -2266,6 +1793,18 @@
           upColor: "#089981", downColor: "#f23645", borderVisible: false,
           wickUpColor: "#089981", wickDownColor: "#f23645"
         });
+        candleSeries.priceScale().applyOptions({
+          scaleMargins: { top: 0.08, bottom: 0.22 }
+        });
+
+        const volumeSeries = chart.addHistogramSeries({
+          priceFormat: { type: "volume" },
+          priceScaleId: "",
+        });
+        volumeSeries.priceScale().applyOptions({
+          scaleMargins: { top: 0.83, bottom: 0.0 },
+        });
+
         const ma44Series = chart.addLineSeries({
           color: "#f23645",
           lineWidth: 2,
@@ -2287,6 +1826,13 @@
 
         const chartCandles = data.candles.map(c => ({ ...c, time: toChartTime(c.time) }));
         candleSeries.setData(chartCandles);
+        volumeSeries.setData(
+          chartCandles.map(c => ({
+            time: c.time,
+            value: c.volume || 0,
+            color: (c.close >= c.open) ? "rgba(8, 153, 129, 0.35)" : "rgba(242, 54, 69, 0.32)",
+          }))
+        );
         if (tf !== "1h" && tf !== "4h") {
           if (data.ma44_line && data.ma44_line.length > 0) {
             ma44Series.setData(data.ma44_line.map(pt => ({ ...pt, time: toChartTime(pt.time) })));
@@ -2297,18 +1843,50 @@
         document.getElementById("modalCmp").textContent = `₹${fmt(data.cmp)}`;
 
         let pat = null;
-        if (requestedSection === "symmetrical") pat = data.symmetrical_pattern;
+        if (requestedSection === "ascending") pat = data.ascending_pattern;
+        else if (requestedSection === "symmetrical") pat = data.symmetrical_pattern;
+        else if (requestedSection === "falling_wedge") pat = data.falling_wedge_pattern;
+        else if (requestedSection === "downward_channel") pat = data.downward_channel_pattern;
         else if (requestedSection === "cup_and_handle") pat = data.cup_and_handle_pattern;
         else if (requestedSection === "pole_and_flag") pat = data.pole_and_flag_pattern;
         else if (requestedSection === "fib_pullback") pat = data.fib_pullback_pattern;
-        else if (requestedSection === "high52") pat = data.high52_pattern;
-        else if (requestedSection === "trendline_breakout") pat = data.trendline_breakout_pattern;
         if (!pat && requestedSection !== "ma44") {
-          pat = data.symmetrical_pattern || data.cup_and_handle_pattern || data.pole_and_flag_pattern || data.fib_pullback_pattern || data.high52_pattern || data.trendline_breakout_pattern;
+          pat = data.ascending_pattern || data.symmetrical_pattern || data.falling_wedge_pattern || data.downward_channel_pattern || data.cup_and_handle_pattern || data.pole_and_flag_pattern || data.fib_pullback_pattern;
         }
 
         const statusLabel = pat ? `${pat.pattern} - ${pat.status}` : (data.status_44ma || "44 MA Active");
         document.getElementById("modalStatusBadge").textContent = statusLabel;
+
+        // Update modal footer legend dynamically with StockEdge shaded triangle/wedge/channel & volume swatches
+        const legendEl = document.getElementById("modalLegendArea");
+        if (legendEl) {
+          let legendHtml = `
+            <span class="flex items-center gap-2">
+              <span style="width:14px;height:3px;background:#f23645;border-radius:2px;display:inline-block;"></span>
+              <span>44 MA Close</span>
+            </span>
+            <span class="flex items-center gap-2">
+              <span style="width:10px;height:10px;background:rgba(8,153,129,0.35);border-radius:2px;display:inline-block;"></span>
+              <span>Volume</span>
+            </span>
+          `;
+          if (pat && pat.triangle_overlay) {
+            const labelMap = {
+              ascending: "Ascending Triangle",
+              symmetrical: "Symmetrical Triangle",
+              falling_wedge: "Falling Wedge",
+              downward_channel: "Downward Channel",
+            };
+            const ovLabel = pat.triangle_overlay.label || labelMap[pat.triangle_overlay.kind] || "Chart Pattern";
+            legendHtml += `
+              <span class="flex items-center gap-2">
+                <span style="width:14px;height:10px;background:${pat.triangle_overlay.fill_color};border:1.5px solid ${pat.triangle_overlay.stroke_color};border-radius:2px;display:inline-block;"></span>
+                <span>${ovLabel}</span>
+              </span>
+            `;
+          }
+          legendEl.innerHTML = legendHtml;
+        }
 
         const minCandleTime = chartCandles[0].time;
         const sanitizeLinePts = (pts) => {
@@ -2332,10 +1910,13 @@
           return out.length >= 2 ? out : [];
         };
 
-        const upPts = pat && pat.upper_line_points ? sanitizeLinePts(pat.upper_line_points) : [];
-        const loPts = pat && pat.lower_line_points ? sanitizeLinePts(pat.lower_line_points) : [];
-        if (upPts.length >= 2) upperLineSeries.setData(upPts);
-        if (loPts.length >= 2) lowerLineSeries.setData(loPts);
+        const hasShadedTriangle = !!(pat && pat.triangle_overlay);
+        if (!hasShadedTriangle) {
+          const upPts = pat && pat.upper_line_points ? sanitizeLinePts(pat.upper_line_points) : [];
+          const loPts = pat && pat.lower_line_points ? sanitizeLinePts(pat.lower_line_points) : [];
+          if (upPts.length >= 2) upperLineSeries.setData(upPts);
+          if (loPts.length >= 2) lowerLineSeries.setData(loPts);
+        }
 
         const markers = [];
         if (pat && pat.markers && pat.markers.length > 0) {
@@ -2343,7 +1924,7 @@
             const mt = toChartTime(m.time);
             if (mt >= minCandleTime) markers.push({ ...m, time: mt });
           });
-        } else if (pat && pat.breakout_date) {
+        } else if (pat && pat.breakout_date && !hasShadedTriangle) {
           const bt = toChartTime(pat.breakout_date);
           if (bt >= minCandleTime) {
             markers.push({ time: bt, position: "aboveBar", color: "#089981", shape: "arrowDown", text: "BREAKOUT", size: 2 });
@@ -2355,6 +1936,146 @@
         }
 
         chart.timeScale().fitContent();
+
+        // Exact StockEdge-style Shaded Triangle Polygon Overlay synced with pan/zoom/resize
+        if (hasShadedTriangle) {
+          const ov = pat.triangle_overlay;
+          if (ov.breakout_level != null && ov.kind === "ascending") {
+            candleSeries.createPriceLine({
+              price: Number(ov.breakout_level),
+              color: ov.stroke_color,
+              lineWidth: 1,
+              lineStyle: LightweightCharts.LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "",
+            });
+          }
+
+          const overlayCanvas = document.createElement("canvas");
+          overlayCanvas.style.position = "absolute";
+          overlayCanvas.style.top = "0";
+          overlayCanvas.style.left = "0";
+          overlayCanvas.style.width = "100%";
+          overlayCanvas.style.height = "100%";
+          overlayCanvas.style.pointerEvents = "none";
+          overlayCanvas.style.zIndex = "4";
+          container.appendChild(overlayCanvas);
+
+          const tStartGoal = toChartTime(ov.start_time);
+          const tEndGoal = toChartTime(ov.end_time);
+
+          const findCandleIdx = (targetT) => {
+            const exact = chartCandles.findIndex(c => c.time === targetT);
+            if (exact >= 0) return exact;
+            for (let i = 0; i < chartCandles.length; i++) {
+              if (chartCandles[i].time >= targetT) return i;
+            }
+            return chartCandles.length - 1;
+          };
+          const startIdx = Math.max(0, findCandleIdx(tStartGoal));
+          const endIdx = Math.max(startIdx + 1, findCandleIdx(tEndGoal));
+
+          const coordForIndex = (idx) => {
+            const tsApi = chart.timeScale();
+            const direct = tsApi.timeToCoordinate(chartCandles[idx].time);
+            if (direct != null && isFinite(direct)) return direct;
+
+            // Interpolate / extrapolate off-screen endpoint smoothly from any two visible bars
+            let iA = -1, xA = null, iB = -1, xB = null;
+            for (let k = 0; k < chartCandles.length; k++) {
+              const xk = tsApi.timeToCoordinate(chartCandles[k].time);
+              if (xk != null && isFinite(xk)) {
+                if (iA < 0) { iA = k; xA = xk; }
+                iB = k; xB = xk;
+              }
+            }
+            if (iA >= 0 && iB > iA) {
+              const step = (xB - xA) / (iB - iA);
+              return xA + (idx - iA) * step;
+            }
+            return null;
+          };
+
+          const drawTriangle = () => {
+            if (chartInstance !== chart || !overlayCanvas.isConnected) return;
+            const cssW = container.clientWidth || 720;
+            const cssH = container.clientHeight || 450;
+            const dpr = window.devicePixelRatio || 1;
+            if (overlayCanvas.width !== Math.round(cssW * dpr) || overlayCanvas.height !== Math.round(cssH * dpr)) {
+              overlayCanvas.width = Math.round(cssW * dpr);
+              overlayCanvas.height = Math.round(cssH * dpr);
+            }
+            const ctx = overlayCanvas.getContext("2d");
+            if (!ctx) return;
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            ctx.clearRect(0, 0, cssW, cssH);
+
+            const tsApi = chart.timeScale();
+            const plotW = (typeof tsApi.width === "function" ? tsApi.width() : 0) || Math.max(100, cssW - 68);
+            const tsH = (typeof tsApi.height === "function" ? tsApi.height() : 0) || 26;
+            const plotH = Math.max(100, cssH - tsH);
+
+            const xS = coordForIndex(startIdx);
+            const xE = coordForIndex(endIdx);
+            const yUs = candleSeries.priceToCoordinate(Number(ov.upper_start));
+            const yUe = candleSeries.priceToCoordinate(Number(ov.upper_end));
+            const yLs = candleSeries.priceToCoordinate(Number(ov.lower_start));
+            const yLe = candleSeries.priceToCoordinate(Number(ov.lower_end));
+
+            if ([xS, xE, yUs, yUe, yLs, yLe].some(v => v == null || !isFinite(v))) return;
+
+            ctx.save();
+            ctx.beginPath();
+            ctx.rect(0, 0, plotW, plotH);
+            ctx.clip();
+
+            // Shaded triangle wedge
+            ctx.beginPath();
+            ctx.moveTo(xS, yUs);
+            ctx.lineTo(xE, yUe);
+            ctx.lineTo(xE, yLe);
+            ctx.lineTo(xS, yLs);
+            ctx.closePath();
+            ctx.fillStyle = ov.fill_color;
+            ctx.fill();
+
+            // Subtle vertical left/right boundary edges (StockEdge wedge outline)
+            ctx.save();
+            ctx.strokeStyle = ov.stroke_color;
+            ctx.globalAlpha = 0.25;
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(xS, yUs);
+            ctx.lineTo(xS, yLs);
+            ctx.moveTo(xE, yUe);
+            ctx.lineTo(xE, yLe);
+            ctx.stroke();
+            ctx.restore();
+
+            // Crisp top & bottom trendline borders
+            ctx.strokeStyle = ov.stroke_color;
+            ctx.lineWidth = 1.75;
+            ctx.beginPath();
+            ctx.moveTo(xS, yUs);
+            ctx.lineTo(xE, yUe);
+            ctx.moveTo(xS, yLs);
+            ctx.lineTo(xE, yLe);
+            ctx.stroke();
+
+            ctx.restore();
+          };
+
+          let ovRaf = null;
+          const scheduleRedraw = () => {
+            if (ovRaf) cancelAnimationFrame(ovRaf);
+            ovRaf = requestAnimationFrame(drawTriangle);
+          };
+          redrawTriangleOverlayFn = scheduleRedraw;
+
+          chart.timeScale().subscribeVisibleLogicalRangeChange(scheduleRedraw);
+          chart.timeScale().subscribeVisibleTimeRangeChange(scheduleRedraw);
+          requestAnimationFrame(() => requestAnimationFrame(drawTriangle));
+        }
       }
 
       function closeModal() {
@@ -2364,6 +2085,7 @@
           chartInstance.remove();
           chartInstance = null;
         }
+        redrawTriangleOverlayFn = null;
       }
 
       function openDebugger(sym = "", stratOverride = null) {
@@ -2371,7 +2093,7 @@
         document.getElementById("debugModal").classList.add("flex");
         const stratSelect = document.getElementById("debugStrategySelect");
         const targetStrat = stratOverride || currentModalStrategy || activeSection;
-        if (stratSelect && ["symmetrical", "cup_and_handle", "pole_and_flag", "ma44", "44ma", "fib_pullback", "high52", "trendline_breakout"].includes(targetStrat)) {
+        if (stratSelect && ["ascending", "symmetrical", "falling_wedge", "downward_channel", "cup_and_handle", "pole_and_flag", "ma44", "44ma", "fib_pullback"].includes(targetStrat)) {
           stratSelect.value = targetStrat === "ma44" ? "44ma" : targetStrat;
         }
         const input = document.getElementById("debugSymbolInput");
@@ -2391,14 +2113,7 @@
       async function runDiagnostics() {
         const sym = document.getElementById("debugSymbolInput").value.trim().toUpperCase();
         const strat = document.getElementById("debugStrategySelect").value;
-        let tf;
-        if (strat === "trendline_breakout") {
-          tf = "weekly";
-        } else if (strat === "fib_pullback") {
-          tf = "1h";
-        } else {
-          tf = (activeTimeframe === "weekly") ? "weekly" : "daily";
-        }
+        const tf = (strat === "fib_pullback") ? "1h" : ((activeTimeframe === "weekly") ? "weekly" : "daily");
         const resBox = document.getElementById("debugResultsContainer");
         if (!sym) {
           resBox.innerHTML = "<span style='color:var(--tv-red);font-weight:600;'>Please enter a valid stock symbol.</span>";
@@ -2451,13 +2166,8 @@
         if (!sec || sec === activeSection) return;
         activeSection = sec;
         sectionMode = "all";
-        if (activeSection === "trendline_breakout") {
-          activeTimeframe = "weekly";
-        } else if (activeSection === "fib_pullback") {
+        if (activeSection === "fib_pullback") {
           activeTimeframe = "1h";
-        } else if (activeSection === "all_breakouts" || activeSection === "all_formations") {
-          aggStrategyFilter = "all";
-          aggTfFilter = "all";
         } else if (activeTimeframe !== "daily" && activeTimeframe !== "weekly") {
           activeTimeframe = "daily";
         }
@@ -2485,9 +2195,7 @@
 
       document.getElementById("btnExportCsv").addEventListener("click", () => {
         const tf = getSectionTimeframe();
-        let exportTab = `${activeSection}_${tf}`;
-        if (activeSection === "ma44") exportTab = tf;
-        else if (activeSection === "all_breakouts" || activeSection === "all_formations") exportTab = activeSection;
+        const exportTab = (activeSection === "ma44") ? tf : `${activeSection}_${tf}`;
         window.location.href = `/api/export/csv?tab=${exportTab}&index=${currentIndex}`;
       });
 
@@ -2540,6 +2248,7 @@
           if (chartInstance) {
             const container = document.getElementById("chartContainer");
             chartInstance.applyOptions({ width: container.clientWidth });
+            if (redrawTriangleOverlayFn) redrawTriangleOverlayFn();
           }
         }, 60);
       });

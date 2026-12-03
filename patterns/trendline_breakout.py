@@ -44,6 +44,8 @@ from patterns.geometry import (
     fit_line_through_pivots,
     touches_on_line,
     line_value,
+    adjusted_bar_volume,
+    passes_basic_liquidity,
 )
 
 
@@ -177,9 +179,9 @@ def detect_trendline_breakout(
     vols = [float(c[5]) for c in eval_candles]
 
     cmp_price = closes[-1]
-    if cmp_price <= 20.0 or vols[-1] <= 0:
-        reason = "Filtered out: price <= ₹20 or zero latest weekly volume."
-        return (None, [reason]) if collect_diagnostics else None
+    liq_ok, liq_err = passes_basic_liquidity(candles, timeframe="weekly")
+    if not liq_ok:
+        return (None, [liq_err or "Failed weekly liquidity filter."]) if collect_diagnostics else None
 
     body_highs = [max(o, c) for o, c in zip(opens, closes)]
     body_lows = [min(o, c) for o, c in zip(opens, closes)]
@@ -312,7 +314,7 @@ def detect_trendline_breakout(
                 b_vol = vols[b_idx]
                 b_body_ratio = body_sizes[b_idx] / ranges[b_idx]
 
-                if b_close <= b_open or b_body_ratio < TL_BREAKOUT_MIN_BODY_RATIO:
+                if highs[b_idx] <= lows[b_idx] or b_close <= b_open or b_body_ratio < TL_BREAKOUT_MIN_BODY_RATIO:
                     continue
                 if b_close <= (b_line * (1.0 + TL_BREAKOUT_BUFFER)):
                     continue
@@ -321,7 +323,8 @@ def detect_trendline_breakout(
 
                 v_start = max(0, b_idx - 12)
                 avg_12_vol = sum(vols[v_start:b_idx]) / max(1, b_idx - v_start)
-                if avg_12_vol > 0 and b_vol < (TL_BREAKOUT_VOL_MULT * avg_12_vol):
+                eff_b_vol = adjusted_bar_volume(b_vol, dates[b_idx], timeframe="weekly")
+                if avg_12_vol > 0 and eff_b_vol < (TL_BREAKOUT_VOL_MULT * avg_12_vol):
                     diag_reasons.append("Weekly breakout lacked >= 1.15x volume confirmation.")
                     continue
 
@@ -370,7 +373,8 @@ def detect_trendline_breakout(
 
                     v_start = max(0, p_idx - 12)
                     avg_12_vol = sum(vols[v_start:p_idx]) / max(1, p_idx - v_start)
-                    if avg_12_vol > 0 and vols[p_idx] < (TL_BREAKOUT_VOL_MULT * avg_12_vol):
+                    eff_p_vol = adjusted_bar_volume(vols[p_idx], dates[p_idx], timeframe="weekly")
+                    if avg_12_vol > 0 and eff_p_vol < (TL_BREAKOUT_VOL_MULT * avg_12_vol):
                         continue
 
                     # Post-breakout bars hold above trendline & recently kissed near broken trendline
@@ -431,7 +435,8 @@ def detect_trendline_breakout(
             v_ref_idx = breakout_idx if (is_confirmed and breakout_idx is not None) else (n - 1)
             v_s = max(0, v_ref_idx - 12)
             avg_ref_vol = sum(vols[v_s:v_ref_idx]) / max(1, v_ref_idx - v_s)
-            vol_ratio = round(vols[v_ref_idx] / max(1.0, avg_ref_vol), 2)
+            eff_ref_vol = adjusted_bar_volume(vols[v_ref_idx], dates[v_ref_idx], timeframe="weekly")
+            vol_ratio = round(eff_ref_vol / max(1.0, avg_ref_vol), 2)
 
             conf = 72
             if len(anchor_touches) >= 4:

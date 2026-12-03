@@ -36,8 +36,9 @@ from patterns.config import (
     CUP_BREAKOUT_VOL_MULT,
     CUP_MAX_CHASE_PCT,
     CUP_FORMING_BAND_PCT,
+    MAX_BREAKOUT_GAP_OPEN_PCT,
 )
-from patterns.geometry import atr, confirmed_pivots
+from patterns.geometry import atr, confirmed_pivots, adjusted_bar_volume, passes_basic_liquidity
 
 
 def _build_u_cup_and_handle_curve(
@@ -307,9 +308,9 @@ def detect_cup_and_handle(
     vols = [float(c[5]) for c in eval_candles]
 
     cmp_price = closes[-1]
-    if cmp_price <= 20.0 or vols[-1] <= 0:
-        reason = "Filtered out: price <= ₹20 or zero latest volume."
-        return (None, [reason]) if collect_diagnostics else None
+    liq_ok, liq_err = passes_basic_liquidity(candles, timeframe=tf_norm)
+    if not liq_ok:
+        return (None, [liq_err or "Failed liquidity filter."]) if collect_diagnostics else None
 
     body_highs = [max(o, c) for o, c in zip(opens, closes)]
     body_lows = [min(o, c) for o, c in zip(opens, closes)]
@@ -370,17 +371,21 @@ def detect_cup_and_handle(
                 rim = info["rim_level"]
                 b_open = opens[b_idx]
                 b_close = closes[b_idx]
-                b_range = max(1e-9, highs[b_idx] - lows[b_idx])
+                b_span = highs[b_idx] - lows[b_idx]
+                b_range = max(1e-9, b_span)
                 b_vol = vols[b_idx]
 
                 if (
-                    b_close <= b_open
+                    b_span <= 0
+                    or b_close <= b_open
                     or ((b_close - b_open) / b_range) < 0.35
                     or b_close <= (rim * (1.0 + CUP_BREAKOUT_BUFFER))
+                    or b_open > (rim * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
                 ):
                     continue
+                eff_b_vol = adjusted_bar_volume(b_vol, dates[b_idx], timeframe=tf_norm)
                 ref_vol = min(info["avg_handle_vol"], avg_20_vol) if info["avg_handle_vol"] > 0 else avg_20_vol
-                if b_vol < (CUP_BREAKOUT_VOL_MULT * ref_vol) or b_vol < (1.20 * avg_20_vol):
+                if eff_b_vol < (CUP_BREAKOUT_VOL_MULT * ref_vol) or eff_b_vol < (1.20 * avg_20_vol):
                     diag_reasons.append("Cup & Handle breakout lacked required volume surge.")
                     continue
                 if cmp_price > (rim * (1.0 + CUP_MAX_CHASE_PCT)):
@@ -392,7 +397,7 @@ def detect_cup_and_handle(
                 ):
                     continue
 
-                vol_ratio = round(b_vol / max(1.0, info["avg_handle_vol"]), 2)
+                vol_ratio = round(eff_b_vol / max(1.0, info["avg_handle_vol"]), 2)
                 dist_pct = round(((cmp_price - rim) / rim) * 100.0, 2)
                 curve_pts = _build_u_cup_and_handle_curve(
                     dates, body_lows, left_idx, info["bottom_idx"], right_idx, handle_end_idx,

@@ -41,6 +41,8 @@ from patterns.config import (
     MA_RISING_BARS,
     TOLERANCE_PRICE_PCT,
     TOLERANCE_ATR_MULT,
+    MIN_SCAN_PRICE,
+    MIN_AVG_DAILY_TURNOVER_INR,
 )
 from patterns.geometry import (
     atr,
@@ -50,10 +52,23 @@ from patterns.geometry import (
     line_value,
     compute_tolerance,
     resample_to_weekly,
+    passes_basic_liquidity,
+)
+from patterns.ascending_triangle import (
+    detect_ascending_triangle,
+    get_ascending_triangle_debug,
 )
 from patterns.symmetrical_triangle import (
     detect_symmetrical_triangle,
     get_symmetrical_triangle_debug,
+)
+from patterns.falling_wedge import (
+    detect_falling_wedge,
+    get_falling_wedge_debug,
+)
+from patterns.downward_channel import (
+    detect_downward_channel,
+    get_downward_channel_debug,
 )
 from patterns.cup_and_handle import (
     detect_cup_and_handle,
@@ -63,17 +78,9 @@ from patterns.pole_and_flag import (
     detect_pole_and_flag,
     get_pole_and_flag_debug,
 )
-from patterns.trendline_breakout import (
-    detect_trendline_breakout,
-    get_trendline_breakout_debug,
-)
 from patterns.liquidity import (
     detect_liquidity_setup,
     get_liquidity_debug,
-)
-from patterns.high_52w import (
-    detect_high_52w,
-    get_high_52w_debug,
 )
 from patterns.fib_pullback import (
     detect_fib_pullback,
@@ -261,14 +268,38 @@ def analyze_44ma_timeframe(candles: list, strict_chartink: bool = False) -> Opti
     recent_vol = sum(volumes[-5:]) if len(volumes) >= 5 else sum(volumes)
     sparkline = [round(c, 2) for c in closes[-12:]]
 
-    # Calculate stop loss & target for swing trade clarity:
+    # Calculate stop loss & structural resistance target (replaces synthetic fixed 1:3)
     cur_atr = atr(sub, period=14)
     stop_loss = round(min(current_ma * 0.985, cur_low - 0.5 * cur_atr), 2)
     risk = cur_close - stop_loss
     if risk <= 0:
         stop_loss = round(cur_close * 0.98, 2)
         risk = cur_close - stop_loss
-    target = round(cur_close + 3.0 * risk, 2)
+
+    res_slice = candles[-120:] if len(candles) > 120 else candles
+    r_highs = [float(c[2]) for c in res_slice[:-1]] if len(res_slice) > 2 else [float(c[2]) for c in res_slice]
+    r_lows = [float(c[3]) for c in res_slice[:-1]] if len(res_slice) > 2 else [float(c[3]) for c in res_slice]
+    sh_pivots, _ = confirmed_pivots(r_highs, r_lows, window=2, min_separation=3)
+    overhead_swings = [px for _, px in sh_pivots if px > cur_close * 1.015]
+    period_high = max(r_highs) if r_highs else cur_high
+    period_low = min(r_lows) if r_lows else cur_low
+
+    target_basis = "Prior Swing Resistance"
+    meaningful_swings = [px for px in overhead_swings if (px - cur_close) >= 1.5 * risk]
+    if meaningful_swings:
+        # Use nearest major swing ceiling >= 1.5R (or major peak if higher)
+        target = round(max(meaningful_swings[0], period_high if period_high <= cur_close * 1.35 else meaningful_swings[0]), 2)
+    elif period_high > cur_close * 1.02:
+        target = round(period_high, 2)
+    else:
+        # Fresh 120-bar high: project measured prior impulse instead of fake constant multiple
+        measured_impulse = max(2.0 * risk, (period_high - period_low) * 0.45)
+        target = round(cur_close + measured_impulse, 2)
+        target_basis = "Measured Extension"
+
+    rr_val = round((target - cur_close) / max(1e-9, risk), 2)
+    rr_formatted = f"{rr_val:.2f}".rstrip("0").rstrip(".")
+    risk_reward = f"1:{rr_formatted}" if rr_formatted else "1:1"
 
     return {
         "cmp": round(cur_close, 2),
@@ -290,7 +321,9 @@ def analyze_44ma_timeframe(candles: list, strict_chartink: bool = False) -> Opti
         "buy_price": round(cur_close, 2),
         "stop_loss": stop_loss,
         "target": target,
-        "risk_reward": "1:3",
+        "target_basis": target_basis,
+        "rr_ratio": rr_val,
+        "risk_reward": risk_reward,
     }
 
 
@@ -299,10 +332,11 @@ def evaluate_44ma_stock(
     company_name: str,
     daily_candles: list,
     weekly_candles: list,
-    min_price: float = 0.0,
-    min_weekly_vol: int = 100000,
+    min_price: float = MIN_SCAN_PRICE,
+    min_weekly_vol: int = 0,
+    min_daily_turnover: float = MIN_AVG_DAILY_TURNOVER_INR,
     rising_only: bool = True,
-    green_only: bool = False,
+    green_only: bool = True,
     strict_chartink: bool = False,
     **kwargs,  # Gracefully ignore deprecated args
 ) -> Optional[dict]:
@@ -311,6 +345,25 @@ def evaluate_44ma_stock(
     Chartink "swing-trade-by-pmpatil" rules.
     Returns qualification status for 'Daily', 'Weekly', or 'Both'.
     """
+    if daily_candles:
+        liq_ok, _ = passes_basic_liquidity(
+            daily_candles,
+            timeframe="daily",
+            min_price=min_price,
+            min_daily_turnover=min_daily_turnover,
+        )
+        if not liq_ok:
+            return None
+    elif weekly_candles:
+        liq_ok, _ = passes_basic_liquidity(
+            weekly_candles,
+            timeframe="weekly",
+            min_price=min_price,
+            min_daily_turnover=min_daily_turnover,
+        )
+        if not liq_ok:
+            return None
+
     d_res = analyze_44ma_timeframe(daily_candles, strict_chartink=strict_chartink) if daily_candles else None
     w_res = analyze_44ma_timeframe(weekly_candles, strict_chartink=strict_chartink) if weekly_candles else None
 
@@ -443,6 +496,11 @@ def get_44ma_debug(
     ma_2d = ma_close_series[-3]
 
     reasons = []
+    liq_ok, liq_err = passes_basic_liquidity(candles, timeframe=timeframe)
+    if not liq_ok:
+        reasons.append(f"❌ Liquidity Failed: {liq_err}")
+    else:
+        reasons.append(f"✓ Liquidity Passed: Active turnover & CMP ₹{cur_close:.2f} >= ₹{MIN_SCAN_PRICE:.0f}")
 
     # Rule 1
     r1 = cur_ma_close > ma_1d
@@ -487,7 +545,7 @@ def get_44ma_debug(
     else:
         reasons.append(f"✓ Clearance Passed: Distance {dist_pct:+.2f}% within band [{DIST_MIN:.1f}%, +{DIST_MAX:.1f}%]")
 
-    all_passed = r1 and r2 and r3 and r4 and r5 and r6
+    all_passed = liq_ok and r1 and r2 and r3 and r4 and r5 and r6
     setup = analyze_44ma_timeframe(candles, strict_chartink=True) if all_passed else None
 
     # Filter reasons: if not all passed, keep only the failing ones for clear debugging
@@ -519,25 +577,23 @@ def get_strategy_debug(
     Returns detailed diagnostics and reject reasons for a stock and strategy.
     """
     strat = strategy.lower().strip()
-    if strat in ["symmetrical", "symm", "symmetrical_triangle"]:
+    if strat in ["ascending", "asc", "ascending_triangle"]:
+        return get_ascending_triangle_debug(symbol, company, candles, timeframe=timeframe)
+    elif strat in ["symmetrical", "symm", "symmetrical_triangle"]:
         return get_symmetrical_triangle_debug(symbol, company, candles, timeframe=timeframe)
+    elif strat in ["falling_wedge", "wedge", "fw"]:
+        return get_falling_wedge_debug(symbol, company, candles, timeframe=timeframe)
+    elif strat in ["downward_channel", "falling_channel", "rising_channel", "channel", "dc"]:
+        return get_downward_channel_debug(symbol, company, candles, timeframe=timeframe)
     elif strat in ["cup_and_handle", "cup", "cuphandle"]:
         return get_cup_and_handle_debug(symbol, company, candles, timeframe=timeframe)
     elif strat in ["pole_and_flag", "flag", "pole"]:
         return get_pole_and_flag_debug(symbol, company, candles, timeframe=timeframe)
-    elif strat in ["trendline_breakout", "trendline", "tl_breakout"]:
-        tf_eval = "weekly"
-        eval_c = weekly_candles if weekly_candles is not None else candles
-        if timeframe.lower().strip() != "weekly" and weekly_candles is None:
-            return get_trendline_breakout_debug(symbol, company, candles, timeframe=timeframe)
-        return get_trendline_breakout_debug(symbol, company, eval_c, timeframe=tf_eval)
     elif strat in ["44ma", "ma44"]:
         return get_44ma_debug(symbol, company, candles, timeframe=timeframe)
     elif strat in ["fib_pullback", "fib", "fib50", "liquidity", "liq", "liquidity_scanner"]:
         d_bars = daily_candles if daily_candles is not None else candles
         h1_bars = candles if timeframe.lower().strip() in ("1h", "1hr", "60m", "hourly") else (htf_candles or [])
         return get_fib_pullback_debug(symbol, company, d_bars, h1_bars)
-    elif strat in ["high52", "52w_high", "high_52w", "52week"]:
-        return get_high_52w_debug(symbol, company, candles, timeframe=timeframe)
     else:
         return {"qualified": False, "setup": None, "reject_reasons": [f"Unknown strategy: {strategy}"]}

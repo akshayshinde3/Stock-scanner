@@ -21,6 +21,12 @@ MA44_PULLBACK_HIGH_SMA = True  # Chartink rule 3: Daily Low < Daily SMA(Daily Hi
 MA44_CLOSE_ABOVE_SMA = True   # Chartink rule 4: Daily Close > Daily SMA(Daily Close, 44)
 MA44_GREEN_CANDLE = True      # Chartink rule 5: Daily Close > Daily Open
 
+# Shared NSE Universe Liquidity & Tradeability Thresholds
+MIN_SCAN_PRICE = 30.0                      # Exclude sub-₹30 micro/penny counters
+MIN_AVG_DAILY_TURNOVER_INR = 20_000_000.0  # ₹2.0 Crore 20D avg daily traded value
+MIN_ACTIVE_VOL_BARS_RATIO = 0.85           # >= 85% active non-zero volume sessions
+MAX_BREAKOUT_GAP_OPEN_PCT = 0.045          # Reject > 4.5% gap-up exhaustion above trigger
+
 # ═══════════════════════════════════════════════════════════════════════════
 # 2. SHARED GEOMETRY CONSTANTS
 # ═══════════════════════════════════════════════════════════════════════════
@@ -33,10 +39,10 @@ TOLERANCE_PRICE_PCT = 0.006   # 0.6%
 TOLERANCE_ATR_MULT = 0.50     # 0.50 * ATR
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 3. ASCENDING TRIANGLE CONSTANTS
+# 3. ASCENDING TRIANGLE CONSTANTS (StockEdge Quality + Tight Breakout)
 # ═══════════════════════════════════════════════════════════════════════════
 ASC_MIN_DAILY_BARS = 20
-ASC_MAX_DAILY_BARS = 90
+ASC_MAX_DAILY_BARS = 190          # Supports both 6M coils & ~9M multi-month bases (e.g. MCX)
 ASC_MIN_WEEKLY_BARS = 12
 ASC_MAX_WEEKLY_BARS = 95
 
@@ -47,68 +53,72 @@ ASC_PRIOR_RALLY_MIN_DAILY = 0.08  # 8%
 ASC_PRIOR_RALLY_LOOKBACK_WEEKLY = 20
 ASC_PRIOR_RALLY_MIN_WEEKLY = 0.12 # 12%
 
-# Resistance flatness: slope within ±0.10% per bar normalized
-ASC_RES_MAX_SLOPE_NORM = 0.0010  # 0.10% per bar
+# Resistance flatness: slope within ±0.08% per bar normalized
+ASC_RES_MAX_SLOPE_NORM = 0.0008  # 0.08% per bar
 
-# Rising support: positive slope at least +0.05% per bar normalized, R² >= 0.50
+# Rising support: positive slope at least +0.05% per bar normalized, R² >= 0.55
 ASC_SUP_MIN_SLOPE_NORM = 0.0005  # +0.05% per bar
-ASC_SUP_MIN_R2 = 0.50
+ASC_SUP_MIN_R2 = 0.55
 ASC_MIN_PIVOT_SEPARATION = 3
 
-# Triangle height at start >= 3% of price
-ASC_MIN_HEIGHT_PCT = 0.03
+# Triangle height at start >= 3.5% of price & strong narrowing before breakout
+ASC_MIN_HEIGHT_PCT = 0.035
+ASC_MAX_END_HEIGHT_RATIO = 0.60   # Triangle must compress to <= 60% of initial height
 
-# Apex: lines converge within 0 to 25 bars after the last pattern bar
-ASC_APEX_MIN_BARS = 0
-ASC_APEX_MAX_BARS = 25
+# Apex: lines converge near or within 35 bars after pattern end
+ASC_APEX_MIN_BARS = -2
+ASC_APEX_MAX_BARS = 35
 
-# Status & Breakout parameters
-ASC_BREAKOUT_PRICE_BUFFER = 0.002  # Close > Resistance * (1 + 0.2%)
-ASC_BREAKOUT_VOL_MULT = 1.25       # Volume >= 1.25 * 20-bar avg volume
-ASC_MAX_CHASE_PCT = 0.035          # Close <= Resistance * 1.035
+# Status & Breakout parameters (limited, high-conviction breakouts & near-breakouts)
+ASC_BREAKOUT_PRICE_BUFFER = 0.002 # Close > Resistance * (1 + 0.2%)
+ASC_BREAKOUT_VOL_MULT = 1.30      # Volume >= 1.30 * 20-bar avg volume
+ASC_MAX_CHASE_PCT = 0.060         # Close <= Resistance * 1.06 (no chasing runaway tops)
 ASC_RETEST_LOOKBACK_MIN = 2
-ASC_RETEST_LOOKBACK_MAX = 10
-ASC_FORMING_BAND_PCT = 0.020       # Within 2.0% below resistance (BO Zone)
+ASC_RETEST_LOOKBACK_MAX = 8
+ASC_FORMING_BAND_PCT = 0.022      # Tight "Near to Breakout" within 2.2% below resistance
+ASC_FORMING_MIN_CONFIDENCE = 79   # High-quality gate for forming watchlist
 
 # Risk & Targets
-ASC_STOP_ATR_MULT = 0.5            # 0.5 * ATR buffer on stop-loss
-ASC_MIN_RR = 2.0                   # Minimum 1:2.0 Risk-to-Reward
+ASC_STOP_ATR_MULT = 0.5           # 0.5 * ATR buffer on stop-loss
+ASC_MIN_RR = 2.0                  # Minimum 1:2.0 Risk-to-Reward
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 4. SYMMETRICAL TRIANGLE CONSTANTS
+# 4. SYMMETRICAL TRIANGLE CONSTANTS (StockEdge Quality + Tight Breakout)
 # ═══════════════════════════════════════════════════════════════════════════
 SYM_MIN_DAILY_BARS = 20
-SYM_MAX_DAILY_BARS = 90
+SYM_MAX_DAILY_BARS = 165          # Covers both 6M tight coils & 1Y wedges (e.g. CHOICEIN)
 SYM_MIN_WEEKLY_BARS = 12
 SYM_MAX_WEEKLY_BARS = 95
 
 # Slopes
 SYM_RES_MAX_SLOPE_NORM = -0.0004  # <= -0.04% per bar (descending)
 SYM_SUP_MIN_SLOPE_NORM = 0.0004   # >= +0.04% per bar (ascending)
-SYM_MIN_R2 = 0.50
+SYM_MIN_R2 = 0.55
 
-# Apex bounds: breakout between 40% and 95% of distance to apex
-SYM_APEX_PROGRESS_MIN = 0.40
-SYM_APEX_PROGRESS_MAX = 0.95
+# Apex bounds: breakout / approaching occurs well into convergence zone
+SYM_APEX_PROGRESS_MIN = 0.45
+SYM_APEX_PROGRESS_MAX = 0.96
+SYM_MAX_END_HEIGHT_RATIO = 0.58   # Triangle height must squeeze to <= 58% of start height
 
 # Contraction & dry-up measured across the coil before breakout bars
-SYM_RANGE_CONTRACTION_MAX = 0.85   # Last third coil range <= 85% of first third
-SYM_VOLUME_DRYUP_MAX = 0.95        # Coil late volume < 95% of early volume
+SYM_RANGE_CONTRACTION_MAX = 0.85  # Last third coil range <= 85% of first third
+SYM_VOLUME_DRYUP_MAX = 0.95       # Coil late volume < 95% of early volume
 
-# Base height >= 4% of price
-SYM_MIN_BASE_HEIGHT_PCT = 0.04
+# Base height >= 4.5% of price
+SYM_MIN_BASE_HEIGHT_PCT = 0.045
 
-# Status & Breakout parameters
-SYM_BREAKOUT_PRICE_BUFFER = 0.002  # Close > Upper line * (1 + 0.2%)
-SYM_BREAKOUT_VOL_MULT = 1.20       # Volume >= 1.20 * 20-bar avg volume
-SYM_MAX_CHASE_PCT = 0.035          # Close <= Upper line * 1.035
+# Status & Breakout parameters (limited, high-conviction breakouts & near-breakouts)
+SYM_BREAKOUT_PRICE_BUFFER = 0.002 # Close > Upper line * (1 + 0.2%)
+SYM_BREAKOUT_VOL_MULT = 1.25      # Volume >= 1.25 * 20-bar avg volume
+SYM_MAX_CHASE_PCT = 0.060         # Close <= Upper line * 1.06
 SYM_RETEST_LOOKBACK_MIN = 2
 SYM_RETEST_LOOKBACK_MAX = 8
-SYM_FORMING_BAND_PCT = 0.020       # Within 2.0% below upper line (BO Zone)
+SYM_FORMING_BAND_PCT = 0.020      # Tight "Near to Breakout" within 2.0% below upper line
+SYM_FORMING_MIN_CONFIDENCE = 80   # High-quality gate for forming watchlist
 
 # Risk & Targets
 SYM_STOP_ATR_MULT = 0.5
-SYM_MIN_RR = 2.0                   # Minimum 1:2.0 Risk-to-Reward
+SYM_MIN_RR = 2.0                  # Minimum 1:2.0 Risk-to-Reward
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 5. POLE AND FLAG CONSTANTS
@@ -219,15 +229,7 @@ LIQ_BACKTEST_SELL_TAX_PCT = 0.00110         # 0.10% STT + 0.010% exchange/SEBI/G
 LIQ_BACKTEST_SLIPPAGE_PCT = 0.0010          # 0.10% execution slippage per side
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 7. 52-WEEK HIGH SCANNER CONSTANTS
-# ═══════════════════════════════════════════════════════════════════════════
-HIGH52_MIN_DAILY_BARS = 120                 # Minimum ~6 months daily history
-HIGH52_MIN_WEEKLY_BARS = 26                 # Minimum ~6 months weekly history
-HIGH52_NEAR_BAND_PCT = 0.04                 # Within 4.0% below 52W High (Forming Watchlist)
-HIGH52_CLOSE_HOLD_MIN_PCT = 0.985           # Must hold >= 98.5% of 52W high on new intraday high
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 8. CUP AND HANDLE SCANNER CONSTANTS (Daily & Weekly)
+# 7. CUP AND HANDLE SCANNER CONSTANTS (Daily & Weekly)
 # ═══════════════════════════════════════════════════════════════════════════
 CUP_MIN_DAILY_BARS = 20
 CUP_MAX_DAILY_BARS = 90
@@ -279,32 +281,7 @@ PAUSE_DOJI_MAX_BODY_RATIO = 0.28            # Doji body <= 28% of total candle r
 PAUSE_MAX_RANGE_ATR_MULT = 1.75             # Total pause range <= 1.75x ATR
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 10. WEEKLY TRENDLINE BREAKOUT CONSTANTS (Strictly Weekly, Strong Bodies)
-# ═══════════════════════════════════════════════════════════════════════════
-TL_MIN_WEEKLY_BARS = 35                     # Minimum weekly history (~8 months)
-TL_MAX_LOOKBACK_WEEKS = 210                 # Scan up to ~4 years of weekly bars
-TL_MIN_SPAN_WEEKS = 14                      # Trendline must span >= 14 weeks
-TL_MIN_TOUCHES = 3                          # Strictly minimum 3-4+ strong-body touches (no 2-touch lines)
-TL_MIN_ANCHOR_GAP_WEEKS = 4                 # Minimum weeks spacing between independent body touches
-TL_MIN_TOUCH_SPAN_RATIO = 0.45              # Touches must cover >= 45% of trendline span (prevents floating tail)
-TL_PIVOT_WINDOW = 2                         # Swing high confirmation window (weekly)
-TL_PIVOT_MIN_SEPARATION = 4                 # Min weekly bars between swing highs
-TL_STRONG_BODY_MIN_RATIO = 0.30             # Anchor candle body >= 30% of bar range
-TL_STRONG_BODY_MAX_UPPER_WICK_RATIO = 0.60  # Reject hollow pin-bar upper wicks
-TL_SLOPE_NORM_MIN = -0.015                  # -1.50% per week steepest allowed slope
-TL_SLOPE_NORM_MAX = -0.0006                 # -0.06% per week (strictly descending)
-TL_MIN_DECLINE_PCT = 0.08                   # Trendline must fall >= 8% from first peak
-TL_MIN_R2 = 0.72                            # Tight linear fit R² across 3-4+ strong-body touches
-TL_BREAKOUT_BUFFER = 0.004                  # Close >= trendline * 1.004
-TL_BREAKOUT_MIN_BODY_RATIO = 0.40           # Strong green breakout candle body >= 40%
-TL_BREAKOUT_VOL_MULT = 1.15                 # Breakout week vol >= 1.15x 12W average
-TL_MAX_CHASE_PCT = 0.18                     # Within +18% of trendline breakout level
-TL_FORMING_BAND_PCT = 0.045                 # Watchlist within 4.5% below trendline
-TL_RETEST_LOOKBACK_MIN = 3                  # Minimum weeks after BO for retest
-TL_RETEST_LOOKBACK_MAX = 10                 # Maximum weeks after BO for retest
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 11. BULLISH DAILY + FIB 50%–61.8% PULLBACK + 1H GREEN CLOSE CONSTANTS
+# 9. BULLISH DAILY + FIB 50%–61.8% PULLBACK + 1H GREEN CLOSE CONSTANTS
 # ═══════════════════════════════════════════════════════════════════════════
 FIB_MIN_DAILY_BARS = 62                     # Sufficient history for 50D SMA & trend lookback
 FIB_MIN_HOURLY_BARS = 1                     # At least 1 intraday 1H candle on next day D0
@@ -320,7 +297,70 @@ FIB_DAILY_MAX_UPPER_WICK_RATIO = 0.30       # Max upper wick ratio on Strong Gre
 FIB_RETRACE_LOW = 0.50                      # Upper level of Fib pocket (50.0% retracement)
 FIB_RETRACE_HIGH = 0.618                    # Lower level of Fib pocket (61.8% retracement)
 FIB_ZONE_TOL_PCT = 0.0015                   # 0.15% price tick tolerance around Fib pocket
-FIB_1H_MIN_BODY_RATIO = 0.18                # 1H closing green candle min body/range (18%)
-FIB_1H_MAX_UPPER_WICK_RATIO = 0.60          # Rejects inverted-hammer upper-wick spikes
-FIB_MIN_PRICE = 20.0
+FIB_1H_MIN_BODY_RATIO = 0.38                # Strong 1H closing green candle min body/range (38%)
+FIB_1H_MAX_UPPER_WICK_RATIO = 0.35          # Rejects inverted-hammer upper-wick spikes
+FIB_1H_MIN_BODY_PCT = 0.0015                # Min 0.15% green close body on 1H trigger bar
+FIB_D1_MIN_VOL_MULT = 1.05                  # D-1 bullish daily candle volume >= 1.05x 20D avg
+FIB_MIN_PRICE = MIN_SCAN_PRICE
 FIB_MIN_AVG_VOL = 50_000
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 10. FALLING WEDGE CONSTANTS (StockEdge Mint-Green Converging Bullish Wedge)
+# ═══════════════════════════════════════════════════════════════════════════
+FW_MIN_DAILY_BARS = 24
+FW_MAX_DAILY_BARS = 185                     # Covers 6M coils (BLS) to 1Y wedges (EMAMILTD, CENTRALBK)
+FW_MIN_WEEKLY_BARS = 12
+FW_MAX_WEEKLY_BARS = 95
+
+FW_RES_SLOPE_NORM_MIN = -0.0085             # Steepest upper descending wall (-0.85% / bar)
+FW_RES_SLOPE_NORM_MAX = -0.0008             # Minimum upper downward slope (-0.08% / bar)
+FW_SUP_SLOPE_NORM_MIN = -0.0045             # Lower support downward slope bound
+FW_SUP_SLOPE_NORM_MAX = 0.0002              # Near-flat or gently descending lower support
+FW_MIN_SLOPE_CONV_DIFF = 0.0007             # Lower slope must exceed upper slope by >= +0.07%/bar
+FW_MIN_R2 = 0.50
+
+FW_MIN_BASE_HEIGHT_PCT = 0.055              # Minimum 5.5% initial wedge height at left border
+FW_MAX_BASE_HEIGHT_PCT = 0.40               # Exclude chaotic multi-year collapses
+FW_MIN_END_HEIGHT_RATIO = 0.18              # Must not collapse past 18% width
+FW_MAX_END_HEIGHT_RATIO = 0.66              # Must clearly converge <= 66% of initial height
+FW_RANGE_CONTRACTION_MAX = 0.90             # Late wedge volatility narrowing vs early wedge
+
+FW_BREAKOUT_PRICE_BUFFER = 0.002            # Close > upper line * 1.002
+FW_BREAKOUT_VOL_MULT = 1.25                 # Volume >= 1.25x 20-bar avg
+FW_MAX_CHASE_PCT = 0.075                    # Max +7.5% extension above breakout line
+FW_RETEST_LOOKBACK_MIN = 2
+FW_RETEST_LOOKBACK_MAX = 10
+FW_FORMING_BAND_PCT = 0.022                 # Near to Breakout within -2.2% below upper wall
+FW_FORMING_MIN_CONFIDENCE = 79              # Strictly limited high-conviction forming list
+FW_STOP_ATR_MULT = 0.5
+FW_MIN_RR = 1.8
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 11. DOWNWARD CHANNEL CONSTANTS (StockEdge Purple Parallel Falling Channel)
+# ═══════════════════════════════════════════════════════════════════════════
+DC_MIN_DAILY_BARS = 26
+DC_MAX_DAILY_BARS = 200                     # Covers 6M (GVT&D, NETWEB) to 2Y (BALKRISIND, POWERINDIA)
+DC_MIN_WEEKLY_BARS = 12
+DC_MAX_WEEKLY_BARS = 100
+
+DC_RES_SLOPE_NORM_MIN = -0.0080             # Upper parallel channel wall steepest slope
+DC_RES_SLOPE_NORM_MAX = -0.0005             # Upper parallel channel wall min downward slope
+DC_SUP_SLOPE_NORM_MIN = -0.0085             # Lower parallel channel wall steepest slope
+DC_SUP_SLOPE_NORM_MAX = -0.0004             # Lower parallel channel wall min downward slope
+DC_MAX_SLOPE_DIFF_ABS = 0.0014              # Parallelism tolerance between upper & lower slope
+DC_MIN_R2 = 0.50
+
+DC_MIN_BASE_HEIGHT_PCT = 0.065              # Minimum 6.5% channel width (distinct from tight flags)
+DC_MAX_BASE_HEIGHT_PCT = 0.36               # Reject chaotic wild channels
+DC_MIN_WIDTH_RATIO = 0.68                   # Disjoint from Falling Wedge (<= 0.66): stays parallel
+DC_MAX_WIDTH_RATIO = 1.28                   # Prevents diverging broadening megaphones
+
+DC_BREAKOUT_PRICE_BUFFER = 0.002            # Close > upper channel * 1.002
+DC_BREAKOUT_VOL_MULT = 1.25                 # Volume >= 1.25x 20-bar avg
+DC_MAX_CHASE_PCT = 0.075                    # Max +7.5% extension above breakout line
+DC_RETEST_LOOKBACK_MIN = 2
+DC_RETEST_LOOKBACK_MAX = 10
+DC_FORMING_BAND_PCT = 0.024                 # Near to Breakout within -2.4% below upper channel
+DC_FORMING_MIN_CONFIDENCE = 79              # Strictly limited high-conviction forming list
+DC_STOP_ATR_MULT = 0.5
+DC_MIN_RR = 1.5
