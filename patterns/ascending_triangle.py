@@ -100,13 +100,6 @@ def _has_bullish_prior_context(
         if start_close > 0 and pre_high_all > (start_close * 1.36):
             return False
 
-    if len(candles) >= 50:
-        all_c = [float(c[4]) for c in candles]
-        ma44_now = sum(all_c[-44:]) / 44.0
-        ma44_prev = sum(all_c[-54:-10]) / 44.0 if len(all_c) >= 54 else ma44_now
-        if ma44_now < (ma44_prev * 0.985) and all_c[-1] < ma44_now * 0.97:
-            return False
-
     if pat_len >= 40:
         return True
 
@@ -284,11 +277,19 @@ def detect_ascending_triangle(
     eval_closes = [float(c[4]) for c in eval_candles]
     eval_volumes = [float(c[5]) for c in eval_candles]
 
-    # Pre-filter: only quality names near or breaking resistance
+    # Pre-filter: only quality names near or breaking resistance & not in bear crash
     recent_high = max(eval_highs[-min(len(eval_highs), max_bars):])
     if recent_high > 0 and (recent_high - cmp_price) / recent_high > 0.14:
         reason = f"Price is {((recent_high - cmp_price) / recent_high) * 100:.1f}% below recent high (> 14% away from resistance)."
         return (None, [reason]) if collect_diagnostics else None
+
+    if len(candles) >= 50:
+        ma_c = eval_closes if len(eval_closes) >= 54 else [float(c[4]) for c in candles]
+        ma44_now = sum(ma_c[-44:]) / 44.0
+        ma44_prev = sum(ma_c[-54:-10]) / 44.0 if len(ma_c) >= 54 else ma44_now
+        if ma44_now < (ma44_prev * 0.985) and cmp_price < ma44_now * 0.97:
+            reason = "Prior context rejected: severe bear downtrend (falling 44 MA above price)."
+            return (None, [reason]) if collect_diagnostics else None
 
     all_sh, all_sl = _merge_multiscale_pivots(
         eval_highs, eval_lows, base_window=pivot_window, min_sep=ASC_MIN_PIVOT_SEPARATION
@@ -340,7 +341,8 @@ def detect_ascending_triangle(
             continue
         min_line_span = max(6, int(pat_len * 0.25))
 
-        # 1. Flat horizontal ceiling on swing highs
+        # 1. Flat horizontal ceiling on swing highs (pre-filtered by horizontal slope)
+        r_max_s = ASC_RES_MAX_SLOPE_NORM * avg_price
         res_sh = sh_in_pat
         res_slope, res_intercept, _, _, res_touches = select_boundary_pivots(
             res_sh,
@@ -350,6 +352,8 @@ def detect_ascending_triangle(
             min_span=min_line_span,
             min_r2=0.0,
             upper_close_limit_idx=max(0, pat_len - 3),
+            min_slope=-r_max_s,
+            max_slope=r_max_s,
         )
         norm_res_slope = res_slope / avg_price
 
@@ -372,6 +376,8 @@ def detect_ascending_triangle(
                         min_span=min_line_span,
                         min_r2=0.0,
                         upper_close_limit_idx=tail_cut,
+                        min_slope=-r_max_s,
+                        max_slope=r_max_s,
                     )
                     if len(p_touches) >= 2 and abs(p_slope / avg_price) <= ASC_RES_MAX_SLOPE_NORM:
                         p_res = sum(p[1] for p in p_touches) / len(p_touches)
@@ -408,6 +414,7 @@ def detect_ascending_triangle(
             line_type="lower",
             min_span=min_line_span,
             min_r2=ASC_SUP_MIN_R2,
+            min_slope=ASC_SUP_MIN_SLOPE_NORM * avg_price,
         )
         norm_sup_slope = sup_slope / avg_price
         if norm_sup_slope < ASC_SUP_MIN_SLOPE_NORM or sup_r2 < ASC_SUP_MIN_R2 or not sup_valid or len(sup_touches) < 2:

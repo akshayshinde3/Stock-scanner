@@ -881,11 +881,13 @@
             banner.classList.add("hidden");
           }
 
-          if (lastObservedCached >= 0 && res.cached - lastObservedCached >= 40) {
+          if (lastObservedCached < 0) {
+            lastObservedCached = res.cached;
+          } else if (res.cached - lastObservedCached >= 120) {
+            lastObservedCached = res.cached;
             loadedKeys.clear();
             loadDataForCurrentView(false);
           }
-          lastObservedCached = res.cached;
 
           if (!cacheCheckTimer && (!res.ready || res.bg_active)) {
             cacheCheckTimer = setInterval(checkCacheProgress, 2500);
@@ -1060,8 +1062,8 @@
         const pending = ALL_SCAN_JOBS.filter(job => !loadedKeys.has(`${job.key}_${currentIndex}`));
         if (pending.length === 0) return;
 
-        // Fetch in parallel batches of 4 matching Gunicorn's 4 worker threads on Render
-        const BATCH_SIZE = 4;
+        // Fetch gently in pairs with a small breather so active tab switches & chart clicks never queue behind preloads
+        const BATCH_SIZE = 2;
         for (let i = 0; i < pending.length; i += BATCH_SIZE) {
           if (ver !== preloadVersion) return;
           const batch = pending.slice(i, i + BATCH_SIZE);
@@ -1085,6 +1087,9 @@
           if (ver !== preloadVersion) return;
           if (batchUpdated) updateMainBadges();
           if (activeViewAffected) scheduleRenderView();
+          if (i + BATCH_SIZE < pending.length) {
+            await new Promise(r => setTimeout(r, 120));
+          }
         }
       }
 

@@ -106,14 +106,6 @@ def _has_constructive_context(
     if start_close > 0 and pre_high > (start_close * 1.24):
         return False
 
-    # Reject deep bear downtrends (falling 44 MA well above price)
-    if len(candles) >= 54:
-        all_closes = [float(c[4]) for c in candles]
-        ma44_now = sum(all_closes[-44:]) / 44.0
-        ma44_prev = sum(all_closes[-54:-10]) / 44.0
-        if ma44_now < (ma44_prev * 0.985) and cur_close < (ma44_now * 0.96):
-            return False
-
     # Allow prior uptrend OR orderly pullback into a mature coil (>= 24 bars)
     min_rally = 0.08 if is_weekly else 0.06
     if pre_low > 0 and ((start_close - pre_low) / pre_low) >= min_rally:
@@ -262,11 +254,19 @@ def detect_symmetrical_triangle(
     eval_closes = [float(c[4]) for c in eval_candles]
     eval_volumes = [float(c[5]) for c in eval_candles]
 
-    # Pre-filter: exclude deep downtrend collapses (> 22% below peak)
+    # Pre-filter: exclude deep downtrend collapses (> 22% below peak or deep bear 44 MA)
     recent_high = max(eval_highs[-min(len(eval_highs), max_bars):])
     if recent_high > 0 and (recent_high - cmp_price) / recent_high > 0.22:
         reason = f"Price is {((recent_high - cmp_price) / recent_high) * 100:.1f}% below recent peak (> 22%)."
         return (None, [reason]) if collect_diagnostics else None
+
+    if len(candles) >= 54:
+        ma_c = eval_closes if len(eval_closes) >= 54 else [float(c[4]) for c in candles]
+        ma44_now = sum(ma_c[-44:]) / 44.0
+        ma44_prev = sum(ma_c[-54:-10]) / 44.0
+        if ma44_now < (ma44_prev * 0.985) and cmp_price < (ma44_now * 0.96):
+            reason = "Context check failed: sustained bear downtrend (falling 44 MA above price)."
+            return (None, [reason]) if collect_diagnostics else None
 
     all_sh, all_sl = _merge_multiscale_pivots(
         eval_highs, eval_lows, base_window=pivot_window, min_sep=3
@@ -336,7 +336,8 @@ def detect_symmetrical_triangle(
             continue
         min_line_span = max(6, int(pat_len * 0.25))
 
-        # 2. Upper descending outer boundary on swing highs
+        # 2. Upper descending outer boundary on swing highs (pre-filtered by slope)
+        r_max_s = SYM_RES_MAX_SLOPE_NORM * avg_price
         res_sh = sh_in_pat
         res_slope, res_intercept, res_r2, _, res_touches = select_boundary_pivots(
             res_sh,
@@ -346,6 +347,7 @@ def detect_symmetrical_triangle(
             min_span=min_line_span,
             min_r2=SYM_MIN_R2,
             upper_close_limit_idx=max(0, pat_len - 3),
+            max_slope=r_max_s,
         )
         norm_res_slope = res_slope / avg_price
 
@@ -369,6 +371,7 @@ def detect_symmetrical_triangle(
                         min_span=min_line_span,
                         min_r2=SYM_MIN_R2,
                         upper_close_limit_idx=tail_cut,
+                        max_slope=r_max_s,
                     )
                     if len(p_touches) >= 2 and p_r2 >= SYM_MIN_R2 and (p_slope / avg_price) <= SYM_RES_MAX_SLOPE_NORM:
                         tail_has_bo = any(
@@ -386,7 +389,7 @@ def detect_symmetrical_triangle(
                 diag_reasons.append("Upper descending resistance failed slope, R², or touch criteria.")
             continue
 
-        # 3. Lower ascending outer boundary on swing lows
+        # 3. Lower ascending outer boundary on swing lows (pre-filtered by slope)
         sup_slope, sup_intercept, sup_r2, sup_valid, sup_touches = select_boundary_pivots(
             sl_in_pat,
             window_closes,
@@ -394,6 +397,7 @@ def detect_symmetrical_triangle(
             line_type="lower",
             min_span=min_line_span,
             min_r2=SYM_MIN_R2,
+            min_slope=SYM_SUP_MIN_SLOPE_NORM * avg_price,
         )
         norm_sup_slope = sup_slope / avg_price
         if norm_sup_slope < SYM_SUP_MIN_SLOPE_NORM or sup_r2 < SYM_MIN_R2 or not sup_valid or len(sup_touches) < 2:

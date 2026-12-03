@@ -434,6 +434,8 @@ def select_boundary_pivots(
     min_span: int = 6,
     min_r2: float = 0.0,
     upper_close_limit_idx: Optional[int] = None,
+    min_slope: Optional[float] = None,
+    max_slope: Optional[float] = None,
 ) -> Tuple[float, float, float, bool, List[Tuple[int, float]]]:
     """
     Fits the dominant outer boundary trendline through confirmed pivots while filtering out
@@ -448,8 +450,9 @@ def select_boundary_pivots(
         pivots, window_closes=check_closes, tolerance=tolerance, line_type=check_type
     )
     base_touches = touches_on_line(pivots, base_slope, base_int, tolerance)
+    base_slope_ok = (min_slope is None or base_slope >= min_slope) and (max_slope is None or base_slope <= max_slope)
 
-    if n <= 2 or (base_valid and (min_r2 <= 0.0 or base_r2 >= 0.65) and len(base_touches) == n):
+    if (n <= 2 and base_slope_ok) or (base_valid and base_slope_ok and (min_r2 <= 0.0 or base_r2 >= 0.65) and len(base_touches) == n):
         return base_slope, base_int, base_r2, base_valid, base_touches
 
     tol = float(tolerance)
@@ -457,9 +460,9 @@ def select_boundary_pivots(
     close_end = len(window_closes) if upper_close_limit_idx is None else min(len(window_closes), upper_close_limit_idx)
 
     best_score = (-1, -1, -1.0)
-    best_fit = (base_slope, base_int, base_r2, base_valid, base_touches)
+    best_fit = (base_slope, base_int, base_r2, base_valid, base_touches) if base_slope_ok else (0.0, pivots[0][1] if pivots else 0.0, 0.0, False, [])
 
-    if base_valid and len(base_touches) >= 2 and base_r2 >= min_r2:
+    if base_valid and base_slope_ok and len(base_touches) >= 2 and base_r2 >= min_r2:
         span_b = base_touches[-1][0] - base_touches[0][0]
         if span_b >= min_span:
             best_score = (len(base_touches), span_b, base_r2)
@@ -472,6 +475,8 @@ def select_boundary_pivots(
             if dx < min_span:
                 continue
             s = (yj - yi) / dx
+            if (min_slope is not None and s < min_slope) or (max_slope is not None and s > max_slope):
+                continue
             b = yi - s * xi
 
             envelope_ok = True
@@ -507,6 +512,8 @@ def select_boundary_pivots(
                 raw_touches, window_closes=check_closes, tolerance=tol, line_type=check_type
             )
             if not r_valid or r_r2 < min_r2:
+                continue
+            if (min_slope is not None and r_s < min_slope) or (max_slope is not None and r_s > max_slope):
                 continue
 
             if line_type == "upper":

@@ -774,8 +774,6 @@ def ensure_universe_cached(
                         chunk = rest[i:i + 100]
                         new_chunk = _fetch_symbols_batch(chunk, max_workers=max_workers)
                         total_new += new_chunk
-                        if new_chunk > 0:
-                            clear_scan_caches()
 
                     if total_new > 0:
                         clear_scan_caches()
@@ -1485,18 +1483,31 @@ def warm_all_scanners():
     """
     try:
         run_scan_triangles("nifty500", "daily")
+        time.sleep(0.03)
         run_scan_ascending("nifty500", "daily")
+        time.sleep(0.03)
         run_scan_falling_wedge("nifty500", "daily")
+        time.sleep(0.03)
         run_scan_downward_channel("nifty500", "daily")
+        time.sleep(0.03)
         run_scan_44ma("nifty500")
+        time.sleep(0.03)
         run_scan_pole_and_flag("nifty500", "daily")
+        time.sleep(0.03)
         run_scan_fib_pullback("nifty500")
+        time.sleep(0.03)
         run_scan_cup_and_handle("nifty500", "daily")
+        time.sleep(0.03)
         run_scan_triangles("nifty500", "weekly")
+        time.sleep(0.03)
         run_scan_ascending("nifty500", "weekly")
+        time.sleep(0.03)
         run_scan_falling_wedge("nifty500", "weekly")
+        time.sleep(0.03)
         run_scan_downward_channel("nifty500", "weekly")
+        time.sleep(0.03)
         run_scan_pole_and_flag("nifty500", "weekly")
+        time.sleep(0.03)
         run_scan_cup_and_handle("nifty500", "weekly")
         print("All strategy scans pre-computed and cached in memory!")
     except Exception as e:
@@ -1675,6 +1686,15 @@ def api_debug_symbol(symbol: str):
         "bars_analyzed": len(candles),
         **diag
     })
+
+
+def _find_cached_pattern(scan_dict: Optional[dict], list_key: str, sym: str) -> Optional[dict]:
+    if not scan_dict:
+        return None
+    for item in scan_dict.get(list_key, ()):
+        if item.get("symbol") == sym:
+            return item
+    return None
 
 
 def _find_cached_pattern_any(cache_dict: dict, suffix: str, list_keys: Tuple[str, ...], sym: str) -> Optional[dict]:

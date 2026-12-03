@@ -300,7 +300,9 @@ def detect_descending_pattern(
             continue
         min_line_span = max(6, int(pat_len * 0.25))
 
-        # 1. Fit descending outer resistance
+        # 1. Fit descending outer resistance (pre-filtered by slope bounds)
+        r_min_s = cfg["res_slope_min"] * avg_price
+        r_max_s = cfg["res_slope_max"] * avg_price
         res_sh = sh_in_pat
         res_slope, res_intercept, res_r2, _, res_touches = select_boundary_pivots(
             res_sh,
@@ -310,6 +312,8 @@ def detect_descending_pattern(
             min_span=min_line_span,
             min_r2=min_r2,
             upper_close_limit_idx=max(0, pat_len - 3),
+            min_slope=r_min_s,
+            max_slope=r_max_s,
         )
         norm_res_slope = res_slope / avg_price
 
@@ -333,6 +337,8 @@ def detect_descending_pattern(
                         min_span=min_line_span,
                         min_r2=min_r2,
                         upper_close_limit_idx=tail_cut,
+                        min_slope=r_min_s,
+                        max_slope=r_max_s,
                     )
                     p_norm = p_slope / avg_price
                     if len(p_touches) >= 2 and p_r2 >= min_r2 and (cfg["res_slope_min"] <= p_norm <= cfg["res_slope_max"]):
@@ -351,7 +357,7 @@ def detect_descending_pattern(
                 diag_reasons.append("Upper descending resistance failed R² or minimum touch requirement.")
             continue
 
-        # 2. Fit outer lower support
+        # 2. Fit outer lower support (pre-filtered by slope bounds)
         sup_slope, sup_intercept, sup_r2, sup_valid, sup_touches = select_boundary_pivots(
             sl_in_pat,
             window_closes,
@@ -359,6 +365,8 @@ def detect_descending_pattern(
             line_type="lower",
             min_span=min_line_span,
             min_r2=min_r2,
+            min_slope=cfg["sup_slope_min"] * avg_price,
+            max_slope=cfg["sup_slope_max"] * avg_price,
         )
         if sup_r2 < min_r2 or not sup_valid or len(sup_touches) < 2:
             if collect_diagnostics:
