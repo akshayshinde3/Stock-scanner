@@ -44,6 +44,7 @@ from patterns.pole_and_flag import detect_pole_and_flag
 from patterns.liquidity import detect_liquidity_setup
 from patterns.liquidity_signals import LiquiditySignalManager
 from strategies import evaluate_44ma_stock, calculate_ma44, is_in_44ma_band, is_touch
+import strategies
 import app as backend_app
 
 DATA_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -125,20 +126,22 @@ def run_historical_backtest(sample_size: int = 50):
             "Total Evaluated": 0,
             "Prior Trend Fail": 0,
             "Resistance Flatness / Touches Fail": 0,
-            "Rising Support / R² < 0.6 Fail": 0,
-            "Apex Outside 1-15 Bars": 0,
-            "Volume Surge Fail": 0,
-            "Min R:R 1:3 Fail": 0,
+            "Rising Support / Structure Fail": 0,
+            "Apex / Convergence Fail": 0,
+            "No Breakout / Volume Surge Fail": 0,
+            "Min R:R Fail": 0,
+            "Forming Watch Only": 0,
             "Qualified Setups": 0,
         },
         "Symmetrical Triangle": {
             "Total Evaluated": 0,
-            "Slope Orientation Fail": 0,
-            "R² < 0.6 Fail": 0,
-            "Range Contraction < 25% Fail": 0,
-            "Volume Dry-up < 85% Fail": 0,
-            "Apex Progress < 50% or > 85%": 0,
-            "Min R:R 1:2.5 Fail": 0,
+            "Prior Trend / Slope Fail": 0,
+            "R² / Touch Quality Fail": 0,
+            "Range Contraction / Dry-up Fail": 0,
+            "Apex / Alignment Fail": 0,
+            "No Breakout / Volume Surge Fail": 0,
+            "Min R:R Fail": 0,
+            "Forming Watch Only": 0,
             "Qualified Setups": 0,
         },
         "Pole & Flag": {
@@ -187,7 +190,7 @@ def run_historical_backtest(sample_size: int = 50):
 
             # --- Ascending Triangle (Daily) ---
             rejections["Ascending Triangle"]["Total Evaluated"] += 1
-            asc = detect_ascending_triangle(sym, comp, history_slice, timeframe="daily")
+            asc, asc_reasons = detect_ascending_triangle(sym, comp, history_slice, timeframe="daily", collect_diagnostics=True)
             if asc and asc["status"] in ["Confirmed Breakout", "Retest Entry"]:
                 rejections["Ascending Triangle"]["Qualified Setups"] += 1
                 outcome, r_mult, bars_held, exit_px = simulate_trade(
@@ -208,13 +211,26 @@ def run_historical_backtest(sample_size: int = 50):
                     "Bars_Held": bars_held,
                     "Exit_Price": exit_px,
                 })
+            elif asc and asc["status"] == "Forming":
+                rejections["Ascending Triangle"]["Forming Watch Only"] += 1
             else:
-                # Track why rejected
-                rejections["Ascending Triangle"]["Rising Support / R² < 0.6 Fail"] += 1
+                reason = asc_reasons[-1] if asc_reasons else ""
+                if "Prior trend" in reason:
+                    rejections["Ascending Triangle"]["Prior Trend Fail"] += 1
+                elif "Resistance" in reason or "ceiling" in reason:
+                    rejections["Ascending Triangle"]["Resistance Flatness / Touches Fail"] += 1
+                elif "Apex" in reason or "convergence" in reason:
+                    rejections["Ascending Triangle"]["Apex / Convergence Fail"] += 1
+                elif "Risk:Reward" in reason:
+                    rejections["Ascending Triangle"]["Min R:R Fail"] += 1
+                elif "volume" in reason or "BO Zone" in reason or "below resistance" in reason:
+                    rejections["Ascending Triangle"]["No Breakout / Volume Surge Fail"] += 1
+                else:
+                    rejections["Ascending Triangle"]["Rising Support / Structure Fail"] += 1
 
             # --- Symmetrical Triangle (Daily) ---
             rejections["Symmetrical Triangle"]["Total Evaluated"] += 1
-            symm = detect_symmetrical_triangle(sym, comp, history_slice, timeframe="daily")
+            symm, symm_reasons = detect_symmetrical_triangle(sym, comp, history_slice, timeframe="daily", collect_diagnostics=True)
             if symm and symm["status"] in ["Confirmed Breakout", "Retest Entry"]:
                 rejections["Symmetrical Triangle"]["Qualified Setups"] += 1
                 outcome, r_mult, bars_held, exit_px = simulate_trade(
@@ -235,8 +251,22 @@ def run_historical_backtest(sample_size: int = 50):
                     "Bars_Held": bars_held,
                     "Exit_Price": exit_px,
                 })
+            elif symm and symm["status"] == "Forming":
+                rejections["Symmetrical Triangle"]["Forming Watch Only"] += 1
             else:
-                rejections["Symmetrical Triangle"]["Range Contraction < 25% Fail"] += 1
+                reason = symm_reasons[-1] if symm_reasons else ""
+                if "Prior trend" in reason or "slope" in reason or "descending" in reason or "ascending" in reason:
+                    rejections["Symmetrical Triangle"]["Prior Trend / Slope Fail"] += 1
+                elif "Range contraction" in reason or "Volume dry-up" in reason:
+                    rejections["Symmetrical Triangle"]["Range Contraction / Dry-up Fail"] += 1
+                elif "Apex" in reason or "apex" in reason:
+                    rejections["Symmetrical Triangle"]["Apex / Alignment Fail"] += 1
+                elif "Risk:Reward" in reason:
+                    rejections["Symmetrical Triangle"]["Min R:R Fail"] += 1
+                elif "BO Zone" in reason or "below upper line" in reason:
+                    rejections["Symmetrical Triangle"]["No Breakout / Volume Surge Fail"] += 1
+                else:
+                    rejections["Symmetrical Triangle"]["R² / Touch Quality Fail"] += 1
 
             # --- Pole & Flag (Daily) ---
             rejections["Pole & Flag"]["Total Evaluated"] += 1

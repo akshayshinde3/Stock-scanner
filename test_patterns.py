@@ -1524,4 +1524,294 @@ def test_triangles_ignore_internal_minor_swings():
     assert res_sym["direction"] == "BULLISH_BUY_ONLY"
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# 8. 52-WEEK HIGH SCANNER TESTS (DAILY & WEEKLY)
+# ═══════════════════════════════════════════════════════════════════════════
+def test_high_52w_daily_and_weekly():
+    """Verifies 52-Week High Breakout, Near 52W High (Forming), and below-band rejection."""
+    from patterns.high_52w import detect_high_52w, get_high_52w_debug
+
+    dates = _build_weekday_dates(160)
+    base = []
+    for i in range(159):
+        if i == 80:
+            base.append(_generate_synthetic_candle(dates[i], 192.0, 200.0, 188.0, 196.0, 150_000))
+        else:
+            px = 145.0 + (i * 0.3)
+            base.append(_generate_synthetic_candle(dates[i], px - 1.0, px + 2.0, px - 2.0, px, 120_000))
+
+    # Case 1: Daily 52W High Breakout (Close > prior 52W high 200.0)
+    bo_daily = list(base) + [
+        _generate_synthetic_candle(dates[159], 199.0, 206.0, 198.5, 205.0, 350_000)
+    ]
+    res_bo = detect_high_52w("H52BO", "52W Breakout Ltd.", bo_daily, timeframe="daily")
+    assert res_bo is not None
+    assert res_bo["status"] == "52W High Breakout"
+    assert res_bo["is_confirmed"] is True
+    assert res_bo["high_52w"] == 206.0
+    assert res_bo["prior_52w_high"] == 200.0
+    assert res_bo["distance_pct"] == pytest.approx(2.5, abs=0.05)
+    assert len(res_bo["upper_line_points"]) == 2
+
+    # Case 2: Near 52W High Forming (within 4% below 200.0)
+    near_daily = list(base) + [
+        _generate_synthetic_candle(dates[159], 194.0, 197.0, 193.5, 196.0, 180_000)
+    ]
+    res_near = detect_high_52w("H52NEAR", "52W Near Ltd.", near_daily, timeframe="daily")
+    assert res_near is not None
+    assert res_near["status"] == "Near 52W High"
+    assert res_near["is_confirmed"] is False
+
+    # Case 3: Too far below 52W High -> rejected
+    far_daily = list(base) + [
+        _generate_synthetic_candle(dates[159], 184.0, 186.0, 183.0, 185.0, 150_000)
+    ]
+    assert detect_high_52w("H52FAR", "52W Far Ltd.", far_daily, timeframe="daily") is None
+    dbg = get_high_52w_debug("H52FAR", "52W Far Ltd.", far_daily, timeframe="daily")
+    assert dbg["qualified"] is False
+    assert len(dbg["reject_reasons"]) >= 1
+
+    # Case 4: Weekly 52W High Breakout
+    w_base_d = dt.date(2024, 1, 5)
+    w_dates = [(w_base_d + dt.timedelta(days=7 * i)).isoformat() for i in range(40)]
+    w_candles = []
+    for i in range(39):
+        if i == 20:
+            w_candles.append(_generate_synthetic_candle(w_dates[i], 288.0, 300.0, 282.0, 294.0, 600_000))
+        else:
+            px = 230.0 + i * 1.5
+            w_candles.append(_generate_synthetic_candle(w_dates[i], px - 2.0, px + 3.0, px - 3.0, px, 500_000))
+    w_candles.append(_generate_synthetic_candle(w_dates[39], 298.0, 310.0, 297.0, 308.0, 900_000))
+    res_w = detect_high_52w("H52WK", "Weekly 52W Ltd.", w_candles, timeframe="weekly")
+    assert res_w is not None
+    assert res_w["timeframe"] == "Weekly"
+    assert res_w["status"] == "52W High Breakout"
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 9. RANGE BREAKOUT SCANNER TESTS (DAILY >= 5 BARS, WEEKLY >= 3-4 BARS)
+# ═══════════════════════════════════════════════════════════════════════════
+def test_range_breakout_daily_and_weekly():
+    """Verifies Daily (>= 5 bar range) and Weekly (>= 3-4 bar range) Range Breakout detection."""
+    from patterns.range_breakout import detect_range_breakout, get_range_breakout_debug
+
+    dates = _build_weekday_dates(45)
+    # Rising daily base up to 194.0 (disjoint from [200, 208] box so exact box length is isolated)
+    d_base = []
+    for i in range(20):
+        px = 165.0 + i * 1.4
+        d_base.append(_generate_synthetic_candle(dates[i], px - 1.5, px + 1.8, px - 1.8, px + 0.5, 100_000))
+
+    d_box_6 = [
+        _generate_synthetic_candle(dates[20], 201.0, 208.0, 200.0, 206.0, 90_000),
+        _generate_synthetic_candle(dates[21], 206.0, 207.2, 201.0, 202.0, 85_000),
+        _generate_synthetic_candle(dates[22], 202.0, 208.0, 200.5, 207.0, 80_000),
+        _generate_synthetic_candle(dates[23], 206.5, 207.5, 201.2, 202.5, 75_000),
+        _generate_synthetic_candle(dates[24], 202.5, 207.8, 200.8, 206.5, 70_000),
+        _generate_synthetic_candle(dates[25], 206.0, 207.6, 201.5, 207.0, 80_000),
+    ]
+
+    # 1. Daily Range Forming (6 bars >= 5)
+    res_form = detect_range_breakout("RNGFORM", "Range Forming Ltd.", d_base + d_box_6, timeframe="daily")
+    assert res_form is not None
+    assert res_form["status"] == "Range Forming"
+    assert res_form["range_bars"] == 6
+    assert res_form["range_high"] == 208.0
+    assert res_form["range_low"] == 200.0
+    assert len(res_form["upper_line_points"]) == 2
+    assert len(res_form["lower_line_points"]) == 2
+
+    # 2. Daily Range Breakout (6-bar range + volume breakout bar)
+    d_bo = d_base + d_box_6 + [
+        _generate_synthetic_candle(dates[26], 206.8, 212.5, 206.2, 211.2, 220_000)
+    ]
+    res_bo = detect_range_breakout("RNGBO", "Range Breakout Ltd.", d_bo, timeframe="daily")
+    assert res_bo is not None
+    assert res_bo["status"] == "Range Breakout"
+    assert res_bo["range_bars"] == 6
+    assert res_bo["is_confirmed"] is True
+
+    # 3. Daily < 5 bar box must NOT qualify
+    d_short_4 = d_base + d_box_6[:4] + [
+        _generate_synthetic_candle(dates[24], 206.8, 212.5, 206.2, 211.2, 220_000)
+    ]
+    assert detect_range_breakout("RNG4", "Short 4-Bar Daily Ltd.", d_short_4, timeframe="daily") is None
+
+    # 4. Weekly 3-bar and 4-bar Range Breakout
+    w_start = dt.date(2024, 1, 5)
+    w_dates = [(w_start + dt.timedelta(days=7 * i)).isoformat() for i in range(30)]
+    w_base = []
+    for i in range(15):
+        px = 155.0 + i * 2.2
+        w_base.append(_generate_synthetic_candle(w_dates[i], px - 2.0, px + 3.0, px - 3.0, px + 0.5, 450_000))
+
+    w_box_3 = [
+        _generate_synthetic_candle(w_dates[15], 202.0, 212.0, 200.0, 210.0, 420_000),
+        _generate_synthetic_candle(w_dates[16], 210.0, 211.0, 201.0, 203.0, 380_000),
+        _generate_synthetic_candle(w_dates[17], 203.0, 211.5, 200.5, 209.5, 360_000),
+    ]
+    w_bo_3 = w_base + w_box_3 + [
+        _generate_synthetic_candle(w_dates[18], 209.5, 219.0, 208.5, 217.5, 850_000)
+    ]
+    res_w3 = detect_range_breakout("WRNG3", "Weekly 3-Bar Range Ltd.", w_bo_3, timeframe="weekly")
+    assert res_w3 is not None
+    assert res_w3["timeframe"] == "Weekly"
+    assert res_w3["status"] == "Range Breakout"
+    assert res_w3["range_bars"] == 3
+
+    w_box_4 = w_box_3 + [
+        _generate_synthetic_candle(w_dates[18], 209.0, 211.8, 201.2, 208.5, 350_000),
+    ]
+    w_bo_4 = w_base + w_box_4 + [
+        _generate_synthetic_candle(w_dates[19], 208.5, 218.5, 207.8, 217.0, 850_000)
+    ]
+    res_w4 = detect_range_breakout("WRNG4", "Weekly 4-Bar Range Ltd.", w_bo_4, timeframe="weekly")
+    assert res_w4 is not None
+    assert res_w4["range_bars"] == 4
+
+    # Weekly 2-bar box must NOT qualify (< 3 bars)
+    w_bo_2 = w_base + w_box_3[:2] + [
+        _generate_synthetic_candle(w_dates[17], 209.5, 219.0, 208.5, 217.5, 850_000)
+    ]
+    assert detect_range_breakout("WRNG2", "Weekly 2-Bar Range Ltd.", w_bo_2, timeframe="weekly") is None
+    dbg_rng = get_range_breakout_debug("WRNG2", "Weekly 2-Bar Range Ltd.", w_bo_2, timeframe="weekly")
+    assert dbg_rng["qualified"] is False
+
+
+def test_44ma_without_rising_and_green_filters():
+    """Verifies 44 MA evaluation works without requiring Rising MA or Green Candle filters."""
+    dates = _build_weekday_dates(60)
+    # Flat/slightly drifting stock with a red candle inside [-1%, +3%] of 44 MA
+    candles = []
+    for i in range(59):
+        px = 110.0 - (i * 0.05)
+        candles.append(_generate_synthetic_candle(dates[i], px + 0.3, px + 1.0, px - 1.0, px, 250_000))
+    # Final candle is red (close < open) and slightly above MA44 (~108.5)
+    candles.append(_generate_synthetic_candle(dates[59], 109.8, 110.2, 108.2, 108.9, 250_000))
+
+    res_no_filter = evaluate_44ma_stock(
+        "MA44NOFLT",
+        "44MA Unfiltered Ltd.",
+        daily_candles=candles,
+        weekly_candles=None,
+        min_weekly_vol=100_000,
+        rising_only=False,
+        green_only=False,
+    )
+    assert res_no_filter is not None
+    assert res_no_filter["timeframe"] == "Daily"
+    assert -1.0 <= res_no_filter["distance_pct"] <= 3.0
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 10. UPTREND PAUSE SCANNER TESTS (DAILY & WEEKLY, STRICT UPTREND FILTER)
+# ═══════════════════════════════════════════════════════════════════════════
+def test_uptrend_pause_daily_and_weekly_strict():
+    """
+    Verifies Uptrend Pause detection on Daily & Weekly:
+      - Passes established uptrend + 2-3 consecutive Doji/small-body narrow pause bars
+      - Strictly rejects sideways, bearish, downtrending, and wide-bar stocks
+    """
+    from patterns.uptrend_pause import detect_uptrend_pause, get_uptrend_pause_debug
+
+    dates = _build_weekday_dates(80)
+
+    # 1. Daily Established Uptrend (67 bars climbing 100 -> 153.3)
+    up_base = []
+    for i in range(67):
+        px = 100.0 + i * 0.80
+        up_base.append(_generate_synthetic_candle(dates[i], px - 0.5, px + 1.1, px - 1.1, px + 0.5, 200_000))
+
+    # 1A. 3-Bar Narrow Doji Pause
+    pause_3 = up_base + [
+        _generate_synthetic_candle(dates[67], 153.3, 154.5, 152.4, 153.4, 140_000),
+        _generate_synthetic_candle(dates[68], 153.5, 154.6, 152.3, 153.2, 120_000),
+        _generate_synthetic_candle(dates[69], 153.2, 154.4, 152.2, 153.3, 110_000),
+    ]
+    res_d3 = detect_uptrend_pause("UP3D", "Uptrend 3-Bar Pause Ltd.", pause_3, timeframe="daily")
+    assert res_d3 is not None
+    assert res_d3["pause_bars"] == 3
+    assert res_d3["doji_count"] == 3
+    assert res_d3["pause_range_pct"] <= 4.0
+    assert res_d3["trend_gain_pct"] >= 10.0
+
+    # 1B. 2-Bar Narrow Small-Body Pause
+    pause_2 = up_base + [
+        _generate_synthetic_candle(dates[67], 153.3, 154.5, 152.5, 153.4, 130_000),
+        _generate_synthetic_candle(dates[68], 153.4, 154.3, 152.6, 153.8, 120_000),
+    ]
+    res_d2 = detect_uptrend_pause("UP2D", "Uptrend 2-Bar Pause Ltd.", pause_2, timeframe="daily")
+    assert res_d2 is not None
+    assert res_d2["pause_bars"] == 2
+
+    # 2. Strict Rejections: Sideways, Downtrending, and Wide Directional Bars
+    # 2A. Sideways stock with 3 Dojis -> MUST reject
+    sideways = []
+    for i in range(67):
+        osc = 1.2 if (i % 2 == 0) else -1.2
+        px = 150.0 + osc
+        sideways.append(_generate_synthetic_candle(dates[i], px - 0.5, px + 1.0, px - 1.0, px + 0.3, 200_000))
+    sideways += [
+        _generate_synthetic_candle(dates[67], 150.2, 151.1, 149.4, 150.3, 120_000),
+        _generate_synthetic_candle(dates[68], 150.3, 151.2, 149.5, 150.2, 115_000),
+        _generate_synthetic_candle(dates[69], 150.2, 151.0, 149.3, 150.1, 110_000),
+    ]
+    assert detect_uptrend_pause("SIDEWAYS", "Sideways Stock Ltd.", sideways, timeframe="daily") is None
+    dbg_sw = get_uptrend_pause_debug("SIDEWAYS", "Sideways Stock Ltd.", sideways, timeframe="daily")
+    assert dbg_sw["qualified"] is False
+
+    # 2B. Bearish / Downtrending stock with 3 Dojis -> MUST reject
+    downtrend = []
+    for i in range(67):
+        px = 210.0 - i * 0.90
+        downtrend.append(_generate_synthetic_candle(dates[i], px + 0.5, px + 1.1, px - 1.1, px - 0.5, 200_000))
+    downtrend += [
+        _generate_synthetic_candle(dates[67], 150.0, 151.0, 149.0, 150.1, 120_000),
+        _generate_synthetic_candle(dates[68], 150.1, 150.9, 149.1, 150.0, 115_000),
+        _generate_synthetic_candle(dates[69], 150.0, 150.8, 149.2, 150.1, 110_000),
+    ]
+    assert detect_uptrend_pause("BEAR", "Downtrend Stock Ltd.", downtrend, timeframe="daily") is None
+
+    # 2C. Wide directional candles instead of narrow pause -> MUST reject
+    wide_bars = up_base + [
+        _generate_synthetic_candle(dates[67], 153.3, 159.5, 153.0, 159.0, 300_000),
+        _generate_synthetic_candle(dates[68], 159.0, 166.0, 158.5, 165.0, 320_000),
+        _generate_synthetic_candle(dates[69], 165.0, 172.0, 164.5, 171.0, 350_000),
+    ]
+    assert detect_uptrend_pause("WIDE", "Wide Candle Ltd.", wide_bars, timeframe="daily") is None
+
+    # 3. Weekly Strategy (Same Logic on Weekly Timeframe)
+    w_start = dt.date(2024, 1, 5)
+    w_dates = [(w_start + dt.timedelta(days=7 * i)).isoformat() for i in range(55)]
+    w_up = []
+    for i in range(47):
+        px = 100.0 + i * 1.80
+        w_up.append(_generate_synthetic_candle(w_dates[i], px - 1.0, px + 2.2, px - 2.2, px + 1.0, 500_000))
+
+    w_pause = w_up + [
+        _generate_synthetic_candle(w_dates[47], 183.8, 186.2, 182.2, 184.0, 380_000),
+        _generate_synthetic_candle(w_dates[48], 184.1, 186.5, 182.4, 183.7, 350_000),
+        _generate_synthetic_candle(w_dates[49], 183.8, 186.0, 182.0, 183.9, 340_000),
+    ]
+    res_w = detect_uptrend_pause("UPW3", "Weekly Uptrend Pause Ltd.", w_pause, timeframe="weekly")
+    assert res_w is not None
+    assert res_w["timeframe"] == "Weekly"
+    assert res_w["pause_bars"] == 3
+    assert res_w["doji_count"] == 3
+
+    # Weekly downtrend -> MUST reject
+    w_down = []
+    for i in range(47):
+        px = 220.0 - i * 1.80
+        w_down.append(_generate_synthetic_candle(w_dates[i], px + 1.0, px + 2.2, px - 2.2, px - 1.0, 500_000))
+    w_down += [
+        _generate_synthetic_candle(w_dates[47], 136.0, 138.0, 134.5, 136.2, 350_000),
+        _generate_synthetic_candle(w_dates[48], 136.2, 138.2, 134.6, 136.0, 340_000),
+        _generate_synthetic_candle(w_dates[49], 136.0, 137.8, 134.4, 136.1, 330_000),
+    ]
+    assert detect_uptrend_pause("DOWNW", "Weekly Downtrend Ltd.", w_down, timeframe="weekly") is None
+
+
+
+
 

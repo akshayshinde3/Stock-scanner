@@ -48,6 +48,18 @@ from patterns.liquidity import (
     get_liquidity_debug,
 )
 from patterns.liquidity_signals import LiquiditySignalManager
+from patterns.high_52w import (
+    detect_high_52w,
+    get_high_52w_debug,
+)
+from patterns.range_breakout import (
+    detect_range_breakout,
+    get_range_breakout_debug,
+)
+from patterns.uptrend_pause import (
+    detect_uptrend_pause,
+    get_uptrend_pause_debug,
+)
 
 __all__ = [
     "DIST_MIN",
@@ -85,4 +97,10 @@ __all__ = [
     "detect_liquidity_setup",
     "get_liquidity_debug",
     "LiquiditySignalManager",
+    "detect_high_52w",
+    "get_high_52w_debug",
+    "detect_range_breakout",
+    "get_range_breakout_debug",
+    "detect_uptrend_pause",
+    "get_uptrend_pause_debug",
 ]

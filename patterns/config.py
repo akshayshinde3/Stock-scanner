@@ -215,3 +215,53 @@ LIQ_BACKTEST_BROKERAGE_PCT = 0.0003         # 0.03% brokerage per side
 LIQ_BACKTEST_BUY_TAX_PCT = 0.00115          # 0.10% STT + 0.015% stamp/exchange/SEBI/GST
 LIQ_BACKTEST_SELL_TAX_PCT = 0.00110         # 0.10% STT + 0.010% exchange/SEBI/GST
 LIQ_BACKTEST_SLIPPAGE_PCT = 0.0010          # 0.10% execution slippage per side
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 7. 52-WEEK HIGH SCANNER CONSTANTS
+# ═══════════════════════════════════════════════════════════════════════════
+HIGH52_MIN_DAILY_BARS = 120                 # Minimum ~6 months daily history
+HIGH52_MIN_WEEKLY_BARS = 26                 # Minimum ~6 months weekly history
+HIGH52_NEAR_BAND_PCT = 0.04                 # Within 4.0% below 52W High (Forming Watchlist)
+HIGH52_CLOSE_HOLD_MIN_PCT = 0.985           # Must hold >= 98.5% of 52W high on new intraday high
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 8. RANGE BREAKOUT SCANNER CONSTANTS (Daily >= 5 bars, Weekly >= 3-4 bars)
+# ═══════════════════════════════════════════════════════════════════════════
+RANGE_DAILY_MIN_BARS = 5                    # At least 5 bars for daily consolidation range
+RANGE_DAILY_MAX_BARS = 30
+RANGE_WEEKLY_MIN_BARS = 3                   # At least 3-4 bars for weekly consolidation range
+RANGE_WEEKLY_MAX_BARS = 20
+RANGE_DAILY_SHORT_MAX_WIDTH_PCT = 9.5       # Max width % for 5-8 daily bars
+RANGE_DAILY_MAX_WIDTH_PCT = 11.5            # Max width % for 9-30 daily bars
+RANGE_WEEKLY_SHORT_MAX_WIDTH_PCT = 13.5     # Max width % for 3-5 weekly bars
+RANGE_WEEKLY_MAX_WIDTH_PCT = 16.0           # Max width % for 6-20 weekly bars
+RANGE_MIN_WIDTH_PCT = 0.8                   # Exclude zero/flat noise boxes
+RANGE_MIN_OVERLAP_RATIO = 0.45              # Horizontal overlap ratio between box halves
+RANGE_BREAKOUT_PRICE_BUFFER = 0.002         # Close > range_high * 1.002
+RANGE_BREAKOUT_VOL_MULT = 1.20              # Breakout volume >= 1.20x box/20-bar avg volume
+RANGE_MAX_CHASE_PCT = 0.05                  # Close <= range_high * 1.05
+RANGE_FORMING_BAND_PCT = 0.025              # Within 2.5% below range_high for Forming Watchlist
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 9. UPTREND PAUSE SCANNER CONSTANTS (Established Uptrend + 2-3 Bar Pause)
+# ═══════════════════════════════════════════════════════════════════════════
+PAUSE_DAILY_MIN_HISTORY = 65
+PAUSE_WEEKLY_MIN_HISTORY = 45
+PAUSE_DAILY_FAST_MA_PERIOD = 20
+PAUSE_DAILY_SLOW_MA_PERIOD = 50
+PAUSE_WEEKLY_FAST_MA_PERIOD = 10
+PAUSE_WEEKLY_SLOW_MA_PERIOD = 30
+PAUSE_DAILY_TREND_LOOKBACK = 30
+PAUSE_WEEKLY_TREND_LOOKBACK = 16
+PAUSE_DAILY_MIN_TREND_GAIN = 0.10           # >= +10% uptrend advance prior to pause
+PAUSE_WEEKLY_MIN_TREND_GAIN = 0.14          # >= +14% weekly uptrend advance prior to pause
+PAUSE_DAILY_MIN_MOMENTUM = 0.04             # >= +4% 20-bar gain before pause
+PAUSE_WEEKLY_MIN_MOMENTUM = 0.05            # >= +5% 10-week gain before pause
+PAUSE_DAILY_MAX_RANGE_PCT = 4.0             # Narrow pause range <= 4.0% on Daily
+PAUSE_WEEKLY_MAX_RANGE_PCT = 7.5            # Narrow pause range <= 7.5% on Weekly
+PAUSE_DAILY_MAX_CLOSE_SPREAD_PCT = 2.5      # Tight pause closes <= 2.5% on Daily
+PAUSE_WEEKLY_MAX_CLOSE_SPREAD_PCT = 4.5     # Tight pause closes <= 4.5% on Weekly
+PAUSE_DAILY_MAX_BODY_PCT = 1.5              # Small candle body <= 1.5% on Daily
+PAUSE_WEEKLY_MAX_BODY_PCT = 2.8             # Small candle body <= 2.8% on Weekly
+PAUSE_DOJI_MAX_BODY_RATIO = 0.28            # Doji body <= 28% of total candle range
+PAUSE_MAX_RANGE_ATR_MULT = 1.75             # Total pause range <= 1.75x ATR

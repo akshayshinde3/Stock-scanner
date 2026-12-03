@@ -67,6 +67,18 @@ from patterns.liquidity import (
     detect_liquidity_setup,
     get_liquidity_debug,
 )
+from patterns.high_52w import (
+    detect_high_52w,
+    get_high_52w_debug,
+)
+from patterns.range_breakout import (
+    detect_range_breakout,
+    get_range_breakout_debug,
+)
+from patterns.uptrend_pause import (
+    detect_uptrend_pause,
+    get_uptrend_pause_debug,
+)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -524,5 +536,11 @@ def get_strategy_debug(
             timeframe=timeframe,
             daily_candles_for_filter=daily_candles,
         )
+    elif strat in ["high52", "52w_high", "high_52w", "52week"]:
+        return get_high_52w_debug(symbol, company, candles, timeframe=timeframe)
+    elif strat in ["range_breakout", "range", "rangebreakout"]:
+        return get_range_breakout_debug(symbol, company, candles, timeframe=timeframe)
+    elif strat in ["uptrend_pause", "pause", "doji_pause"]:
+        return get_uptrend_pause_debug(symbol, company, candles, timeframe=timeframe)
     else:
         return {"qualified": False, "setup": None, "reject_reasons": [f"Unknown strategy: {strategy}"]}
