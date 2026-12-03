@@ -57,6 +57,10 @@ from patterns.high_52w import (
     detect_high_52w,
     get_high_52w_debug,
 )
+from patterns.fib_pullback import (
+    detect_fib_pullback,
+    get_fib_pullback_debug,
+)
 from patterns.uptrend_pause import (
     detect_uptrend_pause,
     get_uptrend_pause_debug,
@@ -102,6 +106,8 @@ __all__ = [
     "LiquiditySignalManager",
     "detect_high_52w",
     "get_high_52w_debug",
+    "detect_fib_pullback",
+    "get_fib_pullback_debug",
     "detect_uptrend_pause",
     "get_uptrend_pause_debug",
 ]

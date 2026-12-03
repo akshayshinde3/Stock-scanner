@@ -12,10 +12,12 @@ Features:
       * Daily, Weekly, and Both Daily+Weekly view
   - Breakout Pattern Engines:
       * Symmetrical Triangle (Body-Anchored Coil Breakout)
-      * Bull Pole & Flag (Daily & Weekly)
-      * Cup & Handle (Textbook U-Shaped Bowl + Shallow Handle)
-      * Uptrend Pause (3+ Bar Tight Consolidation)
+      * Bull Pole & Flag (Daily & Weekly Strong-Body Channel)
+      * Cup & Handle (Textbook U-Bowl + Shallow Handle)
+      * Weekly Trendline Breakout (Strong-Body Descending)
+      * Bullish Fib 50%–61.8% (Daily Uptrend + Bullish Daily Candle -> 1H Green Close)
       * 52-Week High Consolidation & Breakout
+      * Breakout Stock & Formation Stock Aggregators Across All Strategies
   - Interactive Lightweight Charts with touch pivots and trendlines
   - Why Rejected debug endpoint: /api/debug/<symbol>
   - CSV Export & Searchable UI
@@ -37,11 +39,9 @@ from flask import Flask, jsonify, request, render_template, Response, session, r
 import strategies
 from patterns.geometry import resample_to_weekly, resample_to_4h
 from patterns.config import (
-    LIQ_MIN_AVG_TRADED_VALUE_20D,
-    LIQ_MIN_PRICE,
-    LIQ_MIN_RR,
+    FIB_MIN_PRICE,
+    FIB_MIN_AVG_VOL,
 )
-from patterns.liquidity_signals import LiquiditySignalManager
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Flask Application Setup & Security Configuration
@@ -201,8 +201,6 @@ PERSISTENT_DIR = "/data" if os.path.isdir("/data") else DATA_DIR
 CACHE_GZ_FILE = os.path.join(PERSISTENT_DIR, "candle_cache.json.gz")
 FALLBACK_GZ_FILE = os.path.join(DATA_DIR, "candle_cache.json.gz")
 CACHE_JSON_FILE = os.path.join(PERSISTENT_DIR, "eod_cache.json")
-LIQUIDITY_SIGNALS_FILE = os.path.join(PERSISTENT_DIR, "liquidity_signals.json")
-_liquidity_signal_manager = LiquiditySignalManager(storage_path=LIQUIDITY_SIGNALS_FILE, persist=True)
 
 SYMBOL_MAP = {
     "TATAMOTORS": "TMPV",
@@ -708,7 +706,7 @@ def background_cache_warmup():
         ensure_intraday_universe_cached(
             UNIVERSE_NIFTY500,
             force_refresh=False,
-            on_complete=lambda: (run_scan_liquidity("nifty500", "1h"), run_scan_liquidity("nifty500", "4h")),
+            on_complete=lambda: run_scan_fib_pullback("nifty500"),
         )
         return
     ensure_universe_cached(
@@ -719,7 +717,7 @@ def background_cache_warmup():
             ensure_intraday_universe_cached(
                 UNIVERSE_NIFTY500,
                 force_refresh=False,
-                on_complete=lambda: (run_scan_liquidity("nifty500", "1h"), run_scan_liquidity("nifty500", "4h")),
+                on_complete=lambda: run_scan_fib_pullback("nifty500"),
             ),
         ),
     )
@@ -824,10 +822,9 @@ def api_cache_status():
 _SCAN_44MA_CACHE: Dict[str, dict] = {}
 _SCAN_TRIANGLES_CACHE: Dict[str, dict] = {}
 _SCAN_POLEFLAG_CACHE: Dict[str, dict] = {}
-_SCAN_LIQUIDITY_CACHE: Dict[str, dict] = {}
+_SCAN_FIB_CACHE: Dict[str, dict] = {}
 _SCAN_HIGH52_CACHE: Dict[str, dict] = {}
 _SCAN_CUP_CACHE: Dict[str, dict] = {}
-_SCAN_PAUSE_CACHE: Dict[str, dict] = {}
 _SCAN_TRENDLINE_CACHE: Dict[str, dict] = {}
 _LAST_SCAN_TIME: Dict[str, float] = {}
 _CHART_CACHE: Dict[str, dict] = {}
@@ -858,10 +855,9 @@ def clear_scan_caches():
     _SCAN_44MA_CACHE.clear()
     _SCAN_TRIANGLES_CACHE.clear()
     _SCAN_POLEFLAG_CACHE.clear()
-    _SCAN_LIQUIDITY_CACHE.clear()
+    _SCAN_FIB_CACHE.clear()
     _SCAN_HIGH52_CACHE.clear()
     _SCAN_CUP_CACHE.clear()
-    _SCAN_PAUSE_CACHE.clear()
     _SCAN_TRENDLINE_CACHE.clear()
     _LAST_SCAN_TIME.clear()
     _CHART_CACHE.clear()
@@ -1132,25 +1128,26 @@ def run_scan_pole_and_flag(
         return payload
 
 
-def run_scan_liquidity(
+def run_scan_fib_pullback(
     index_param: str = "nifty500",
-    tf: str = "1h",
-    min_price: float = LIQ_MIN_PRICE,
-    min_avg_tv: float = LIQ_MIN_AVG_TRADED_VALUE_20D,
-    min_rr: float = LIQ_MIN_RR,
+    min_price: float = FIB_MIN_PRICE,
+    min_avg_vol: int = FIB_MIN_AVG_VOL,
     force_refresh: bool = False,
 ) -> dict:
-    tf_lower = tf.lower().strip()
-    tf_norm = "4h" if tf_lower in ("4h", "4hr", "240m") else "1h"
-    cache_key = f"{index_param}_{tf_norm}_{min_price}_{min_avg_tv}_{min_rr}"
+    """
+    Scans for Daily Uptrend + Bullish Daily Candle (Engulfing / Harami / Strong Green)
+    whose next-day price retraces to the previous day green candle's Fib 50%–61.8% zone
+    and forms a closed 1H green candle in that area. Returns qualifying stocks only.
+    """
+    cache_key = f"{index_param}_1h_{min_price}_{min_avg_vol}"
     if not force_refresh:
-        cached = _get_cached_scan(_SCAN_LIQUIDITY_CACHE, cache_key, f"liquidity_{cache_key}")
+        cached = _get_cached_scan(_SCAN_FIB_CACHE, cache_key, f"fib_{cache_key}")
         if cached is not None:
             return cached
 
-    with _get_compute_lock(f"liquidity_{cache_key}"):
+    with _get_compute_lock(f"fib_{cache_key}"):
         if not force_refresh:
-            cached = _get_cached_scan(_SCAN_LIQUIDITY_CACHE, cache_key, f"liquidity_{cache_key}")
+            cached = _get_cached_scan(_SCAN_FIB_CACHE, cache_key, f"fib_{cache_key}")
             if cached is not None:
                 return cached
 
@@ -1158,84 +1155,42 @@ def run_scan_liquidity(
         ensure_universe_cached(universe, force_refresh=False)
         ensure_intraday_universe_cached(universe, force_refresh=force_refresh)
 
-        confirmed_buys = []
-        pre_setups = []
-        all_setups = []
-        candle_map: Dict[str, list] = {}
-        is_4h = (tf_norm == "4h")
-
+        results = []
         for sym in universe:
             d_candles, _ = get_cached_candles(sym, fetch_if_missing=False)
-            h1_candles, h4_candles = get_cached_intraday_candles(sym, fetch_if_missing=False)
-            candles = h4_candles if is_4h else h1_candles
-            if not candles:
+            h1_candles, _ = get_cached_intraday_candles(sym, fetch_if_missing=False)
+            if not d_candles or not h1_candles:
                 continue
-            candle_map[sym] = candles
-            htf_c = d_candles if is_4h else h4_candles
-            setup = strategies.detect_liquidity_setup(
+            setup = strategies.detect_fib_pullback(
                 symbol=sym,
                 company=get_company_name(sym),
-                candles=candles,
-                htf_candles=htf_c,
-                timeframe=tf_norm,
-                daily_candles_for_filter=d_candles,
+                daily_candles=d_candles,
+                hourly_candles=h1_candles,
                 min_price=min_price,
-                min_avg_traded_value=min_avg_tv,
-                min_rr=min_rr,
+                min_avg_vol=min_avg_vol,
             )
-            if not setup:
-                continue
-            all_setups.append(setup)
-            if setup["stage"] == "CONFIRMED BUY":
-                confirmed_buys.append(setup)
-            else:
-                pre_setups.append(setup)
+            if setup:
+                results.append(setup)
 
-        lifecycle = _liquidity_signal_manager.reconcile_scan(
-            timeframe=tf_norm,
-            detected_setups=all_setups,
-            candle_map=candle_map,
-            scanned_symbols=set(universe),
-        )
-        snapshot = _liquidity_signal_manager.get_snapshot(timeframe=tf_norm, limit=40)
-
-        pre_rank = {
-            "Bullish Setup Developing": 0,
-            "Liquidity Swept – Awaiting Confirmation": 1,
-            "Potential Liquidity Sweep": 2,
-            "Approaching Liquidity": 3,
-            "Liquidity Identified": 4,
-        }
-        confirmed_buys.sort(key=lambda x: (-x["confidence"], -x["rr_ratio"], x["abs_distance"]))
-        pre_setups.sort(key=lambda x: (pre_rank.get(x["status"], 9), -x["confidence"], x["abs_distance"]))
+        results.sort(key=lambda x: (-x["confidence"], -x["trend_gain_pct"], x["abs_distance"]))
 
         now_ist = get_current_ist_time()
         payload = {
             "last_updated": now_ist.strftime("%d-%b-%Y %I:%M %p IST"),
-            "timeframe": tf_norm.upper(),
+            "timeframe": "1H",
             "total_scanned": len(universe),
-            "filters": {
-                "min_price": min_price,
-                "min_avg_traded_value_cr": round(min_avg_tv / 1e7, 2),
-                "min_rr": min_rr,
-            },
-            "confirmed_buys": confirmed_buys,
-            "pre_setups": pre_setups,
-            "new_alerts": lifecycle["new_alerts"],
-            "alerts": snapshot["alerts"],
-            "signal_history": snapshot["history"],
+            "results": results,
+            "confirmed": results,
+            "forming": [],
             "counts": {
-                "confirmed": len(confirmed_buys),
-                "pre_setup": len(pre_setups),
-                "total": len(confirmed_buys) + len(pre_setups),
-                "promoted": sum(1 for x in confirmed_buys if x.get("promoted_from_presetup")),
-                "alerts": len(snapshot["alerts"]),
-                "history": len(snapshot["history"]),
+                "confirmed": len(results),
+                "forming": 0,
+                "total": len(results),
             },
         }
 
-        _SCAN_LIQUIDITY_CACHE[cache_key] = payload
-        _LAST_SCAN_TIME[f"liquidity_{cache_key}"] = time.time()
+        _SCAN_FIB_CACHE[cache_key] = payload
+        _LAST_SCAN_TIME[f"fib_{cache_key}"] = time.time()
         return payload
 
 
@@ -1357,56 +1312,6 @@ def run_scan_cup_and_handle(
         return payload
 
 
-def run_scan_uptrend_pause(
-    index_param: str = "nifty500",
-    tf: str = "daily",
-    force_refresh: bool = False,
-) -> dict:
-    tf_norm = "weekly" if tf == "weekly" else "daily"
-    cache_key = f"{index_param}_{tf_norm}"
-    if not force_refresh:
-        cached = _get_cached_scan(_SCAN_PAUSE_CACHE, cache_key, f"pause_{cache_key}")
-        if cached is not None:
-            return cached
-
-    with _get_compute_lock(f"pause_{cache_key}"):
-        if not force_refresh:
-            cached = _get_cached_scan(_SCAN_PAUSE_CACHE, cache_key, f"pause_{cache_key}")
-            if cached is not None:
-                return cached
-
-        universe = get_universe(index_param)
-        ensure_universe_cached(universe, force_refresh=force_refresh)
-
-        results = []
-        is_weekly = (tf_norm == "weekly")
-
-        for sym in universe:
-            d_candles, w_candles = get_cached_candles(sym, fetch_if_missing=False)
-            candles = w_candles if is_weekly else d_candles
-            if not candles:
-                continue
-            res = strategies.detect_uptrend_pause(sym, get_company_name(sym), candles, timeframe=tf_norm)
-            if res:
-                results.append(res)
-
-        results.sort(key=lambda x: (-x["confidence"], x["pause_range_pct"], -x["trend_gain_pct"]))
-
-        now_ist = get_current_ist_time()
-        payload = {
-            "last_updated": now_ist.strftime("%d-%b-%Y %I:%M %p IST"),
-            "timeframe": tf_norm.capitalize(),
-            "total_scanned": len(universe),
-            "results": results,
-            "counts": {
-                "total": len(results),
-            },
-        }
-        _SCAN_PAUSE_CACHE[cache_key] = payload
-        _LAST_SCAN_TIME[f"pause_{cache_key}"] = time.time()
-        return payload
-
-
 def run_scan_trendline_breakout(
     index_param: str = "nifty500",
     force_refresh: bool = False,
@@ -1472,16 +1377,13 @@ def warm_all_scanners():
         run_scan_triangles("nifty500", "daily")
         run_scan_44ma("nifty500")
         run_scan_pole_and_flag("nifty500", "daily")
-        run_scan_liquidity("nifty500", "1h")
+        run_scan_fib_pullback("nifty500")
         run_scan_high52("nifty500", "daily")
         run_scan_cup_and_handle("nifty500", "daily")
-        run_scan_uptrend_pause("nifty500", "daily")
         run_scan_triangles("nifty500", "weekly")
         run_scan_pole_and_flag("nifty500", "weekly")
-        run_scan_liquidity("nifty500", "4h")
         run_scan_high52("nifty500", "weekly")
         run_scan_cup_and_handle("nifty500", "weekly")
-        run_scan_uptrend_pause("nifty500", "weekly")
         run_scan_trendline_breakout("nifty500")
         print("All strategy scans pre-computed and cached in memory!")
     except Exception as e:
@@ -1549,35 +1451,16 @@ def api_scanner_pole_and_flag():
     return jsonify(res)
 
 
+@app.route("/api/scanner/fib_pullback")
 @app.route("/api/scanner/liquidity")
-def api_scanner_liquidity():
+def api_scanner_fib_pullback():
     index_param = request.args.get("index", "nifty500").lower()
-    tf = request.args.get("timeframe", "1h").lower()
     force_refresh = request.args.get("refresh") == "1"
-    try:
-        min_price = float(request.args.get("min_price", LIQ_MIN_PRICE))
-    except ValueError:
-        min_price = LIQ_MIN_PRICE
-    try:
-        min_avg_tv_cr = float(request.args.get("min_avg_tv_cr", LIQ_MIN_AVG_TRADED_VALUE_20D / 1e7))
-    except ValueError:
-        min_avg_tv_cr = LIQ_MIN_AVG_TRADED_VALUE_20D / 1e7
-    try:
-        min_rr = float(request.args.get("min_rr", LIQ_MIN_RR))
-    except ValueError:
-        min_rr = LIQ_MIN_RR
 
     if force_refresh:
         clear_scan_caches()
 
-    res = run_scan_liquidity(
-        index_param=index_param,
-        tf=tf,
-        min_price=min_price,
-        min_avg_tv=min_avg_tv_cr * 1e7,
-        min_rr=min_rr,
-        force_refresh=force_refresh,
-    )
+    res = run_scan_fib_pullback(index_param=index_param, force_refresh=force_refresh)
     return jsonify(res)
 
 
@@ -1607,19 +1490,6 @@ def api_scanner_cup_and_handle():
     return jsonify(res)
 
 
-@app.route("/api/scanner/uptrend_pause")
-def api_scanner_uptrend_pause():
-    index_param = request.args.get("index", "nifty500").lower()
-    tf = request.args.get("timeframe", "daily").lower()
-    force_refresh = request.args.get("refresh") == "1"
-
-    if force_refresh:
-        clear_scan_caches()
-
-    res = run_scan_uptrend_pause(index_param=index_param, tf=tf, force_refresh=force_refresh)
-    return jsonify(res)
-
-
 @app.route("/api/scanner/trendline_breakout")
 def api_scanner_trendline_breakout():
     """Strictly Weekly-only Trendline Breakout scanner endpoint (Daily is excluded)."""
@@ -1638,10 +1508,11 @@ def api_debug_symbol(symbol: str):
     sym = symbol.upper()
     strategy = request.args.get("strategy", "symmetrical").lower()
     tf = request.args.get("timeframe", "daily").lower().strip()
+    is_fib_strat = strategy in ("fib_pullback", "fib", "fib50", "liquidity", "liq", "liquidity_scanner")
     if strategy in ("trendline_breakout", "trendline", "tl_breakout"):
         tf = "weekly"
-    elif strategy in ("liquidity", "liq", "liquidity_scanner"):
-        tf = "4h" if tf in ("4h", "4hr", "240m") else "1h"
+    elif is_fib_strat:
+        tf = "1h"
 
     d_candles, w_candles = get_cached_candles(sym)
     htf_candles = None
@@ -1652,7 +1523,7 @@ def api_debug_symbol(symbol: str):
     else:
         candles = w_candles if tf == "weekly" else d_candles
 
-    if not candles:
+    if not candles or (is_fib_strat and not d_candles):
         return jsonify({"error": f"Candle data not available for symbol {sym}"}), 404
 
     comp_name = get_company_name(sym)
@@ -1685,6 +1556,48 @@ def _find_cached_pattern(scan_dict: Optional[dict], list_key: str, sym: str) -> 
     return None
 
 
+def _to_daily_fib_overlay(fib_pat: Optional[dict], daily_candles: list) -> Optional[dict]:
+    """Converts 1H-timestamped Fib overlay lines/markers onto Daily chart dates."""
+    if not fib_pat or not daily_candles:
+        return fib_pat
+    out = dict(fib_pat)
+    end_d = str(daily_candles[-1][0])[:10]
+    start_d = str(fib_pat.get("prev_day_date") or end_d)[:10]
+    if start_d >= end_d and len(daily_candles) >= 2:
+        start_d = str(daily_candles[-2][0])[:10]
+    if start_d < end_d:
+        out["upper_line_points"] = [
+            {"time": start_d, "value": fib_pat["fib_50"]},
+            {"time": end_d, "value": fib_pat["fib_50"]},
+        ]
+        out["lower_line_points"] = [
+            {"time": start_d, "value": fib_pat["fib_618"]},
+            {"time": end_d, "value": fib_pat["fib_618"]},
+        ]
+    else:
+        out["upper_line_points"] = []
+        out["lower_line_points"] = []
+    markers = []
+    if fib_pat.get("prev_day_date"):
+        markers.append({
+            "time": str(fib_pat["prev_day_date"])[:10],
+            "position": "belowBar",
+            "color": "#2962ff",
+            "shape": "circle",
+            "text": fib_pat.get("daily_pattern", "BULLISH").upper(),
+        })
+    if fib_pat.get("pattern_end_date"):
+        markers.append({
+            "time": str(fib_pat["pattern_end_date"])[:10],
+            "position": "belowBar",
+            "color": "#089981",
+            "shape": "arrowUp",
+            "text": "1H GREEN FIB",
+        })
+    out["markers"] = markers
+    return out
+
+
 @app.route("/api/chart/<symbol>")
 def api_chart(symbol: str):
     """
@@ -1697,13 +1610,14 @@ def api_chart(symbol: str):
     sym = symbol.upper()
     tf_in = request.args.get("tf", "daily").lower().strip()
     strategy = request.args.get("strategy", "").lower().strip()
+    is_fib_strat = strategy in ("fib_pullback", "fib", "fib50", "liquidity", "liq", "liquidity_scanner")
     if strategy in ("trendline_breakout", "trendline", "tl_breakout"):
         tf = "weekly"
     elif tf_in in ("1h", "1hr", "60m", "hourly"):
         tf = "1h"
     elif tf_in in ("4h", "4hr", "240m"):
         tf = "4h"
-    elif strategy in ("liquidity", "liq", "liquidity_scanner") and tf_in not in ("daily", "weekly"):
+    elif is_fib_strat and tf_in not in ("daily", "weekly"):
         tf = "1h"
     else:
         tf = tf_in
@@ -1714,8 +1628,9 @@ def api_chart(symbol: str):
 
     d_candles, w_candles = get_cached_candles(sym)
     h1_c, h4_c = (None, None)
-    if tf in ("1h", "4h"):
+    if tf in ("1h", "4h") or is_fib_strat:
         h1_c, h4_c = get_cached_intraday_candles(sym)
+    if tf in ("1h", "4h"):
         candles = h4_c if tf == "4h" else h1_c
     else:
         candles = w_candles if tf == "weekly" else d_candles
@@ -1770,10 +1685,9 @@ def api_chart(symbol: str):
     # Check warm scan cache first before doing extra geometry calculation
     symm = None
     poleflag = None
-    liq = None
+    fib_pat = None
     high52 = None
     cup = None
-    pause_pat = None
     tl_pat = None
 
     tri_cached = _SCAN_TRIANGLES_CACHE.get(f"nifty500_{tf}") or next(
@@ -1782,19 +1696,16 @@ def api_chart(symbol: str):
     flag_cached = _SCAN_POLEFLAG_CACHE.get(f"nifty500_{tf}") or next(
         (v for k, v in _SCAN_POLEFLAG_CACHE.items() if k.endswith(f"_{tf}")), None
     )
-    liq_cached = _SCAN_LIQUIDITY_CACHE.get(
-        f"nifty500_{tf}_{LIQ_MIN_PRICE}_{LIQ_MIN_AVG_TRADED_VALUE_20D}_{LIQ_MIN_RR}"
+    fib_cached = _SCAN_FIB_CACHE.get(
+        f"nifty500_1h_{FIB_MIN_PRICE}_{FIB_MIN_AVG_VOL}"
     ) or next(
-        (v for k, v in _SCAN_LIQUIDITY_CACHE.items() if f"_{tf}_" in k), None
+        (v for v in _SCAN_FIB_CACHE.values()), None
     )
     high52_cached = _SCAN_HIGH52_CACHE.get(f"nifty500_{tf}") or next(
         (v for k, v in _SCAN_HIGH52_CACHE.items() if k.endswith(f"_{tf}")), None
     )
     cup_cached = _SCAN_CUP_CACHE.get(f"nifty500_{tf}") or next(
         (v for k, v in _SCAN_CUP_CACHE.items() if k.endswith(f"_{tf}")), None
-    )
-    pause_cached = _SCAN_PAUSE_CACHE.get(f"nifty500_{tf}") or next(
-        (v for k, v in _SCAN_PAUSE_CACHE.items() if k.endswith(f"_{tf}")), None
     )
     tl_cached = (
         _SCAN_TRENDLINE_CACHE.get("nifty500_weekly")
@@ -1809,18 +1720,11 @@ def api_chart(symbol: str):
         poleflag = _find_cached_pattern(flag_cached, "results", sym)
         if poleflag is None:
             poleflag = strategies.detect_pole_and_flag(sym, comp_name, candles, timeframe=tf)
-    elif strategy in ("liquidity", "liq", "liquidity_scanner"):
-        liq = _find_cached_pattern(liq_cached, "confirmed_buys", sym) or _find_cached_pattern(liq_cached, "pre_setups", sym)
-        if liq is None:
-            if tf == "4h":
-                htf_c = d_candles
-            elif tf == "1h":
-                htf_c = h4_c
-            else:
-                htf_c = None if tf == "weekly" else w_candles
-            liq = strategies.detect_liquidity_setup(
-                sym, comp_name, candles, htf_candles=htf_c, timeframe=tf, daily_candles_for_filter=d_candles
-            )
+    elif is_fib_strat:
+        raw_fib = _find_cached_pattern(fib_cached, "results", sym)
+        if raw_fib is None and d_candles and h1_c:
+            raw_fib = strategies.detect_fib_pullback(sym, comp_name, d_candles, h1_c)
+        fib_pat = _to_daily_fib_overlay(raw_fib, d_candles) if (raw_fib and tf == "daily") else raw_fib
     elif strategy in ("high52", "52w_high", "high_52w", "52week"):
         high52 = _find_cached_pattern(high52_cached, "confirmed", sym) or _find_cached_pattern(high52_cached, "forming", sym)
         if high52 is None:
@@ -1829,10 +1733,6 @@ def api_chart(symbol: str):
         cup = _find_cached_pattern(cup_cached, "confirmed", sym) or _find_cached_pattern(cup_cached, "forming", sym)
         if cup is None:
             cup = strategies.detect_cup_and_handle(sym, comp_name, candles, timeframe=tf)
-    elif strategy in ("uptrend_pause", "pause", "doji_pause"):
-        pause_pat = _find_cached_pattern(pause_cached, "results", sym)
-        if pause_pat is None:
-            pause_pat = strategies.detect_uptrend_pause(sym, comp_name, candles, timeframe=tf)
     elif strategy in ("trendline_breakout", "trendline", "tl_breakout"):
         if tf == "weekly":
             tl_pat = _find_cached_pattern(tl_cached, "confirmed", sym) or _find_cached_pattern(tl_cached, "forming", sym)
@@ -1843,20 +1743,10 @@ def api_chart(symbol: str):
     else:
         symm = _find_cached_pattern(tri_cached, "symmetrical", sym) or strategies.detect_symmetrical_triangle(sym, comp_name, candles, timeframe=tf)
         poleflag = _find_cached_pattern(flag_cached, "results", sym) or strategies.detect_pole_and_flag(sym, comp_name, candles, timeframe=tf)
-        htf_c = (
-            d_candles if tf == "4h"
-            else (h4_c if tf == "1h" else (None if tf == "weekly" else w_candles))
-        )
-        liq = (
-            _find_cached_pattern(liq_cached, "confirmed_buys", sym)
-            or _find_cached_pattern(liq_cached, "pre_setups", sym)
-            or strategies.detect_liquidity_setup(
-                sym, comp_name, candles, htf_candles=htf_c, timeframe=tf, daily_candles_for_filter=d_candles
-            )
-        )
+        if tf == "1h" and d_candles and h1_c:
+            fib_pat = _find_cached_pattern(fib_cached, "results", sym) or strategies.detect_fib_pullback(sym, comp_name, d_candles, h1_c)
         high52 = _find_cached_pattern(high52_cached, "confirmed", sym) or _find_cached_pattern(high52_cached, "forming", sym) or strategies.detect_high_52w(sym, comp_name, candles, timeframe=tf)
         cup = _find_cached_pattern(cup_cached, "confirmed", sym) or _find_cached_pattern(cup_cached, "forming", sym) or strategies.detect_cup_and_handle(sym, comp_name, candles, timeframe=tf)
-        pause_pat = _find_cached_pattern(pause_cached, "results", sym) or strategies.detect_uptrend_pause(sym, comp_name, candles, timeframe=tf)
         if tf == "weekly":
             tl_pat = _find_cached_pattern(tl_cached, "confirmed", sym) or _find_cached_pattern(tl_cached, "forming", sym) or strategies.detect_trendline_breakout(sym, comp_name, candles, timeframe="weekly")
 
@@ -1874,10 +1764,9 @@ def api_chart(symbol: str):
         "distance_pct": dist_pct,
         "symmetrical_pattern": symm,
         "pole_and_flag_pattern": poleflag,
-        "liquidity_pattern": liq,
+        "fib_pullback_pattern": fib_pat,
         "high52_pattern": high52,
         "cup_and_handle_pattern": cup,
-        "uptrend_pause_pattern": pause_pat,
         "trendline_breakout_pattern": tl_pat,
     }
 
@@ -1886,6 +1775,55 @@ def api_chart(symbol: str):
     _CHART_CACHE[cache_key] = payload
 
     return jsonify(payload)
+
+
+def _export_aggregate_rows(writer, index_param: str, is_formation: bool) -> None:
+    """Writes unified Breakout or Formation rows across all active strategies to CSV."""
+    writer.writerow([
+        "Symbol", "Company", "Strategy", "Timeframe", "CMP",
+        "Key Level", "Distance %", "Confidence %", "Status", "Signal Date",
+    ])
+    strategy_jobs = [
+        ("Symmetrical", "Daily", run_scan_triangles(index_param, "daily"), "symmetrical_pre" if is_formation else "symmetrical_confirmed", "resistance_level"),
+        ("Symmetrical", "Weekly", run_scan_triangles(index_param, "weekly"), "symmetrical_pre" if is_formation else "symmetrical_confirmed", "resistance_level"),
+        ("Cup & Handle", "Daily", run_scan_cup_and_handle(index_param, "daily"), "forming" if is_formation else "confirmed", "rim_level"),
+        ("Cup & Handle", "Weekly", run_scan_cup_and_handle(index_param, "weekly"), "forming" if is_formation else "confirmed", "rim_level"),
+        ("Pole & Flag", "Daily", run_scan_pole_and_flag(index_param, "daily"), "pre_breakouts" if is_formation else "confirmed_breakouts", "resistance_level"),
+        ("Pole & Flag", "Weekly", run_scan_pole_and_flag(index_param, "weekly"), "pre_breakouts" if is_formation else "confirmed_breakouts", "resistance_level"),
+        ("52 Week High", "Daily", run_scan_high52(index_param, "daily"), "forming" if is_formation else "confirmed", "high_52w"),
+        ("52 Week High", "Weekly", run_scan_high52(index_param, "weekly"), "forming" if is_formation else "confirmed", "high_52w"),
+        ("Trendline (W)", "Weekly", run_scan_trendline_breakout(index_param), "forming" if is_formation else "confirmed", "tl_level"),
+    ]
+    if not is_formation:
+        strategy_jobs.append(("Bullish Fib (1H)", "1H", run_scan_fib_pullback(index_param), "results", "fib_50"))
+
+    for strat_label, tf_label, res, list_key, level_key in strategy_jobs:
+        for row in res.get(list_key, []):
+            writer.writerow([
+                row.get("symbol", ""), row.get("company", ""), strat_label, tf_label,
+                row.get("cmp", ""), row.get(level_key, ""), f"{row.get('distance_pct', 0)}%",
+                f"{row.get('confidence', '')}%", row.get("status", ""),
+                row.get("breakout_date") or row.get("pattern_end_date", ""),
+            ])
+
+    # Include 44 MA stocks split by status (Above = active bounce, Touching / Near Below = forming)
+    res_ma = run_scan_44ma(index_param=index_param, rising_only=False, green_only=False).get("results", {})
+    for tf_bucket in ("daily", "weekly"):
+        items = list(res_ma.get(tf_bucket, []))
+        for b_item in res_ma.get("both", []):
+            sub = b_item.get(f"{tf_bucket}_data")
+            if sub:
+                items.append({**b_item, **sub})
+        for row in items:
+            stat = row.get("status", "")
+            is_form_ma = ("Touching" in stat or "Near Below" in stat)
+            if is_form_ma != is_formation:
+                continue
+            writer.writerow([
+                row.get("symbol", ""), row.get("company", ""), "44 MA", tf_bucket.capitalize(),
+                row.get("cmp", ""), row.get("ma44", ""), f"{row.get('distance_pct', 0)}%",
+                "", stat, "",
+            ])
 
 
 @app.route("/api/export/csv")
@@ -1898,23 +1836,12 @@ def api_export_csv():
     output = io.StringIO()
     writer = csv.writer(output)
 
-    # Uptrend Pause export
-    if "pause" in tab:
-        is_weekly = "weekly" in tab
-        tf_str = "weekly" if is_weekly else "daily"
-        res_p = run_scan_uptrend_pause(index_param=index_param, tf=tf_str)
-        writer.writerow([
-            "Symbol", "Company", "Timeframe", "CMP", "Pause High", "Pause Low",
-            "Pause Range %", "Pause Bars", "Doji Count", "Avg Body %", "Trend Gain %", "Status", "Date",
-        ])
-        for row in res_p.get("results", []):
-            writer.writerow([
-                row["symbol"], row["company"], row["timeframe"], row["cmp"],
-                row["pause_high"], row["pause_low"], f"{row['pause_range_pct']}%",
-                row["pause_bars"], row["doji_count"], f"{row['avg_body_pct']}%",
-                f"+{row['trend_gain_pct']}%", row["status"], row.get("pattern_end_date", ""),
-            ])
-        filename = f"Uptrend_Pause_{tab}_{index_param}_{dt.date.today().strftime('%Y%m%d')}.csv"
+    # Aggregated Breakout / Formation CSV across all strategies
+    if "all_breakouts" in tab or "all_formations" in tab:
+        is_form = "all_formations" in tab
+        _export_aggregate_rows(writer, index_param, is_form)
+        prefix = "All_Formations" if is_form else "All_Breakouts"
+        filename = f"{prefix}_{index_param}_{dt.date.today().strftime('%Y%m%d')}.csv"
         return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename={filename}"})
 
     # 52 Week High export
@@ -1977,28 +1904,23 @@ def api_export_csv():
         filename = f"Cup_Handle_{tab}_{index_param}_{dt.date.today().strftime('%Y%m%d')}.csv"
         return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename={filename}"})
 
-    # Liquidity Scanner export (1H / 4H)
-    if "liquidity" in tab:
-        tf_str = "4h" if ("4h" in tab or "4hr" in tab) else "1h"
-        liq_res = run_scan_liquidity(index_param=index_param, tf=tf_str)
+    # Bullish Fib 50%–61.8% (1H) export
+    if "fib" in tab or "liquidity" in tab:
+        fib_res = run_scan_fib_pullback(index_param=index_param)
         writer.writerow([
-            "Symbol", "Company", "Stage", "Status", "Timeframe", "CMP",
-            "Liquidity Type", "Liquidity Level", "FVG Zone", "FVG Status",
-            "Confidence", "HTF Context", "Signal Date",
+            "Symbol", "Company", "Daily Pattern", "Timeframe", "CMP",
+            "Fib 50%", "Fib 61.8%", "Prev Day Low", "Prev Day High",
+            "1H Trigger Close", "Confidence", "Status", "1H Signal Time",
         ])
-        for row in liq_res.get("confirmed_buys", []) + liq_res.get("pre_setups", []):
-            fvg_str = (
-                f"{row['fvg_low']} - {row['fvg_high']}"
-                if row.get("fvg_low") is not None and row.get("fvg_high") is not None
-                else "—"
-            )
+        for row in fib_res.get("results", []):
             writer.writerow([
-                row["symbol"], row["company"], row["stage"], row["status"], row["timeframe"],
-                row["cmp"], row.get("liquidity_type", ""), row.get("liquidity_level", ""),
-                fvg_str, row.get("fvg_status", ""), f"{row['confidence']}%",
-                row.get("htf_context", ""), row.get("breakout_date") or row.get("pattern_end_date", ""),
+                row["symbol"], row["company"], row.get("daily_pattern", ""), row["timeframe"],
+                row["cmp"], row.get("fib_50", ""), row.get("fib_618", ""),
+                row.get("prev_day_low", ""), row.get("prev_day_high", ""),
+                row.get("trigger_close", ""), f"{row.get('confidence', 0)}%",
+                row.get("status", ""), row.get("trigger_time") or row.get("breakout_date", ""),
             ])
-        filename = f"Liquidity_{tab}_{index_param}_{dt.date.today().strftime('%Y%m%d')}.csv"
+        filename = f"Bullish_Fib_1H_{index_param}_{dt.date.today().strftime('%Y%m%d')}.csv"
         return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename={filename}"})
 
     # Pole and Flag export

@@ -27,6 +27,7 @@ from patterns.symmetrical_triangle import detect_symmetrical_triangle
 from patterns.pole_and_flag import detect_pole_and_flag
 from patterns.cup_and_handle import detect_cup_and_handle, get_cup_and_handle_debug
 from patterns.trendline_breakout import detect_trendline_breakout, get_trendline_breakout_debug
+from patterns.fib_pullback import detect_fib_pullback, get_fib_pullback_debug
 from strategies import (
     is_in_44ma_band,
     get_status,
@@ -1751,6 +1752,110 @@ def test_liquidity_1h_and_4h_intraday():
 
     ok_4h, _, _ = passes_liquidity_filter(h4_candles, timeframe="4h")
     assert ok_4h is True
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 13. BULLISH DAILY + FIB 50%–61.8% PULLBACK + 1H GREEN CLOSE TESTS
+# ═══════════════════════════════════════════════════════════════════════════
+def test_fib_pullback_bullish_daily_1h_green():
+    """
+    Verifies Daily Uptrend + Bullish D-1 Candle (Engulfing / Harami / Strong Green) ->
+    Next-Day Fib 50%–61.8% zone pullback + COMPLETED 1H GREEN candle only.
+    Strictly rejects missing 1H green close, shallow non-50% pullbacks, red D-1, and downtrends.
+    """
+    dates = _build_weekday_dates(75)
+
+    # Daily Uptrend base: bars 0..67 rising 100.0 -> 156.95
+    up_base = []
+    for i in range(68):
+        px = 100.0 + i * 0.85
+        up_base.append(_generate_synthetic_candle(dates[i], px - 0.4, px + 0.9, px - 0.9, px + 0.4, 250_000))
+
+    # 1. Bullish Engulfing on D-1 (bar 69):
+    # D-2 red [155.5..158.0], D-1 green [154.5..165.0] => Fib 50% = 159.75, Fib 61.8% = 158.51
+    eng_daily = up_base + [
+        _generate_synthetic_candle(dates[68], 158.0, 159.0, 155.0, 155.5, 240_000),
+        _generate_synthetic_candle(dates[69], 155.0, 165.0, 154.5, 164.0, 420_000),
+    ]
+    d0 = dates[70]
+    h1_only_red = [
+        _generate_synthetic_candle(f"{dates[69]} 09:15", 155.0, 158.5, 154.5, 158.0, 60_000),
+        _generate_synthetic_candle(f"{dates[69]} 15:15", 161.0, 165.0, 160.8, 164.0, 80_000),
+        _generate_synthetic_candle(f"{d0} 09:15", 163.5, 164.0, 160.8, 161.0, 55_000),
+        _generate_synthetic_candle(f"{d0} 10:15", 161.0, 161.2, 158.8, 159.1, 65_000),  # Red inside Fib!
+    ]
+    # Red 1H bars inside Fib zone must NOT qualify ("1 hour closing green candle only")
+    assert detect_fib_pullback("FIB_RED1H", "Red 1H Test Ltd.", eng_daily, h1_only_red) is None
+
+    # Closed 1H GREEN candle forms in Fib 50%-61.8% pocket [158.51, 159.75] -> QUALIFIES
+    h1_eng_pass = h1_only_red + [
+        _generate_synthetic_candle(f"{d0} 11:15", 159.0, 161.4, 158.7, 161.0, 95_000),
+    ]
+    res_eng = detect_fib_pullback("FIB_ENG", "Fib Engulfing Ltd.", eng_daily, h1_eng_pass)
+    assert res_eng is not None
+    assert res_eng["daily_pattern"] == "Bullish Engulfing"
+    assert res_eng["timeframe"] == "1H"
+    assert res_eng["fib_50"] == pytest.approx(159.75, abs=0.05)
+    assert res_eng["fib_618"] == pytest.approx(158.51, abs=0.05)
+    assert res_eng["trigger_time"] == f"{d0} 11:15"
+    assert res_eng["trigger_close"] > res_eng["trigger_open"]
+
+    # Shallow pullback never reaching 50% Fib (Day Low 161.2 > 159.75) -> MUST REJECT
+    h1_shallow = [
+        _generate_synthetic_candle(f"{dates[69]} 15:15", 161.0, 165.0, 160.8, 164.0, 80_000),
+        _generate_synthetic_candle(f"{d0} 09:15", 162.5, 163.2, 161.2, 162.9, 60_000),
+        _generate_synthetic_candle(f"{d0} 10:15", 162.9, 164.2, 162.4, 164.0, 75_000),
+    ]
+    assert detect_fib_pullback("FIB_SHALLOW", "Shallow Pullback Ltd.", eng_daily, h1_shallow) is None
+
+    # 2. Bullish Harami on D-1 (bar 69): inside D-2 red bar [156.0..164.5]
+    # D-1 [157.0..162.5] => Fib 50% = 159.75, Fib 61.8% = 159.10
+    harami_daily = up_base + [
+        _generate_synthetic_candle(dates[68], 164.0, 164.5, 156.0, 156.5, 300_000),
+        _generate_synthetic_candle(dates[69], 157.5, 162.5, 157.0, 162.0, 320_000),
+    ]
+    h1_harami = [
+        _generate_synthetic_candle(f"{dates[69]} 15:15", 160.0, 162.5, 159.5, 162.0, 70_000),
+        _generate_synthetic_candle(f"{d0} 09:15", 161.5, 161.8, 159.3, 159.5, 55_000),
+        _generate_synthetic_candle(f"{d0} 10:15", 159.3, 160.8, 159.1, 160.5, 85_000),
+    ]
+    res_harami = detect_fib_pullback("FIB_HAR", "Fib Harami Ltd.", harami_daily, h1_harami)
+    assert res_harami is not None
+    assert res_harami["daily_pattern"] == "Bullish Harami"
+
+    # 3. Standalone Strong Green Candle on D-1 (bar 69)
+    # D-1 [157.2..164.5] => Fib 50% = 160.85, Fib 61.8% = 159.99
+    sg_daily = up_base + [
+        _generate_synthetic_candle(dates[68], 156.5, 158.2, 156.0, 157.8, 220_000),
+        _generate_synthetic_candle(dates[69], 157.8, 164.5, 157.2, 164.0, 410_000),
+    ]
+    h1_sg = [
+        _generate_synthetic_candle(f"{dates[69]} 15:15", 161.0, 164.5, 160.5, 164.0, 75_000),
+        _generate_synthetic_candle(f"{d0} 09:15", 163.0, 163.5, 160.2, 160.6, 65_000),
+        _generate_synthetic_candle(f"{d0} 10:15", 160.3, 162.0, 160.0, 161.8, 90_000),
+    ]
+    res_sg = detect_fib_pullback("FIB_SG", "Fib Strong Green Ltd.", sg_daily, h1_sg)
+    assert res_sg is not None
+    assert res_sg["daily_pattern"] == "Strong Green Candle"
+
+    # 4. Daily Downtrend MUST be rejected even with green candle + Fib 1H bounce
+    down_base = []
+    for i in range(68):
+        px = 230.0 - i * 0.90
+        down_base.append(_generate_synthetic_candle(dates[i], px + 0.5, px + 1.0, px - 1.0, px - 0.5, 250_000))
+    down_daily = down_base + [
+        _generate_synthetic_candle(dates[68], 168.0, 169.0, 164.0, 164.5, 250_000),
+        _generate_synthetic_candle(dates[69], 164.0, 174.0, 163.5, 173.0, 400_000),
+    ]
+    h1_down = [
+        _generate_synthetic_candle(f"{dates[69]} 15:15", 170.0, 174.0, 169.0, 173.0, 70_000),
+        _generate_synthetic_candle(f"{d0} 09:15", 172.0, 172.2, 167.8, 169.8, 80_000),
+    ]
+    assert detect_fib_pullback("FIB_DOWN", "Downtrend Reject Ltd.", down_daily, h1_down) is None
+    dbg_down = get_fib_pullback_debug("FIB_DOWN", "Downtrend Reject Ltd.", down_daily, h1_down)
+    assert dbg_down["qualified"] is False
+    assert any("uptrend" in r.lower() for r in dbg_down["reject_reasons"])
+
 
 
 

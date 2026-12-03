@@ -75,9 +75,9 @@ from patterns.high_52w import (
     detect_high_52w,
     get_high_52w_debug,
 )
-from patterns.uptrend_pause import (
-    detect_uptrend_pause,
-    get_uptrend_pause_debug,
+from patterns.fib_pullback import (
+    detect_fib_pullback,
+    get_fib_pullback_debug,
 )
 
 
@@ -533,23 +533,11 @@ def get_strategy_debug(
         return get_trendline_breakout_debug(symbol, company, eval_c, timeframe=tf_eval)
     elif strat in ["44ma", "ma44"]:
         return get_44ma_debug(symbol, company, candles, timeframe=timeframe)
-    elif strat in ["liquidity", "liq", "liquidity_scanner"]:
-        tf_l = timeframe.lower().strip()
-        if tf_l in ("1h", "1hr", "4h", "4hr", "60m", "240m"):
-            htf = htf_candles
-        else:
-            htf = htf_candles if htf_candles is not None else (weekly_candles if tf_l == "daily" else None)
-        return get_liquidity_debug(
-            symbol,
-            company,
-            candles,
-            htf_candles=htf,
-            timeframe=timeframe,
-            daily_candles_for_filter=daily_candles,
-        )
+    elif strat in ["fib_pullback", "fib", "fib50", "liquidity", "liq", "liquidity_scanner"]:
+        d_bars = daily_candles if daily_candles is not None else candles
+        h1_bars = candles if timeframe.lower().strip() in ("1h", "1hr", "60m", "hourly") else (htf_candles or [])
+        return get_fib_pullback_debug(symbol, company, d_bars, h1_bars)
     elif strat in ["high52", "52w_high", "high_52w", "52week"]:
         return get_high_52w_debug(symbol, company, candles, timeframe=timeframe)
-    elif strat in ["uptrend_pause", "pause", "doji_pause"]:
-        return get_uptrend_pause_debug(symbol, company, candles, timeframe=timeframe)
     else:
         return {"qualified": False, "setup": None, "reject_reasons": [f"Unknown strategy: {strategy}"]}

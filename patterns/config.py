@@ -298,5 +298,27 @@ TL_BREAKOUT_MIN_BODY_RATIO = 0.40           # Strong green breakout candle body 
 TL_BREAKOUT_VOL_MULT = 1.15                 # Breakout week vol >= 1.15x 12W average
 TL_MAX_CHASE_PCT = 0.18                     # Within +18% of trendline breakout level
 TL_FORMING_BAND_PCT = 0.045                 # Watchlist within 4.5% below trendline
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 11. BULLISH DAILY + FIB 50%–61.8% PULLBACK + 1H GREEN CLOSE CONSTANTS
+# ═══════════════════════════════════════════════════════════════════════════
+FIB_MIN_DAILY_BARS = 62                     # Sufficient history for 50D SMA & trend lookback
+FIB_MIN_HOURLY_BARS = 1                     # At least 1 intraday 1H candle on next day D0
+FIB_FAST_MA_PERIOD = 20
+FIB_SLOW_MA_PERIOD = 50
+FIB_TREND_LOOKBACK = 30
+FIB_MIN_TREND_GAIN = 0.06                   # >= +6% prior daily uptrend advance
+FIB_DAILY_MIN_BODY_RATIO = 0.42             # Min green body / range on D-1 bullish candle
+FIB_DAILY_STRONG_BODY_RATIO = 0.52          # Min body / range for Strong Green Candle
+FIB_DAILY_MIN_BODY_PCT = 0.008              # Min green body % of open (0.8%)
+FIB_DAILY_STRONG_BODY_PCT = 0.012           # Min body % for standalone Strong Green (1.2%)
+FIB_DAILY_MAX_UPPER_WICK_RATIO = 0.30       # Max upper wick ratio on Strong Green Candle
+FIB_RETRACE_LOW = 0.50                      # Upper level of Fib pocket (50.0% retracement)
+FIB_RETRACE_HIGH = 0.618                    # Lower level of Fib pocket (61.8% retracement)
+FIB_ZONE_TOL_PCT = 0.0015                   # 0.15% price tick tolerance around Fib pocket
+FIB_1H_MIN_BODY_RATIO = 0.18                # 1H closing green candle min body/range (18%)
+FIB_1H_MAX_UPPER_WICK_RATIO = 0.60          # Rejects inverted-hammer upper-wick spikes
+FIB_MIN_PRICE = 20.0
+FIB_MIN_AVG_VOL = 50_000
 TL_RETEST_LOOKBACK_MIN = 3                  # Minimum weeks after BO for retest
 TL_RETEST_LOOKBACK_MAX = 10                 # Maximum weeks after BO for retest
