@@ -1590,8 +1590,8 @@
 
         if (activeSection === "trendline_breakout") {
           if (wlTitle) wlTitle.textContent = "Near Weekly Trendline Breakout Watchlist";
-          if (wlSub) wlSub.textContent = "Coiling within 4.5% below descending strong-body weekly trendline (Weekly Only)";
-          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">Trendline Breakout (WEEKLY ONLY)</b> &bull; Strong-Body Descending Anchors (No Wicks) &bull; Breakout: ${confirmedList.length} &bull; Formation: ${formingList.length}`;
+          if (wlSub) wlSub.textContent = "Coiling within 4.5% below descending strong-body weekly trendline (Min 3–4 Touches, Weekly Only)";
+          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">Trendline Breakout (WEEKLY ONLY)</b> &bull; Min 3–4 Strong-Body Touches (No Wicks) &bull; Breakout: ${confirmedList.length} &bull; Formation: ${formingList.length}`;
           renderTrendlineBreakoutTable(confirmedList, "tableHead", "tableBody", false, myToken);
           renderTrendlineBreakoutTable(formingList, "watchTableHead", "watchTableBody", true, myToken);
           return;

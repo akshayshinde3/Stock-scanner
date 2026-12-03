@@ -284,7 +284,9 @@ PAUSE_MAX_RANGE_ATR_MULT = 1.75             # Total pause range <= 1.75x ATR
 TL_MIN_WEEKLY_BARS = 35                     # Minimum weekly history (~8 months)
 TL_MAX_LOOKBACK_WEEKS = 210                 # Scan up to ~4 years of weekly bars
 TL_MIN_SPAN_WEEKS = 14                      # Trendline must span >= 14 weeks
-TL_MIN_ANCHOR_GAP_WEEKS = 4                 # Minimum spacing between body touches
+TL_MIN_TOUCHES = 3                          # Strictly minimum 3-4+ strong-body touches (no 2-touch lines)
+TL_MIN_ANCHOR_GAP_WEEKS = 4                 # Minimum weeks spacing between independent body touches
+TL_MIN_TOUCH_SPAN_RATIO = 0.45              # Touches must cover >= 45% of trendline span (prevents floating tail)
 TL_PIVOT_WINDOW = 2                         # Swing high confirmation window (weekly)
 TL_PIVOT_MIN_SEPARATION = 4                 # Min weekly bars between swing highs
 TL_STRONG_BODY_MIN_RATIO = 0.30             # Anchor candle body >= 30% of bar range
@@ -292,12 +294,14 @@ TL_STRONG_BODY_MAX_UPPER_WICK_RATIO = 0.60  # Reject hollow pin-bar upper wicks
 TL_SLOPE_NORM_MIN = -0.015                  # -1.50% per week steepest allowed slope
 TL_SLOPE_NORM_MAX = -0.0006                 # -0.06% per week (strictly descending)
 TL_MIN_DECLINE_PCT = 0.08                   # Trendline must fall >= 8% from first peak
-TL_MIN_R2 = 0.55                            # Trendline fit R² for 3+ body touches
+TL_MIN_R2 = 0.72                            # Tight linear fit R² across 3-4+ strong-body touches
 TL_BREAKOUT_BUFFER = 0.004                  # Close >= trendline * 1.004
 TL_BREAKOUT_MIN_BODY_RATIO = 0.40           # Strong green breakout candle body >= 40%
 TL_BREAKOUT_VOL_MULT = 1.15                 # Breakout week vol >= 1.15x 12W average
 TL_MAX_CHASE_PCT = 0.18                     # Within +18% of trendline breakout level
 TL_FORMING_BAND_PCT = 0.045                 # Watchlist within 4.5% below trendline
+TL_RETEST_LOOKBACK_MIN = 3                  # Minimum weeks after BO for retest
+TL_RETEST_LOOKBACK_MAX = 10                 # Maximum weeks after BO for retest
 
 # ═══════════════════════════════════════════════════════════════════════════
 # 11. BULLISH DAILY + FIB 50%–61.8% PULLBACK + 1H GREEN CLOSE CONSTANTS
@@ -320,5 +324,3 @@ FIB_1H_MIN_BODY_RATIO = 0.18                # 1H closing green candle min body/r
 FIB_1H_MAX_UPPER_WICK_RATIO = 0.60          # Rejects inverted-hammer upper-wick spikes
 FIB_MIN_PRICE = 20.0
 FIB_MIN_AVG_VOL = 50_000
-TL_RETEST_LOOKBACK_MIN = 3                  # Minimum weeks after BO for retest
-TL_RETEST_LOOKBACK_MAX = 10                 # Maximum weeks after BO for retest

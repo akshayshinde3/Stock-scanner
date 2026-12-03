@@ -19,7 +19,9 @@ from patterns.config import (
     TL_MIN_WEEKLY_BARS,
     TL_MAX_LOOKBACK_WEEKS,
     TL_MIN_SPAN_WEEKS,
+    TL_MIN_TOUCHES,
     TL_MIN_ANCHOR_GAP_WEEKS,
+    TL_MIN_TOUCH_SPAN_RATIO,
     TL_PIVOT_WINDOW,
     TL_PIVOT_MIN_SEPARATION,
     TL_STRONG_BODY_MIN_RATIO,
@@ -112,6 +114,35 @@ def _extract_strong_body_high_pivots(
     return deduped, strong_flags
 
 
+def _select_independent_touches(
+    raw_touches: List[Tuple[int, float]],
+    slope: float,
+    intercept: float,
+    closes: List[float],
+    min_gap: int,
+) -> List[Tuple[int, float]]:
+    """
+    Filters touches along a descending trendline so every counted touch is an
+    independent descending swing high (>= min_gap weeks apart with a >= 2.5% dip below).
+    """
+    if not raw_touches:
+        return []
+    distinct = [raw_touches[0]]
+    for pt in raw_touches[1:]:
+        prev_x, prev_y = distinct[-1]
+        cur_x, cur_y = pt
+        if (cur_x - prev_x) < min_gap:
+            continue
+        if cur_y >= prev_y * 0.996:
+            continue
+        mid_low = min(closes[prev_x + 1 : cur_x]) if (cur_x - prev_x) > 1 else closes[prev_x]
+        mid_line = line_value(slope, intercept, (prev_x + cur_x) // 2)
+        if mid_line > 0 and mid_low > (mid_line * 0.975):
+            continue
+        distinct.append(pt)
+    return distinct
+
+
 def detect_trendline_breakout(
     symbol: str,
     company: str,
@@ -160,10 +191,10 @@ def detect_trendline_breakout(
         opens, highs, lows, closes, body_highs, body_lows
     )
 
-    if len(strong_sh) < 2:
+    if len(strong_sh) < TL_MIN_TOUCHES:
         reason = (
             f"Found only {len(strong_sh)} strong-body weekly swing high(s); "
-            f"at least 2 descending strong-body peaks are required (wicks excluded)."
+            f"minimum {TL_MIN_TOUCHES}–4 descending strong-body touches are required (wicks excluded)."
         )
         return (None, [reason]) if collect_diagnostics else None
 
@@ -173,6 +204,11 @@ def detect_trendline_breakout(
 
     for i in range(len(strong_sh) - 1):
         xi, yi = strong_sh[i]
+        # Reject mid-crash lower bounce trendlines starting far below prior macro highs
+        pre_26_high = max(highs[max(0, xi - 26) : xi + 1])
+        if pre_26_high > 0 and yi < (0.85 * pre_26_high):
+            continue
+
         for j in range(i + 1, len(strong_sh)):
             xj, yj = strong_sh[j]
             if (xj - xi) < TL_MIN_ANCHOR_GAP_WEEKS:
@@ -196,31 +232,34 @@ def detect_trendline_breakout(
                 continue
 
             anchor_tol = max(avg_px * 0.012, cur_atr * 0.50)
-            body_tol = max(avg_px * 0.010, cur_atr * 0.45)
+            body_tol = max(avg_px * 0.009, cur_atr * 0.40)
             wick_cap = max(avg_px * 0.060, cur_atr * 2.50)
 
-            anchor_touches = touches_on_line(strong_sh[i:], s, b, anchor_tol)
-            if len(anchor_touches) < 2:
+            raw_touches = touches_on_line(strong_sh[i:], s, b, anchor_tol)
+            if not raw_touches or raw_touches[0][0] != xi:
                 continue
 
-            # Keep touches strictly monotonically spaced and descending overall
-            if anchor_touches[0][0] != xi:
+            anchor_touches = _select_independent_touches(raw_touches, s, b, closes, TL_MIN_ANCHOR_GAP_WEEKS)
+            if len(anchor_touches) < TL_MIN_TOUCHES:
                 continue
 
-            tl_slope, tl_int, tl_r2 = s, b, 1.0
-            if len(anchor_touches) >= 3:
-                rs, rb, rr2, _ = fit_line_through_pivots(anchor_touches)
-                r_norm = rs / avg_px
-                if rr2 >= TL_MIN_R2 and (TL_SLOPE_NORM_MIN <= r_norm <= TL_SLOPE_NORM_MAX):
-                    refit_touches = touches_on_line(strong_sh[i:], rs, rb, anchor_tol)
-                    if len(refit_touches) >= 3:
-                        tl_slope, tl_int, tl_r2 = rs, rb, rr2
-                        anchor_touches = refit_touches
+            rs, rb, rr2, _ = fit_line_through_pivots(anchor_touches)
+            r_norm = rs / avg_px
+            if rr2 < TL_MIN_R2 or not (TL_SLOPE_NORM_MIN <= r_norm <= TL_SLOPE_NORM_MAX):
+                continue
+
+            refit_raw = touches_on_line(strong_sh[i:], rs, rb, anchor_tol)
+            refit_touches = _select_independent_touches(refit_raw, rs, rb, closes, TL_MIN_ANCHOR_GAP_WEEKS)
+            if len(refit_touches) < TL_MIN_TOUCHES:
+                continue
+
+            tl_slope, tl_int, tl_r2 = rs, rb, rr2
+            anchor_touches = refit_touches
 
             first_x = anchor_touches[0][0]
             first_y = body_highs[first_x]
             last_touch_x = anchor_touches[-1][0]
-            if (last_touch_x - first_x) < TL_MIN_ANCHOR_GAP_WEEKS:
+            if (last_touch_x - first_x) < (TL_MIN_ANCHOR_GAP_WEEKS * 2):
                 continue
 
             # Candidate evaluation across (Breakout -> Retest -> Forming Watchlist)
@@ -245,10 +284,20 @@ def detect_trendline_breakout(
                         return False
                 return True
 
+            # Helper: validate touches cover >= 45% of line span (no long floating empty tail)
+            def _touches_well_distributed(end_x: int) -> bool:
+                line_span = end_x - first_x
+                touch_span = last_touch_x - first_x
+                if line_span < TL_MIN_SPAN_WEEKS or touch_span < int(line_span * TL_MIN_TOUCH_SPAN_RATIO):
+                    return False
+                if (end_x - last_touch_x) > max(22, int(line_span * 0.42)):
+                    return False
+                return True
+
             # A. Confirmed Breakout (strong green weekly candle in last 1-3 weeks)
             for b_offset in (1, 2, 3):
                 b_idx = n - b_offset
-                if b_idx <= last_touch_x or (b_idx - first_x) < TL_MIN_SPAN_WEEKS:
+                if b_idx <= last_touch_x or not _touches_well_distributed(b_idx):
                     continue
                 b_line = line_value(tl_slope, tl_int, b_idx)
                 if b_line <= 0 or first_y <= 0:
@@ -279,7 +328,7 @@ def detect_trendline_breakout(
                 # Subsequent weeks must hold above broken trendline (no failed breakout) and not chase > 18%
                 if any(closes[m] < line_value(tl_slope, tl_int, m) for m in range(b_idx, n)):
                     continue
-                if b_offset == 2 and cmp_price < opens[-1] and cmp_price < (b_open + b_close) / 2.0:
+                if b_offset >= 2 and cmp_price < opens[-1] and cmp_price < (b_open + b_close) / 2.0:
                     continue
                 if cmp_price > (b_line * (1.0 + TL_MAX_CHASE_PCT)):
                     diag_reasons.append(f"Price ₹{cmp_price:.2f} already extended > 18% above trendline breakout.")
@@ -303,7 +352,7 @@ def detect_trendline_breakout(
             if status is None and n > (TL_RETEST_LOOKBACK_MAX + 5):
                 for r_off in range(TL_RETEST_LOOKBACK_MIN, TL_RETEST_LOOKBACK_MAX + 1):
                     p_idx = n - 1 - r_off
-                    if p_idx <= last_touch_x or (p_idx - first_x) < TL_MIN_SPAN_WEEKS:
+                    if p_idx <= last_touch_x or not _touches_well_distributed(p_idx):
                         continue
                     p_line = line_value(tl_slope, tl_int, p_idx)
                     if p_line <= 0 or ((first_y - p_line) / first_y) < TL_MIN_DECLINE_PCT:
@@ -331,7 +380,7 @@ def detect_trendline_breakout(
                         for m in range(p_idx + 1, n)
                     )
                     held_all = all(
-                        closes[m] >= (line_value(tl_slope, tl_int, m) * 0.97)
+                        closes[m] >= (line_value(tl_slope, tl_int, m) * 0.992)
                         for m in range(p_idx + 1, n)
                     )
                     cur_green = cmp_price > opens[-1] and cmp_price >= tl_at_n
@@ -358,7 +407,7 @@ def detect_trendline_breakout(
                         break
 
             # C. Near Trendline Breakout (Forming Watchlist - reject failed breakouts)
-            if status is None and (n - 1 - first_x) >= TL_MIN_SPAN_WEEKS and (n - 1) > last_touch_x:
+            if status is None and (n - 1) > last_touch_x and _touches_well_distributed(n - 1):
                 if (
                     ((first_y - tl_at_n) / first_y) >= TL_MIN_DECLINE_PCT
                     and _bodies_contained_until(n)
@@ -385,8 +434,10 @@ def detect_trendline_breakout(
             vol_ratio = round(vols[v_ref_idx] / max(1.0, avg_ref_vol), 2)
 
             conf = 72
-            if len(anchor_touches) >= 3:
-                conf += 10
+            if len(anchor_touches) >= 4:
+                conf += 12
+            elif len(anchor_touches) >= 3:
+                conf += 7
             if span_weeks >= 30:
                 conf += 6
             if tl_r2 >= 0.80:
@@ -439,7 +490,7 @@ def detect_trendline_breakout(
 
             score = (
                 1 if is_confirmed else 0,
-                1 if len(anchor_touches) >= 3 else 0,
+                1 if len(anchor_touches) >= 4 else 0,
                 len(anchor_touches),
                 min(span_weeks, 120),
                 float(conf) - abs(dist_pct),
@@ -452,7 +503,7 @@ def detect_trendline_breakout(
         if not diag_reasons:
             diag_reasons.append(
                 f"No qualifying Weekly strong-body descending Trendline Breakout found "
-                f"(requires >= 2 descending strong-body weekly peaks spanning >= {TL_MIN_SPAN_WEEKS}W "
+                f"(requires >= {TL_MIN_TOUCHES}–4 descending strong-body weekly touches spanning >= {TL_MIN_SPAN_WEEKS}W "
                 f"with >= {TL_MIN_DECLINE_PCT * 100:.0f}% decline and body-contained ceiling)."
             )
         return None, diag_reasons

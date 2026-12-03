@@ -1974,6 +1974,73 @@ def test_failed_and_false_breakout_rejections():
     assert detect_high_52w("H52_FAIL", "Failed 52W Spike Ltd.", h52_fail, timeframe="daily") is None
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# 15. TRENDLINE BREAKOUT: 3–4 TOUCHES, FLOATING LINE & CRASH REJECTION TESTS
+# ═══════════════════════════════════════════════════════════════════════════
+def test_trendline_breakout_requires_3_to_4_touches():
+    """
+    Verifies Weekly Trendline Breakout strict touch & geometry rules:
+      - Rejects 2-touch lines (KIMS-style)
+      - Rejects clustered left touches leaving a long floating tail (BEL-style)
+      - Rejects lower bounce lines inside a steep macro crash (ITC-style)
+      - Detects clean 4-touch strong-body descending Weekly Trendline Breakout
+    """
+    w_start = dt.date(2024, 1, 5)
+    w_dates = [(w_start + dt.timedelta(days=7 * i)).isoformat() for i in range(92)]
+
+    def _tl4(idx: int) -> float:
+        return 420.0 - 1.3 * idx
+
+    def _build_weekly_with_touches(touch_indices: tuple, bo_idx: int, crash_prefix: bool = False) -> list:
+        c = []
+        for i in range(15):
+            if crash_prefix:
+                # Crash from 560 -> 405 before touch 15 (390)
+                px = 560.0 - i * 11.0
+                c.append(_generate_synthetic_candle(w_dates[i], px + 6.0, px + 8.0, px - 6.0, px, 500_000))
+            else:
+                px = 330.0 + i * 4.5
+                c.append(_generate_synthetic_candle(w_dates[i], px - 4.0, px + 3.0, px - 6.0, px, 450_000))
+
+        t_set = set(touch_indices)
+        for i in range(15, bo_idx):
+            if i in t_set:
+                b_hi = _tl4(i)
+                b_lo = b_hi - 14.0
+                c.append(_generate_synthetic_candle(w_dates[i], b_lo, b_hi + 2.5, b_lo - 2.0, b_hi, 520_000))
+            else:
+                # Dip smoothly well below trendline between touches (making distinct waves)
+                dist_touch = min(abs(i - t) for t in touch_indices)
+                drop = min(28.0, 7.0 + dist_touch * 2.4)
+                val = _tl4(i) - drop
+                c.append(_generate_synthetic_candle(w_dates[i], val - 3.0, val + 2.0, val - 5.0, val, 420_000))
+
+        bo_line = _tl4(bo_idx)
+        c.append(_generate_synthetic_candle(w_dates[bo_idx], bo_line - 6.0, bo_line + 14.0, bo_line - 7.0, bo_line + 11.0, 920_000))
+        return c
+
+    # 1. Only 2 touches (KIMS-style) -> MUST reject
+    two_touch = _build_weekly_with_touches((15, 45), bo_idx=70)
+    assert detect_trendline_breakout("TL_2TOUCH", "Two Touch Ltd.", two_touch, timeframe="weekly") is None
+
+    # 2. 3 clustered left touches followed by 41-week empty floating tail (BEL-style) -> MUST reject
+    clustered_left = _build_weekly_with_touches((15, 22, 29), bo_idx=72)
+    assert detect_trendline_breakout("TL_FLOAT", "Floating Tail Ltd.", clustered_left, timeframe="weekly") is None
+
+    # 3. Mid-crash lower bounce trendline starting >25% below macro high (ITC-style) -> MUST reject
+    mid_crash = _build_weekly_with_touches((15, 35, 55, 75), bo_idx=82, crash_prefix=True)
+    assert detect_trendline_breakout("TL_CRASH", "Crash Bounce Ltd.", mid_crash, timeframe="weekly") is None
+
+    # 4. Clean 4-touch well-distributed strong-body Weekly Trendline Breakout -> MUST pass
+    four_touch = _build_weekly_with_touches((15, 35, 55, 75), bo_idx=82, crash_prefix=False)
+    res_4 = detect_trendline_breakout("TL_4TOUCH", "Four Touch Ltd.", four_touch, timeframe="weekly")
+    assert res_4 is not None
+    assert res_4["status"] == "Trendline Breakout"
+    assert res_4["touches"] == 4
+    assert res_4["timeframe"] == "Weekly"
+
+
+
 
 
 
