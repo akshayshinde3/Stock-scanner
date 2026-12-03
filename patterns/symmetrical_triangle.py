@@ -1,12 +1,14 @@
 """
-patterns/symmetrical_triangle.py — Symmetrical Triangle Coil Breakout Detector
-=============================================================================
-Matches real-world Daily (20-90 bars) & Weekly (12-95 bars) Symmetrical Coils:
-  - Upper descending line: normalized slope <= -0.04%/bar, R² >= 0.50, >= 2 confirmed touches
-  - Lower ascending line: normalized slope >= +0.04%/bar, R² >= 0.50, >= 2 confirmed touches
-  - Volatility squeeze & coil volume dry-up measured prior to breakout buildup
+patterns/symmetrical_triangle.py — Body-Anchored Symmetrical Triangle Detector
+==============================================================================
+Matches clean Daily (20-90 bars) & Weekly (12-95 bars) Symmetrical Coils:
+  - Anchors swing highs & swing lows strictly on CANDLE BODIES (max(O,C) / min(O,C))
+    so trendlines are drawn from candle bodies rather than extreme wicks
+  - Upper descending body line: normalized slope <= -0.04%/bar, R² >= 0.50, >= 2 touches
+  - Lower ascending body line: normalized slope >= +0.04%/bar, R² >= 0.50, >= 2 touches
+  - Strictly excludes downtrend crashes and V-bottom rebounds
+  - Range contraction & coil volume dry-up measured prior to breakout
   - Apex convergence: breakout or BO Zone occurs between 40% and 95% of distance to apex
-  - Target = entry + triangle base height (minimum R:R 1:2.0, uninflated)
 """
 
 from typing import Optional, Dict, Any, List, Tuple
@@ -36,8 +38,6 @@ from patterns.config import (
 from patterns.geometry import (
     atr,
     confirmed_pivots,
-    fit_line_through_pivots,
-    touches_on_line,
     select_boundary_pivots,
     line_value,
     compute_tolerance,
@@ -50,11 +50,13 @@ def _has_bullish_trend_context(
     start_close: float,
     pat_len: int,
     is_weekly: bool,
+    coil_min_body_low: float,
+    cur_close: float,
 ) -> bool:
     """
-    Validates trend context for a bullish Symmetrical Triangle continuation setup:
-      - Follows a prior bullish swing/uptrend OR a sufficiently long stabilized base (>= 35 bars)
-      - Rejects counter-trend bear-flag coils formed immediately after a steep collapse (> 25% drop).
+    Validates bullish continuation context before the Symmetrical Triangle:
+      - Rejects downtrend crashes, falling-MA bear bounces, and V-bottom collapses
+      - Ensures price entered the coil from a prior bullish rally or stable higher base.
     """
     if global_start < 6:
         return pat_len >= 35
@@ -64,20 +66,25 @@ def _has_bullish_trend_context(
     pre_low = min(float(c[3]) for c in pre_slice)
     pre_high = max(float(c[2]) for c in pre_slice)
 
-    # Reject severe overhead crash structures even on wider windows, and steep crashes on short coils
-    if start_close > 0 and pre_high > (start_close * 1.38):
+    # Reject overhead crashes regardless of pat_len (prevents DMART/CGPOWER/UBL style bear bounces)
+    if start_close > 0 and pre_high > (start_close * 1.18):
         return False
-    if pat_len < 35 and start_close > 0 and pre_high > (start_close * 1.25):
+    if coil_min_body_low > 0 and pre_high > (coil_min_body_low * 1.24):
         return False
 
-    if pat_len >= 35:
-        return True
+    # Reject coils currently sitting deep in a declining 44-period moving average downtrend
+    if len(candles) >= 46:
+        all_closes = [float(c[4]) for c in candles]
+        ma44_now = sum(all_closes[-44:]) / 44.0
+        ma44_prev = sum(all_closes[-54:-10]) / 44.0 if len(all_closes) >= 54 else ma44_now
+        if ma44_now < (ma44_prev * 0.992) and cur_close < ma44_now:
+            return False
 
-    min_rally = 0.12 if is_weekly else 0.08
+    min_rally = 0.10 if is_weekly else 0.08
     if pre_low > 0 and (start_close - pre_low) / pre_low >= min_rally:
         return True
 
-    # Allow flat-to-rising multi-week pre-base if start_close holds upper half of prior range
+    # Allow flat-to-rising stabilized pre-base if price holds upper half of prior range
     mid_pre = (pre_high + pre_low) / 2.0
     return start_close >= mid_pre
 
@@ -91,17 +98,23 @@ def _validate_symmetrical_touches(
     res_intercept: float,
     sup_slope: float,
     sup_intercept: float,
+    window_body_highs: List[float],
+    window_body_lows: List[float],
+    window_highs: List[float],
+    window_lows: List[float],
     pat_len: int,
     tolerance: float,
     cur_atr: float,
     max_pivot_idx: Optional[int] = None,
 ) -> Tuple[bool, Optional[str]]:
     """
-    Validates symmetrical triangle swing-point structure and touch quality:
-      - Enforces successively lower highs on resistance and higher lows on support
-      - Prevents two-random-point illusions by requiring touch span, interleaving,
-        no intermediate extreme violations, and meaningful swing amplitude vs ATR.
+    Validates body-based symmetrical triangle swing structure and touch quality:
+      - Enforces >= 2 confirmed body touches on each boundary with meaningful span
+      - Enforces interleaved alternating oscillation (rejects V-bottom crash-and-bounce)
+      - Enforces lower-high bodies on resistance & higher-low bodies on support
+      - Ensures all candle bodies stay strictly bounded inside the trendlines.
     """
+    check_end = pat_len if max_pivot_idx is None else max_pivot_idx
     if max_pivot_idx is not None:
         r_touches = [p for p in res_touches if p[0] < max_pivot_idx]
         s_touches = [p for p in sup_touches if p[0] < max_pivot_idx]
@@ -114,43 +127,67 @@ def _validate_symmetrical_touches(
         sl_eval = sl_in_pat
 
     if len(r_touches) < 2 or len(s_touches) < 2:
-        return False, "Fewer than 2 confirmed touches on each trendline prior to breakout."
+        return False, "Fewer than 2 confirmed body touches on each trendline prior to breakout."
 
-    # Enforce meaningful span across the coil (avoid clustered two-point micro-fits)
     min_line_span = max(6, int(pat_len * 0.25))
     if (r_touches[-1][0] - r_touches[0][0]) < min_line_span:
         return False, "Resistance touches too tightly clustered across pattern width."
     if (s_touches[-1][0] - s_touches[0][0]) < min_line_span:
         return False, "Support touches too tightly clustered across pattern width."
 
-    # Require alternating / overlapping triangle structure (not disjoint halves)
     r_start, r_end = r_touches[0][0], r_touches[-1][0]
     s_start, s_end = s_touches[0][0], s_touches[-1][0]
     if r_end <= s_start or s_end <= r_start:
         return False, "Swing highs and swing lows do not overlap into a coherent triangle."
 
-    # Enforce lower highs on resistance and higher lows on support
+    # Enforce alternating oscillation (at least 1 touch interleaved between the other boundary's first & last touch)
+    has_mid_s = any(r_start < sx < r_end for sx, _ in s_touches)
+    has_mid_r = any(s_start < rx < s_end for rx, _ in r_touches)
+    if not (has_mid_s or has_mid_r):
+        return False, "Touches do not alternate inside a converging triangle."
+
+    # Enforce lower highs on resistance body line and higher lows on support body line
     if r_touches[-1][1] >= r_touches[0][1]:
-        return False, "Upper resistance touches do not form lower highs."
+        return False, "Upper resistance body touches do not form lower highs."
     if s_touches[-1][1] <= s_touches[0][1]:
-        return False, "Lower support touches do not form higher lows."
+        return False, "Lower support body touches do not form higher lows."
 
     step_tol = tolerance * 0.85
     for idx_k in range(1, len(r_touches)):
         if r_touches[idx_k][1] > r_touches[idx_k - 1][1] + step_tol:
-            return False, "Upper trendline contains a higher-high violation."
+            return False, "Upper trendline contains a higher-high body violation."
     for idx_k in range(1, len(s_touches)):
         if s_touches[idx_k][1] < s_touches[idx_k - 1][1] - step_tol:
-            return False, "Lower trendline contains a lower-low violation."
+            return False, "Lower trendline contains a lower-low body violation."
 
-    # Ensure intermediate confirmed pivots remain bounded inside the triangle boundaries
-    bound_tol = tolerance * 1.60
+    # Body containment across the coil (rejects lines cutting straight through candle bodies)
+    body_tol = tolerance * 0.85
+    for k in range(r_start, check_end):
+        u_k = line_value(res_slope, res_intercept, k)
+        if window_body_highs[k] > (u_k + body_tol):
+            return False, "Candle bodies break above the upper body trendline inside the coil."
+    for k in range(s_start, check_end):
+        l_k = line_value(sup_slope, sup_intercept, k)
+        if window_body_lows[k] < (l_k - body_tol):
+            return False, "Candle bodies break below the lower body trendline inside the coil."
+
+    # Reject extreme interior wick spikes far outside the triangle
+    spike_tol = tolerance * 2.80
+    for k in range(r_start, check_end):
+        if window_highs[k] > (line_value(res_slope, res_intercept, k) + spike_tol):
+            return False, "Extreme rogue upper wick spikes outside upper trendline."
+    for k in range(s_start, check_end):
+        if window_lows[k] < (line_value(sup_slope, sup_intercept, k) - spike_tol):
+            return False, "Extreme rogue lower wick drops outside lower trendline."
+
+    # Interior confirmed body pivots must remain bounded
+    bound_tol = tolerance * 1.40
     for idx, px in sh_eval:
         if px > line_value(res_slope, res_intercept, idx) + bound_tol:
-            return False, "Interior swing high breaks above upper resistance trendline."
+            return False, "Interior swing high body breaks above upper resistance trendline."
     for idx, px in sl_eval:
         if px < line_value(sup_slope, sup_intercept, idx) - bound_tol:
-            return False, "Interior swing low breaks below lower support trendline."
+            return False, "Interior swing low body breaks below lower support trendline."
 
     # Reject insignificant flat noise relative to ATR
     min_swing_amp = max(0.01, 0.50 * cur_atr)
@@ -170,8 +207,8 @@ def detect_symmetrical_triangle(
     collect_diagnostics: bool = False,
 ) -> Any:
     """
-    Detects a Symmetrical Triangle (Coil) matching descending lower highs and ascending higher lows.
-    If collect_diagnostics is True, returns (setup, reject_reasons).
+    Detects a body-anchored Symmetrical Triangle (Coil) matching descending lower-high
+    bodies and ascending higher-low bodies.
     """
     is_weekly = (timeframe.lower() == "weekly")
     min_bars = SYM_MIN_WEEKLY_BARS if is_weekly else SYM_MIN_DAILY_BARS
@@ -192,27 +229,33 @@ def detect_symmetrical_triangle(
 
     eval_slice_len = min(total_candles, max_bars + 10)
     eval_candles = candles[-eval_slice_len:]
+    eval_opens = [float(c[1]) for c in eval_candles]
     eval_highs = [float(c[2]) for c in eval_candles]
     eval_lows = [float(c[3]) for c in eval_candles]
     eval_closes = [float(c[4]) for c in eval_candles]
     eval_volumes = [float(c[5]) for c in eval_candles]
 
-    # Pre-filter: symmetrical coils slope downward from left peak, so allow up to 35% below peak
-    recent_high = max(eval_highs[-min(len(eval_highs), max_bars):])
-    if recent_high > 0 and (recent_high - cmp_price) / recent_high > 0.35:
+    # Body highs and body lows (trendlines are anchored strictly on candle bodies, NOT wicks)
+    eval_body_highs = [max(o, c) for o, c in zip(eval_opens, eval_closes)]
+    eval_body_lows = [min(o, c) for o, c in zip(eval_opens, eval_closes)]
+
+    # Pre-filter: exclude deep downtrend stocks (> 22% below recent peak)
+    recent_high = max(eval_body_highs[-min(len(eval_body_highs), max_bars):])
+    if recent_high > 0 and (recent_high - cmp_price) / recent_high > 0.22:
         if collect_diagnostics:
             diag_reasons.append(
-                f"Price is {((recent_high - cmp_price) / recent_high) * 100:.1f}% below pattern high (> 35%)."
+                f"Price is {((recent_high - cmp_price) / recent_high) * 100:.1f}% below recent body high (> 22%)."
             )
             return None, diag_reasons
         return None
 
+    # Confirmed pivots on CANDLE BODIES
     all_sh, all_sl = confirmed_pivots(
-        eval_highs, eval_lows, window=pivot_window, min_separation=3
+        eval_body_highs, eval_body_lows, window=pivot_window, min_separation=3
     )
 
     if len(all_sh) < 2 or len(all_sl) < 2:
-        reason = f"Not enough confirmed swing pivots: found {len(all_sh)} highs, {len(all_sl)} lows (minimum 2 each required)."
+        reason = f"Not enough confirmed body swing pivots: found {len(all_sh)} highs, {len(all_sl)} lows (minimum 2 each required)."
         if collect_diagnostics:
             return None, [reason]
         return None
@@ -225,7 +268,7 @@ def detect_symmetrical_triangle(
             candidate_starts.append(p_idx)
 
     if not candidate_starts:
-        reason = f"No confirmed swing pivots located within consolidation lookback range ({min_bars}–{max_bars} bars)."
+        reason = f"No confirmed body pivots located within consolidation lookback range ({min_bars}–{max_bars} bars)."
         if collect_diagnostics:
             return None, [reason]
         return None
@@ -238,29 +281,32 @@ def detect_symmetrical_triangle(
         if pat_len < min_bars or pat_len > max_bars:
             continue
 
-        window_opens = [float(c[1]) for c in eval_candles[start_idx:]]
+        window_opens = eval_opens[start_idx:]
         window_highs = eval_highs[start_idx:]
         window_lows = eval_lows[start_idx:]
         window_closes = eval_closes[start_idx:]
         window_volumes = eval_volumes[start_idx:]
+        window_body_highs = eval_body_highs[start_idx:]
+        window_body_lows = eval_body_lows[start_idx:]
 
-        # Bullish trend continuation context (Video: trade symmetrical triangles with bullish trend, not bear collapses)
         global_start = total_candles - eval_slice_len + start_idx
-        if not _has_bullish_trend_context(candles, global_start, window_closes[0], pat_len, is_weekly):
+        coil_min_body_low = min(window_body_lows)
+        if not _has_bullish_trend_context(
+            candles, global_start, window_closes[0], pat_len, is_weekly, coil_min_body_low, cmp_price
+        ):
             if collect_diagnostics:
-                diag_reasons.append("Prior trend check failed: No bullish trend or stabilized base before coil (bearish continuation avoided).")
+                diag_reasons.append("Prior trend check failed: Downtrend, falling 44 MA, or overhead crash rejected.")
             continue
 
-        # Preserve pivot at start_idx itself (offset 0) instead of slicing it away
         sh_in_pat = [(idx - start_idx, px) for idx, px in all_sh if idx >= start_idx]
         sl_in_pat = [(idx - start_idx, px) for idx, px in all_sl if idx >= start_idx]
 
         if len(sh_in_pat) < 2 or len(sl_in_pat) < 2:
             if collect_diagnostics:
-                diag_reasons.append(f"Insufficient pivots in consolidation window: {len(sh_in_pat)} highs, {len(sl_in_pat)} lows.")
+                diag_reasons.append(f"Insufficient body pivots in consolidation window: {len(sh_in_pat)} highs, {len(sl_in_pat)} lows.")
             continue
 
-        # 1. Range contraction & coil volume dry-up (early coil half vs late pre-breakout third)
+        # 1. Range contraction & coil volume dry-up
         coil_len = max(9, pat_len - 2)
         half_len = max(3, coil_len // 2)
         third_len = coil_len // 3
@@ -271,8 +317,8 @@ def detect_symmetrical_triangle(
             if avg_range_first <= 0 or (avg_range_last / avg_range_first) > SYM_RANGE_CONTRACTION_MAX:
                 if collect_diagnostics:
                     diag_reasons.append(
-                        f"Range contraction failed: late coil range (₹{avg_range_last:.2f}) is "
-                        f"{(avg_range_last / avg_range_first) * 100:.1f}% of early coil (must be <= {SYM_RANGE_CONTRACTION_MAX * 100:.0f}%)."
+                        f"Range contraction failed: late coil range is "
+                        f"{(avg_range_last / max(1e-9, avg_range_first)) * 100:.1f}% of early coil (must be <= {SYM_RANGE_CONTRACTION_MAX * 100:.0f}%)."
                     )
                 continue
 
@@ -289,11 +335,11 @@ def detect_symmetrical_triangle(
         avg_price = sum(window_closes) / pat_len
         min_line_span = max(6, int(pat_len * 0.25))
 
-        # 2. Upper descending line via outer boundary selection (ignores minor internal swings)
+        # 2. Upper descending body line via outer boundary selection on body highs
         res_sh = sh_in_pat
         res_slope, res_intercept, res_r2, _, res_touches = select_boundary_pivots(
             res_sh,
-            window_closes,
+            window_body_highs,
             tolerance,
             line_type="upper",
             min_span=min_line_span,
@@ -302,14 +348,13 @@ def detect_symmetrical_triangle(
         )
         norm_res_slope = res_slope / avg_price
 
-        # In mature breakout-retest setups, exclude a trailing post-breakout peak above descending resistance
         tail_cut = pat_len - SYM_RETEST_LOOKBACK_MAX - 1
         if pat_len >= (SYM_RETEST_LOOKBACK_MAX + 3) and len(sh_in_pat) >= 3 and sh_in_pat[-1][0] >= tail_cut:
             pre_sh = [p for p in sh_in_pat if p[0] < tail_cut]
             if len(pre_sh) >= 2:
                 p_slope, p_int, p_r2, _, p_touches = select_boundary_pivots(
                     pre_sh,
-                    window_closes,
+                    window_body_highs,
                     tolerance,
                     line_type="upper",
                     min_span=min_line_span,
@@ -330,24 +375,24 @@ def detect_symmetrical_triangle(
         if norm_res_slope > SYM_RES_MAX_SLOPE_NORM:
             if collect_diagnostics:
                 diag_reasons.append(
-                    f"Upper line not descending: slope is {norm_res_slope * 100:+.3f}% per bar (must be <= {SYM_RES_MAX_SLOPE_NORM * 100:.2f}%; excludes rising wedges/flat resistance)."
+                    f"Upper body line not descending: slope is {norm_res_slope * 100:+.3f}% per bar."
                 )
             continue
 
         if res_r2 < SYM_MIN_R2:
             if collect_diagnostics:
-                diag_reasons.append(f"Upper line fit quality R² = {res_r2:.2f} (below required {SYM_MIN_R2:.2f}).")
+                diag_reasons.append(f"Upper body line fit quality R² = {res_r2:.2f} (below required {SYM_MIN_R2:.2f}).")
             continue
 
         if len(res_touches) < 2:
             if collect_diagnostics:
-                diag_reasons.append(f"Upper descending line touches: {len(res_touches)} (minimum 2 required).")
+                diag_reasons.append(f"Upper descending body line touches: {len(res_touches)} (minimum 2 required).")
             continue
 
-        # 3. Lower ascending line via outer boundary selection (no close breakdown below rising support)
+        # 3. Lower ascending body line via outer boundary selection on body lows
         sup_slope, sup_intercept, sup_r2, sup_valid, sup_touches = select_boundary_pivots(
             sl_in_pat,
-            window_closes,
+            window_body_lows,
             tolerance,
             line_type="lower",
             min_span=min_line_span,
@@ -358,26 +403,25 @@ def detect_symmetrical_triangle(
         if norm_sup_slope < SYM_SUP_MIN_SLOPE_NORM:
             if collect_diagnostics:
                 diag_reasons.append(
-                    f"Lower line not ascending: slope is {norm_sup_slope * 100:+.3f}% per bar (must be >= +{SYM_SUP_MIN_SLOPE_NORM * 100:.2f}%; excludes falling wedges/flat support)."
+                    f"Lower body line not ascending: slope is {norm_sup_slope * 100:+.3f}% per bar."
                 )
             continue
 
         if sup_r2 < SYM_MIN_R2:
             if collect_diagnostics:
-                diag_reasons.append(f"Lower line fit quality R² = {sup_r2:.2f} (below required {SYM_MIN_R2:.2f}).")
+                diag_reasons.append(f"Lower body line fit quality R² = {sup_r2:.2f} (below required {SYM_MIN_R2:.2f}).")
             continue
 
         if not sup_valid:
             if collect_diagnostics:
-                diag_reasons.append("Invalidated pattern: Price closed below lower ascending support trendline.")
+                diag_reasons.append("Invalidated pattern: Candle body closed below lower ascending support trendline.")
             continue
 
         if len(sup_touches) < 2:
             if collect_diagnostics:
-                diag_reasons.append(f"Lower ascending line touches: {len(sup_touches)} (minimum 2 required).")
+                diag_reasons.append(f"Lower ascending body line touches: {len(sup_touches)} (minimum 2 required).")
             continue
 
-        # Validate touch quality, lower-high/higher-low progression, and interior containment
         touches_ok, touch_err = _validate_symmetrical_touches(
             res_sh,
             sl_in_pat,
@@ -387,6 +431,10 @@ def detect_symmetrical_triangle(
             res_intercept,
             sup_slope,
             sup_intercept,
+            window_body_highs,
+            window_body_lows,
+            window_highs,
+            window_lows,
             pat_len,
             tolerance,
             cur_atr,
@@ -396,18 +444,18 @@ def detect_symmetrical_triangle(
                 diag_reasons.append(touch_err)
             continue
 
-        # 4. Base height at triangle start (evaluated from earliest actual pivot x=min_p_x)
-        earliest_px = min(res_sh[0][0], sl_in_pat[0][0])
+        # 4. Base height at triangle start
+        earliest_px = min(res_touches[0][0], sup_touches[0][0])
         y_res_start = line_value(res_slope, res_intercept, earliest_px)
         y_sup_start = line_value(sup_slope, sup_intercept, earliest_px)
         base_height = y_res_start - y_sup_start
 
-        if base_height <= 0 or (base_height / avg_price) < SYM_MIN_BASE_HEIGHT_PCT or (base_height / avg_price) > 0.35:
+        if base_height <= 0 or (base_height / avg_price) < SYM_MIN_BASE_HEIGHT_PCT or (base_height / avg_price) > 0.28:
             if collect_diagnostics:
-                diag_reasons.append(f"Base height is {(base_height / avg_price) * 100:.1f}% of price (must stay between 4.0% and 35.0%).")
+                diag_reasons.append(f"Base height is {(base_height / avg_price) * 100:.1f}% of price (must stay between 4.0% and 28.0%).")
             continue
 
-        # 5. Apex calculation & Symmetrical Alignment (Video: apex aligns toward midpoint, not rising/falling wedge)
+        # 5. Apex calculation & Symmetrical Alignment
         slope_diff = res_slope - sup_slope
         if abs(slope_diff) < 1e-9 or res_slope >= 0 or sup_slope <= 0:
             continue
@@ -423,7 +471,7 @@ def detect_symmetrical_triangle(
         if not (0.14 <= apex_vertical_ratio <= 0.86):
             if collect_diagnostics:
                 diag_reasons.append(
-                    f"Asymmetric / wedge-like apex alignment ({apex_vertical_ratio * 100:.0f}% of base height; symmetrical apex must align near midpoint)."
+                    f"Asymmetric / wedge-like apex alignment ({apex_vertical_ratio * 100:.0f}% of base height)."
                 )
             continue
 
@@ -446,7 +494,6 @@ def detect_symmetrical_triangle(
                 diag_reasons.append("Insufficient trendline convergence toward apex.")
             continue
 
-        # Support break invalidation: current close below lower ascending support invalidates bullish pattern
         if cur_close < lower_now:
             if collect_diagnostics:
                 diag_reasons.append(
@@ -474,22 +521,19 @@ def detect_symmetrical_triangle(
             b_start = max(0, b_idx - 20)
             b_v20 = sum(window_volumes[b_start:b_idx]) / max(1, b_idx - b_start)
 
-            # Require completed bullish candlestick closing above upper resistance with volume confirmation
             if b_close > b_open and b_close > (b_upper * (1.0 + SYM_BREAKOUT_PRICE_BUFFER)):
                 if b_vol >= (SYM_BREAKOUT_VOL_MULT * b_v20) and cur_close <= (b_upper * (1.0 + SYM_MAX_CHASE_PCT)):
-                    # If breakout occurred on prior bar (b_offset == 2), confirm price still holds above resistance
                     if b_offset == 2 and cur_close < upper_now:
                         continue
-                    # Ensure pivots forming the triangle existed strictly before breakout bar (no look-ahead)
                     pre_ok, _ = _validate_symmetrical_touches(
                         res_sh, sl_in_pat, res_touches, sup_touches,
                         res_slope, res_intercept, sup_slope, sup_intercept,
+                        window_body_highs, window_body_lows, window_highs, window_lows,
                         pat_len, tolerance, cur_atr, max_pivot_idx=b_idx,
                     )
                     if not pre_ok:
                         continue
-                    # Check no earlier candle violated the upper descending line before breakout bar
-                    if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(b_idx)):
+                    if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(res_touches[0][0], b_idx)):
                         continue
                     apex_progress = b_idx / x_apex
                     if SYM_APEX_PROGRESS_MIN <= apex_progress <= SYM_APEX_PROGRESS_MAX:
@@ -500,12 +544,8 @@ def detect_symmetrical_triangle(
                         breakout_date = pattern_window[b_idx][0]
                         breakout_bar_idx = b_idx
                         break
-                    elif collect_diagnostics:
-                        diag_reasons.append(
-                            f"Apex progress {apex_progress * 100:.1f}% outside {SYM_APEX_PROGRESS_MIN * 100:.0f}%–{SYM_APEX_PROGRESS_MAX * 100:.0f}%."
-                        )
 
-        # Check Bullish Breakout Retest Entry (requires confirmed volume breakout + support hold + bullish reaction)
+        # Check Bullish Breakout Retest Entry
         if not status and pat_len >= (SYM_RETEST_LOOKBACK_MAX + 3):
             for r_offset in range(SYM_RETEST_LOOKBACK_MIN, min(pat_len - 3, SYM_RETEST_LOOKBACK_MAX) + 1):
                 prior_idx = pat_len - 1 - r_offset
@@ -524,20 +564,19 @@ def detect_symmetrical_triangle(
                     pre_ok, _ = _validate_symmetrical_touches(
                         res_sh, sl_in_pat, res_touches, sup_touches,
                         res_slope, res_intercept, sup_slope, sup_intercept,
+                        window_body_highs, window_body_lows, window_highs, window_lows,
                         pat_len, tolerance, cur_atr, max_pivot_idx=prior_idx,
                     )
                     if not pre_ok:
                         continue
-                    if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(prior_idx)):
+                    if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(res_touches[0][0], prior_idx)):
                         continue
                     apex_progress = prior_idx / x_apex
                     if SYM_APEX_PROGRESS_MIN <= apex_progress <= SYM_APEX_PROGRESS_MAX:
                         retest_low = min(window_lows[prior_idx + 1 :])
-                        # Former descending resistance must act as support (did not plunge deep inside triangle)
                         touched_res = retest_low <= (p_upper + tolerance)
                         held_res = retest_low >= (min(upper_now, p_upper) - tolerance)
                         if touched_res and held_res and cur_close >= upper_now and cur_close <= (p_upper * (1.0 + SYM_MAX_CHASE_PCT)):
-                            # Require bullish rejection or continuation on current completed candle (a retest alone is not a BUY)
                             cur_rng = cur_high - cur_low
                             cur_lower_wick = min(cur_open, cur_close) - cur_low
                             bullish_react = (cur_close > cur_open) or (cur_rng > 0 and (cur_lower_wick / cur_rng) >= 0.35 and cur_close >= upper_now)
@@ -551,11 +590,11 @@ def detect_symmetrical_triangle(
                                 stop_loss = round(retest_low - (SYM_STOP_ATR_MULT * cur_atr), 2)
                                 break
 
-        # Check Forming (Bullish Breakout Watch near apex — NOT a BUY signal)
+        # Check Forming (Bullish Breakout Watch near apex)
         if not status:
-            if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(pat_len)):
+            if any(window_closes[k] > line_value(res_slope, res_intercept, k) + tolerance for k in range(res_touches[0][0], pat_len)):
                 if collect_diagnostics:
-                    diag_reasons.append("Upper descending line violated prior to forming zone.")
+                    diag_reasons.append("Upper descending body line violated prior to forming zone.")
                 continue
             if (upper_now * (1.0 - SYM_FORMING_BAND_PCT)) <= cur_close < (upper_now * (1.0 + SYM_BREAKOUT_PRICE_BUFFER)):
                 current_progress = (pat_len - 1) / x_apex
@@ -570,12 +609,11 @@ def detect_symmetrical_triangle(
             if collect_diagnostics:
                 dist_to_upper = ((upper_now - cur_close) / upper_now) * 100
                 diag_reasons.append(
-                    f"Price ₹{cur_close:.2f} is {dist_to_upper:.1f}% below upper line ₹{upper_now:.2f} "
-                    f"(must be within {SYM_FORMING_BAND_PCT * 100:.1f}% for BO Zone or breakout with volume)."
+                    f"Price ₹{cur_close:.2f} is {dist_to_upper:.1f}% below upper body line ₹{upper_now:.2f}."
                 )
             continue
 
-        # 7. Stop Loss
+        # 7. Stop Loss & Target (kept for backend API/test compatibility; not shown in UI)
         b_idx_eval = breakout_bar_idx if breakout_bar_idx is not None else (pat_len - 1)
         lower_line_at_breakout = line_value(sup_slope, sup_intercept, b_idx_eval)
         last_sl_price = sl_in_pat[-1][1]
@@ -588,7 +626,6 @@ def detect_symmetrical_triangle(
                 raw_stop = breakout_low - (SYM_STOP_ATR_MULT * cur_atr)
             stop_loss = round(raw_stop, 2)
 
-        # 8. Target & R:R
         target = round(entry_price + base_height, 2)
         risk = entry_price - stop_loss
         if risk <= 0:
@@ -597,7 +634,7 @@ def detect_symmetrical_triangle(
         rr = round((target - entry_price) / risk, 2)
         if rr < SYM_MIN_RR:
             if collect_diagnostics:
-                diag_reasons.append(f"Risk:Reward ratio 1:{rr:.2f} below strict 1:{SYM_MIN_RR} minimum threshold.")
+                diag_reasons.append(f"Risk:Reward ratio 1:{rr:.2f} below 1:{SYM_MIN_RR} threshold.")
             continue
 
         conf_score = 72
@@ -611,6 +648,7 @@ def detect_symmetrical_triangle(
             conf_score += 4
         conf_score = min(98, conf_score)
 
+        # Draw trendlines strictly from body touches (u_start_x / l_start_x) to end of coil
         dates_in_pattern = [c[0] for c in pattern_window]
         u_start_x = res_touches[0][0]
         l_start_x = sup_touches[0][0]
@@ -632,6 +670,7 @@ def detect_symmetrical_triangle(
         ]
 
         abs_dist = abs(round(((cur_close - upper_now) / upper_now) * 100, 2))
+        effective_bars = (pat_len - 1) - min(u_start_x, l_start_x) + 1
 
         setup = {
             "symbol": symbol,
@@ -666,9 +705,9 @@ def detect_symmetrical_triangle(
             "lower_touches": lower_touch_points,
             "upper_line_points": upper_line_points,
             "lower_line_points": lower_line_points,
-            "pattern_start_date": dates_in_pattern[0],
+            "pattern_start_date": dates_in_pattern[min(u_start_x, l_start_x)],
             "pattern_end_date": dates_in_pattern[-1],
-            "pattern_bars": pat_len,
+            "pattern_bars": effective_bars,
             "reject_reasons": [],
         }
 
@@ -699,8 +738,9 @@ def get_symmetrical_triangle_debug(
 
     if not unique_reasons:
         unique_reasons = [
-            f"No qualifying Symmetrical Triangle found (opposite slopes with R² >= {SYM_MIN_R2}, "
-            f"contraction <= {SYM_RANGE_CONTRACTION_MAX * 100:.0f}%, apex progress {SYM_APEX_PROGRESS_MIN * 100:.0f}–{SYM_APEX_PROGRESS_MAX * 100:.0f}%, R:R >= {SYM_MIN_RR})."
+            f"No qualifying body-anchored Symmetrical Triangle found (requires bullish context, descending body highs, "
+            f"ascending body lows with R² >= {SYM_MIN_R2}, contraction <= {SYM_RANGE_CONTRACTION_MAX * 100:.0f}%, "
+            f"apex progress {SYM_APEX_PROGRESS_MIN * 100:.0f}–{SYM_APEX_PROGRESS_MAX * 100:.0f}%)."
         ]
 
     return {"qualified": False, "setup": None, "reject_reasons": unique_reasons}

@@ -3,7 +3,9 @@ patterns/pole_and_flag.py — High-Performance Bull Pole & Flag Scanner
 ====================================================================
 Ultra-optimized implementation:
   - Ensures pole represents true upside momentum near 50-bar highs (rejects dead-cat bounces)
-  - Fits parallel flag channel strictly over pre-breakout consolidation bars (fit_len >= 5 Daily, >= 3 Weekly)
+  - Fits parallel flag channel strictly across STRONG CANDLE BODIES (max(O,C) / min(O,C)),
+    ignoring extreme upper/lower wicks so trendlines hug real candle bodies cleanly
+  - Fits strictly over pre-breakout consolidation bars (fit_len >= 5 Daily, >= 3 Weekly)
   - Rejects diverging/megaphone channels and floating trendlines
   - Requires breakout volume confirmation on both Confirmed Breakout and Retest Entry
   - Ensures Retest Entry is currently near the breakout level (not stale 5+ bars after peak)
@@ -42,11 +44,120 @@ from patterns.geometry import (
     atr,
     confirmed_pivots,
     fit_line_through_pivots,
+    touches_on_line,
     compute_tolerance,
 )
 
 
+def _select_strong_body_flag_line(
+    c_body_vals: List[float],
+    c_body_sizes: List[float],
+    c_ranges: List[float],
+    is_strong: List[bool],
+    confirmed_list: List[Tuple[int, float]],
+    fit_len: int,
+    avg_flag_price: float,
+    tolerance: float,
+    line_type: str,  # "upper" or "lower"
+) -> Optional[Tuple[float, float, float]]:
+    """
+    Fits an upper or lower flag boundary line strictly from STRONG CANDLE BODIES
+    (never wicks), selecting the outer body envelope so normal wicks may protrude
+    while real candle bodies stay tightly aligned along the channel boundary.
+    """
+    body_tol = max(tolerance * 0.85, avg_flag_price * 0.004)
+    min_span = max(2, fit_len // 3)
+
+    # Prefer strong-body confirmed pivots first, then all confirmed body pivots
+    strong_pivs = [p for p in confirmed_list if is_strong[p[0]]]
+    cand_indices = sorted({
+        idx for idx in range(fit_len)
+        if is_strong[idx] or any(p[0] == idx for p in confirmed_list)
+    })
+    if len(cand_indices) < 2:
+        cand_indices = list(range(fit_len))
+
+    # Build candidate pivot list: combine confirmed body pivots with strong-body half-extrema
+    best_score = (-1, -1, -1.0)
+    best_line: Optional[Tuple[float, float, float]] = None
+
+    for i_idx in range(len(cand_indices) - 1):
+        i = cand_indices[i_idx]
+        yi = c_body_vals[i]
+        for j_idx in range(i_idx + 1, len(cand_indices)):
+            j = cand_indices[j_idx]
+            dx = j - i
+            if dx < min_span:
+                continue
+            yj = c_body_vals[j]
+            s = (yj - yi) / dx
+            b = yi - s * i
+
+            norm_s = s / avg_flag_price
+            if not (FLAG_SLOPE_NORM_MIN <= norm_s <= FLAG_SLOPE_NORM_MAX):
+                continue
+
+            # All candle bodies across the flag must stay bounded by this body line
+            if line_type == "upper":
+                if any(c_body_vals[k] > (s * k + b + body_tol) for k in range(fit_len)):
+                    continue
+            else:
+                if any(c_body_vals[k] < (s * k + b - body_tol) for k in range(fit_len)):
+                    continue
+
+            all_pts = [(k, c_body_vals[k]) for k in range(fit_len)]
+            touches = touches_on_line(all_pts, s, b, body_tol)
+            if len(touches) < 2:
+                continue
+
+            strong_touch_cnt = sum(1 for k, _ in touches if is_strong[k])
+            # Refit gently if >= 3 touches exist while maintaining body containment
+            r_s, r_b, r_r2, _ = fit_line_through_pivots(touches)
+            norm_rs = r_s / avg_flag_price
+            if (FLAG_SLOPE_NORM_MIN <= norm_rs <= FLAG_SLOPE_NORM_MAX):
+                refit_ok = (
+                    not any(c_body_vals[k] > (r_s * k + r_b + body_tol) for k in range(fit_len))
+                    if line_type == "upper"
+                    else not any(c_body_vals[k] < (r_s * k + r_b - body_tol) for k in range(fit_len))
+                )
+                if refit_ok:
+                    s, b = r_s, r_b
+                    r2 = r_r2
+                else:
+                    r2 = 1.0 if len(touches) == 2 else r_r2
+            else:
+                r2 = 1.0
+
+            span = touches[-1][0] - touches[0][0]
+            both_strong = 1 if (is_strong[i] and is_strong[j]) else 0
+            # Prioritize lines anchored on strong bodies, more strong-body touches, wide span, high R²
+            score = (both_strong, strong_touch_cnt, len(touches), span, r2)
+            if score > best_score:
+                best_score = score
+                best_line = (s, b, r2)
+
+    if best_line is not None:
+        return best_line
+
+    # Fallback: half-split selecting strong-body extrema first, then any body extrema
+    half = max(1, fit_len // 2)
+    left_pool = [k for k in range(half) if is_strong[k]] or list(range(half))
+    right_pool = [k for k in range(half, fit_len) if is_strong[k]] or list(range(half, fit_len))
+    if line_type == "upper":
+        i1 = max(left_pool, key=c_body_vals.__getitem__)
+        i2 = max(right_pool, key=c_body_vals.__getitem__)
+    else:
+        i1 = min(left_pool, key=c_body_vals.__getitem__)
+        i2 = min(right_pool, key=c_body_vals.__getitem__)
+    if (i2 - i1) < 2:
+        return None
+    pts = [(i1, c_body_vals[i1]), (i2, c_body_vals[i2])]
+    s, b, r2, _ = fit_line_through_pivots(pts)
+    return s, b, r2
+
+
 def _fit_flag_channel(
+    f_opens: List[float],
     f_highs: List[float],
     f_lows: List[float],
     f_closes: List[float],
@@ -58,50 +169,57 @@ def _fit_flag_channel(
     tolerance: float,
 ) -> Optional[Tuple[float, float, float, float, float, float, float]]:
     """
-    Fits parallel flag channel lines over [0 : fit_len] (pre-breakout consolidation bars),
-    validating parallel bounds, non-divergence, channel tightness, and volume dry-up.
+    Fits parallel flag channel lines over [0 : fit_len] strictly from STRONG CANDLE BODIES
+    (never wicks), validating parallel bounds, non-divergence, channel tightness, and volume dry-up.
     """
     if fit_len < min_fit_len:
         return None
 
+    c_opens = f_opens[:fit_len]
     c_highs = f_highs[:fit_len]
     c_lows = f_lows[:fit_len]
     c_closes = f_closes[:fit_len]
     c_vols = f_vols[:fit_len]
 
+    c_body_highs = [max(o, c) for o, c in zip(c_opens, c_closes)]
+    c_body_lows = [min(o, c) for o, c in zip(c_opens, c_closes)]
+    c_body_sizes = [abs(c - o) for o, c in zip(c_opens, c_closes)]
+    c_ranges = [max(1e-9, h - l) for h, l in zip(c_highs, c_lows)]
+
     avg_flag_vol = sum(c_vols) / fit_len
     if avg_pole_vol > 0 and avg_flag_vol >= (FLAG_VOL_CONTRACTION_MAX * avg_pole_vol):
         return None
 
-    # Flag consolidation range should be tight relative to pole impulse height and price
-    if pole_height > 0 and (max(c_highs) - min(c_lows)) > (0.50 * pole_height):
+    # Flag body consolidation range should remain tight relative to pole impulse height
+    if pole_height > 0 and (max(c_body_highs) - min(c_body_lows)) > (0.50 * pole_height):
         return None
-
-    f_pivot_w = 1 if fit_len < 8 else 2
-    sh_flag, sl_flag = confirmed_pivots(c_highs, c_lows, window=f_pivot_w, min_separation=2)
-
-    if len(sh_flag) < 2:
-        half = max(1, fit_len // 2)
-        i1 = max(range(half), key=c_highs.__getitem__)
-        i2 = half + max(range(fit_len - half), key=lambda k: c_highs[half + k])
-        if (i2 - i1) < 2:
-            return None
-        sh_flag = [(i1, c_highs[i1]), (i2, c_highs[i2])]
-
-    if len(sl_flag) < 2:
-        half = max(1, fit_len // 2)
-        i1 = min(range(half), key=c_lows.__getitem__)
-        i2 = half + min(range(fit_len - half), key=lambda k: c_lows[half + k])
-        if (i2 - i1) < 2:
-            return None
-        sl_flag = [(i1, c_lows[i1]), (i2, c_lows[i2])]
 
     avg_flag_price = sum(c_closes) / fit_len
     if avg_flag_price <= 0:
         return None
 
-    upper_slope, upper_intercept, upper_r2, _ = fit_line_through_pivots(sh_flag)
-    lower_slope, lower_intercept, lower_r2, _ = fit_line_through_pivots(sl_flag)
+    avg_body = sum(c_body_sizes) / fit_len
+    is_strong = [
+        (c_body_sizes[k] / c_ranges[k]) >= 0.30 and c_body_sizes[k] >= max(0.25 * avg_body, avg_flag_price * 0.0015)
+        for k in range(fit_len)
+    ]
+
+    f_pivot_w = 1 if fit_len < 8 else 2
+    sh_flag, sl_flag = confirmed_pivots(c_body_highs, c_body_lows, window=f_pivot_w, min_separation=2)
+
+    u_fit = _select_strong_body_flag_line(
+        c_body_highs, c_body_sizes, c_ranges, is_strong, sh_flag,
+        fit_len, avg_flag_price, tolerance, line_type="upper"
+    )
+    l_fit = _select_strong_body_flag_line(
+        c_body_lows, c_body_sizes, c_ranges, is_strong, sl_flag,
+        fit_len, avg_flag_price, tolerance, line_type="lower"
+    )
+    if u_fit is None or l_fit is None:
+        return None
+
+    upper_slope, upper_intercept, upper_r2 = u_fit
+    lower_slope, lower_intercept, lower_r2 = l_fit
 
     norm_upper_slope = upper_slope / avg_flag_price
     norm_lower_slope = lower_slope / avg_flag_price
@@ -125,20 +243,23 @@ def _fit_flag_channel(
     if width_end > (1.25 * width_start):
         return None
 
-    # Candles inside the flag must stay reasonably bounded inside the channel
-    band_tol = tolerance * 1.25
+    # Candle bodies inside the flag must stay bounded inside the body channel (allowing normal wicks)
+    body_tol = tolerance * 0.95
+    wick_tol = tolerance * 2.60
     for k in range(fit_len):
         u_k = upper_slope * k + upper_intercept
         l_k = lower_slope * k + lower_intercept
-        if c_closes[k] > (u_k + band_tol) or c_closes[k] < (l_k - band_tol):
+        if c_body_highs[k] > (u_k + body_tol) or c_body_lows[k] < (l_k - body_tol):
+            return None
+        if c_highs[k] > (u_k + wick_tol) or c_lows[k] < (l_k - wick_tol):
             return None
 
-    # Ensure channel lines remain anchored close to actual highs/lows inside the coil
+    # Ensure channel lines remain anchored directly to candle bodies (not floating out in empty space)
     lower_at_end = lower_slope * (fit_len - 1) + lower_intercept
-    if lower_at_end < (min(c_lows) - tolerance * 1.5):
+    if lower_at_end < (min(c_body_lows) - tolerance * 1.2):
         return None
     upper_at_end = upper_slope * (fit_len - 1) + upper_intercept
-    if upper_at_end > (max(c_highs) + tolerance * 1.5):
+    if upper_at_end > (max(c_body_highs) + tolerance * 1.2):
         return None
 
     return upper_slope, upper_intercept, upper_r2, lower_slope, lower_intercept, lower_r2, avg_flag_vol
@@ -175,11 +296,13 @@ def detect_pole_and_flag(
 
     eval_len = min(total_candles, pole_max_bars + flag_max_bars + 60)
     eval_candles = candles[-eval_len:]
+    opens = [float(c[1]) for c in eval_candles]
     highs = [float(c[2]) for c in eval_candles]
     lows = [float(c[3]) for c in eval_candles]
     closes = [float(c[4]) for c in eval_candles]
-    opens = [float(c[1]) for c in eval_candles]
     volumes = [float(c[5]) for c in eval_candles]
+    body_highs = [max(o, c) for o, c in zip(opens, closes)]
+    body_lows = [min(o, c) for o, c in zip(opens, closes)]
 
     cmp_price = closes[-1]
     last_idx = len(eval_candles) - 1
@@ -200,19 +323,21 @@ def detect_pole_and_flag(
     cur_atr = atr(eval_candles, period=14)
     tolerance = compute_tolerance(cmp_price, cur_atr)
 
-    # Candidate pole tops
+    # Candidate pole tops (check both body highs and wick highs for strong-body peaks)
     candidate_pole_tops = []
     earliest_top_idx = max(pole_min_bars, last_idx - flag_max_bars)
     latest_top_idx = last_idx - flag_min_bars + 1
 
     for i in range(earliest_top_idx, latest_top_idx + 1):
         if i >= 10:
-            if highs[i] == max(highs[i - 2 : min(len(highs), i + 3)]):
+            is_h_peak = highs[i] == max(highs[i - 2 : min(len(highs), i + 3)])
+            is_b_peak = body_highs[i] == max(body_highs[i - 2 : min(len(body_highs), i + 3)])
+            if is_h_peak or is_b_peak:
                 candidate_pole_tops.append(i)
 
     if not candidate_pole_tops and latest_top_idx >= earliest_top_idx:
-        slice_highs = highs[earliest_top_idx : latest_top_idx + 1]
-        best_i = earliest_top_idx + max(range(len(slice_highs)), key=slice_highs.__getitem__)
+        slice_bodies = body_highs[earliest_top_idx : latest_top_idx + 1]
+        best_i = earliest_top_idx + max(range(len(slice_bodies)), key=slice_bodies.__getitem__)
         candidate_pole_tops.append(best_i)
 
     best_setup = None
@@ -294,16 +419,21 @@ def detect_pole_and_flag(
         if flag_len < flag_min_bars or flag_len > (flag_max_bars + 2):
             continue
 
+        flag_opens = opens[flag_start_idx : last_idx + 1]
         flag_closes = closes[flag_start_idx : last_idx + 1]
         flag_highs = highs[flag_start_idx : last_idx + 1]
         flag_lows = lows[flag_start_idx : last_idx + 1]
         flag_vols = volumes[flag_start_idx : last_idx + 1]
 
+        pole_top_body = body_highs[pole_top_idx]
+        pole_base_body = body_lows[pole_base_idx]
         pole_height = pole_top_high - pole_base_low
+        pole_body_height = max(1e-9, pole_top_body - pole_base_body)
         min_flag_low = min(flag_lows)
+        min_flag_body_low = min(min(o, c) for o, c in zip(flag_opens, flag_closes))
 
-        # Retracement <= 50%
-        retrace = (pole_top_high - min_flag_low) / pole_height if pole_height > 0 else 1.0
+        # Body retracement <= 50% of pole body impulse (allow moderate lower wicks as long as above pole base)
+        retrace = (pole_top_body - min_flag_body_low) / pole_body_height
         if retrace > FLAG_MAX_RETRACE:
             if collect_diagnostics:
                 diag_reasons.append(f"Flag retraced {retrace * 100:.1f}% of pole (max 50%).")
@@ -314,7 +444,7 @@ def detect_pole_and_flag(
                 diag_reasons.append("Close fell below pole base low.")
             continue
 
-        # 5. Evaluate Status (Breakout -> Retest -> Forming), fitting channel strictly BEFORE breakout
+        # 5. Evaluate Status (Breakout -> Retest -> Forming), fitting strong-body channel strictly BEFORE breakout
         status = None
         entry_type = None
         entry_price = None
@@ -329,20 +459,21 @@ def detect_pole_and_flag(
             if b_idx < min_fit_len:
                 continue
             fit_res = _fit_flag_channel(
-                flag_highs, flag_lows, flag_closes, flag_vols, b_idx,
+                flag_opens, flag_highs, flag_lows, flag_closes, flag_vols, b_idx,
                 avg_pole_vol, min_fit_len, pole_height, tolerance
             )
             if not fit_res:
                 continue
             u_slope, u_int, u_r2, l_slope, l_int, l_r2, avg_f_vol = fit_res
             b_upper = u_slope * b_idx + u_int
+            b_open = flag_opens[b_idx]
             b_close = flag_closes[b_idx]
             b_vol = flag_vols[b_idx]
             global_b_idx = flag_start_idx + b_idx
             b_start_v = max(0, global_b_idx - 20)
             b_v20 = sum(volumes[b_start_v:global_b_idx]) / max(1, global_b_idx - b_start_v)
 
-            if b_close > (b_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER)):
+            if b_close > b_open and b_close > (b_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER)):
                 if b_vol >= (FLAG_BREAKOUT_VOL_MULT * b_v20) and cmp_price <= (b_upper * (1.0 + FLAG_MAX_CHASE_PCT)):
                     status = "Pole & Flag Breakout"
                     entry_type = "Flag Breakout Direct"
@@ -354,14 +485,14 @@ def detect_pole_and_flag(
                     fit_used_len = b_idx
                     break
 
-        # B. Retest Entry (requires volume-confirmed breakout + recent pullback near upper line)
+        # B. Retest Entry (requires volume-confirmed breakout + recent pullback near upper body line)
         if not status and flag_len >= (min_fit_len + FLAG_RETEST_LOOKBACK_MIN):
             for r_offset in range(FLAG_RETEST_LOOKBACK_MIN, min(flag_len - min_fit_len, FLAG_RETEST_LOOKBACK_MAX) + 1):
                 p_idx = flag_len - 1 - r_offset
                 if p_idx < min_fit_len:
                     break
                 fit_res = _fit_flag_channel(
-                    flag_highs, flag_lows, flag_closes, flag_vols, p_idx,
+                    flag_opens, flag_highs, flag_lows, flag_closes, flag_vols, p_idx,
                     avg_pole_vol, min_fit_len, pole_height, tolerance
                 )
                 if not fit_res:
@@ -377,7 +508,7 @@ def detect_pole_and_flag(
                 if flag_vols[p_idx] < (FLAG_BREAKOUT_VOL_MULT * p_v20):
                     continue
 
-                if flag_closes[p_idx] > (p_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER)):
+                if flag_closes[p_idx] > flag_opens[p_idx] and flag_closes[p_idx] > (p_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER)):
                     # Retest must be active in last 2 bars and price still within 2.5% of breakout level
                     recent_retest_low = min(flag_lows[-2:])
                     if recent_retest_low <= (upper_now_r + tolerance) and cmp_price >= upper_now_r:
@@ -391,10 +522,10 @@ def detect_pole_and_flag(
                             fit_used_len = p_idx
                             break
 
-        # C. Forming Watchlist (coiling cleanly inside flag channel)
+        # C. Forming Watchlist (coiling cleanly inside strong-body flag channel)
         if not status and flag_len <= flag_max_bars:
             fit_res = _fit_flag_channel(
-                flag_highs, flag_lows, flag_closes, flag_vols, flag_len,
+                flag_opens, flag_highs, flag_lows, flag_closes, flag_vols, flag_len,
                 avg_pole_vol, min_fit_len, pole_height, tolerance
             )
             if fit_res:
@@ -443,15 +574,16 @@ def detect_pole_and_flag(
             conf += 4
         conf = min(98, conf)
 
-        # Draw flag channel lines cleanly over the flag consolidation span (not distorted into empty space)
+        # Draw flag body channel lines cleanly across the flag (and through breakout bar when confirmed)
         flag_dates = [c[0] for c in flag_candles]
+        draw_end_x = fit_used_len if (status == "Pole & Flag Breakout" and fit_used_len < flag_len) else line_end_x
         upper_line_points = [
             {"time": flag_dates[0], "value": round(upper_intercept, 2)},
-            {"time": flag_dates[line_end_x], "value": round(upper_slope * line_end_x + upper_intercept, 2)},
+            {"time": flag_dates[draw_end_x], "value": round(upper_slope * draw_end_x + upper_intercept, 2)},
         ]
         lower_line_points = [
             {"time": flag_dates[0], "value": round(lower_intercept, 2)},
-            {"time": flag_dates[line_end_x], "value": round(lower_slope * line_end_x + lower_intercept, 2)},
+            {"time": flag_dates[draw_end_x], "value": round(lower_slope * draw_end_x + lower_intercept, 2)},
         ]
 
         abs_dist = abs(round(((cmp_price - upper_line_now) / upper_line_now) * 100, 2))

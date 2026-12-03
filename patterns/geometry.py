@@ -476,6 +476,92 @@ def resample_to_weekly(daily_candles: list) -> list:
     return weekly_candles
 
 
+def resample_to_4h(hourly_candles: list) -> list:
+    """
+    Aggregates chronological 1H OHLCV candles into 4H session bars.
+    - For NSE IST hourly bars (starting :15 -> 09:15, 10:15, 11:15, 12:15 | 13:15, 14:15, 15:15):
+      groups [09:15..12:15] into the 09:15 morning 4H bar and [13:15..15:15] into the 13:15 afternoon 4H bar.
+    - For generic :00 / 24h intraday series, groups by 4-hour blocks (hh // 4).
+    Returns [[timestamp_str, open, high, low, close, volume], ...].
+    """
+    if not hourly_candles:
+        return []
+
+    n = len(hourly_candles)
+    sorted_candles = hourly_candles
+    for i in range(1, n):
+        if str(hourly_candles[i][0]) < str(hourly_candles[i - 1][0]):
+            sorted_candles = sorted(hourly_candles, key=lambda r: str(r[0]))
+            break
+
+    bars_4h = []
+    cur_bucket = None
+    b_time = ""
+    b_o = b_h = b_l = b_c = 0.0
+    b_v = 0
+
+    for row in sorted_candles:
+        t_str = str(row[0]).strip()
+        d_part = t_str[:10]
+        if len(t_str) >= 16 and ":" in t_str[11:16]:
+            try:
+                hh = int(t_str[11:13])
+                mm = int(t_str[14:16])
+            except ValueError:
+                hh, mm = 0, 0
+        else:
+            hh, mm = 0, 0
+
+        if mm == 15:
+            slot = 0 if (hh * 60 + mm) < (13 * 60 + 15) else 1
+        else:
+            slot = hh // 4
+        bucket = (d_part, slot)
+
+        o = float(row[1])
+        h = float(row[2])
+        l = float(row[3])
+        c = float(row[4])
+        v = int(row[5])
+
+        if bucket != cur_bucket:
+            if cur_bucket is not None:
+                bars_4h.append([
+                    b_time,
+                    round(b_o, 2),
+                    round(b_h, 2),
+                    round(b_l, 2),
+                    round(b_c, 2),
+                    b_v,
+                ])
+            cur_bucket = bucket
+            b_time = t_str
+            b_o = o
+            b_h = h
+            b_l = l
+            b_c = c
+            b_v = v
+        else:
+            if h > b_h:
+                b_h = h
+            if l < b_l:
+                b_l = l
+            b_c = c
+            b_v += v
+
+    if cur_bucket is not None:
+        bars_4h.append([
+            b_time,
+            round(b_o, 2),
+            round(b_h, 2),
+            round(b_l, 2),
+            round(b_c, 2),
+            b_v,
+        ])
+
+    return bars_4h
+
+
 def resample_to_monthly(candles: list) -> list:
     """
     Fast pure-Python monthly resampler aggregating daily or weekly candles by YYYY-MM.

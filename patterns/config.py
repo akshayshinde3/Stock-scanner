@@ -157,6 +157,8 @@ LIQ_MIN_ACTIVE_VOL_DAYS = 18                # >= 18 of last 20 days with volume 
 LIQ_MIN_CONSISTENT_VOL_DAYS = 14            # >= 14 of last 20 days >= 15% of 20D avg volume
 LIQ_VOL_CONSISTENCY_RATIO = 0.15
 LIQ_MAX_ZERO_RANGE_DAYS = 4                 # Exclude frozen/illiquid circuit stocks
+LIQ_MIN_1H_BARS = 80                        # Minimum 1H bars (~12 trading sessions)
+LIQ_MIN_4H_BARS = 40                        # Minimum 4H bars (~20 trading sessions)
 LIQ_MIN_DAILY_BARS = 90
 LIQ_MIN_WEEKLY_BARS = 24
 LIQ_EXCLUDE_INCOMPLETE_BAR = False          # Set True to drop active intraday daily bar before 15:30 IST
@@ -225,26 +227,36 @@ HIGH52_NEAR_BAND_PCT = 0.04                 # Within 4.0% below 52W High (Formin
 HIGH52_CLOSE_HOLD_MIN_PCT = 0.985           # Must hold >= 98.5% of 52W high on new intraday high
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 8. RANGE BREAKOUT SCANNER CONSTANTS (Daily >= 5 bars, Weekly >= 3-4 bars)
+# 8. CUP AND HANDLE SCANNER CONSTANTS (Daily & Weekly)
 # ═══════════════════════════════════════════════════════════════════════════
-RANGE_DAILY_MIN_BARS = 5                    # At least 5 bars for daily consolidation range
-RANGE_DAILY_MAX_BARS = 30
-RANGE_WEEKLY_MIN_BARS = 3                   # At least 3-4 bars for weekly consolidation range
-RANGE_WEEKLY_MAX_BARS = 20
-RANGE_DAILY_SHORT_MAX_WIDTH_PCT = 9.5       # Max width % for 5-8 daily bars
-RANGE_DAILY_MAX_WIDTH_PCT = 11.5            # Max width % for 9-30 daily bars
-RANGE_WEEKLY_SHORT_MAX_WIDTH_PCT = 13.5     # Max width % for 3-5 weekly bars
-RANGE_WEEKLY_MAX_WIDTH_PCT = 16.0           # Max width % for 6-20 weekly bars
-RANGE_MIN_WIDTH_PCT = 0.8                   # Exclude zero/flat noise boxes
-RANGE_MIN_OVERLAP_RATIO = 0.45              # Horizontal overlap ratio between box halves
-RANGE_BREAKOUT_PRICE_BUFFER = 0.002         # Close > range_high * 1.002
-RANGE_BREAKOUT_VOL_MULT = 1.20              # Breakout volume >= 1.20x box/20-bar avg volume
-RANGE_MAX_CHASE_PCT = 0.05                  # Close <= range_high * 1.05
-RANGE_FORMING_BAND_PCT = 0.025              # Within 2.5% below range_high for Forming Watchlist
+CUP_MIN_DAILY_BARS = 20
+CUP_MAX_DAILY_BARS = 90
+CUP_MIN_WEEKLY_BARS = 8
+CUP_MAX_WEEKLY_BARS = 42
+HANDLE_MIN_DAILY_BARS = 4
+HANDLE_MAX_DAILY_BARS = 22
+HANDLE_MIN_WEEKLY_BARS = 2
+HANDLE_MAX_WEEKLY_BARS = 10
+CUP_PRIOR_UPTREND_MIN_DAILY = 0.12          # >= +12% rally before Left Rim
+CUP_PRIOR_UPTREND_MIN_WEEKLY = 0.16         # >= +16% rally before Left Rim
+CUP_MIN_DEPTH_PCT = 0.10                    # >= 10% cup depth
+CUP_MAX_DEPTH_PCT_DAILY = 0.36              # <= 36% cup depth on Daily
+CUP_MAX_DEPTH_PCT_WEEKLY = 0.42             # <= 42% cup depth on Weekly
+CUP_RIM_DIFF_MAX_BELOW = 0.045              # Right Rim within 4.5% below Left Rim
+CUP_RIM_DIFF_MAX_ABOVE = 0.025              # Right Rim <= 2.5% above Left Rim
+HANDLE_MAX_RETRACE_CUP = 0.38               # Handle stays in upper 38% of cup
+HANDLE_MAX_DEPTH_PCT_DAILY = 0.12           # Handle pullback <= 12% from rim
+HANDLE_MAX_DEPTH_PCT_WEEKLY = 0.15          # Handle pullback <= 15% from rim
+CUP_BREAKOUT_BUFFER = 0.002                 # Close > Rim * 1.002
+CUP_BREAKOUT_VOL_MULT = 1.25                # Breakout vol >= 1.25x handle avg vol
+CUP_MAX_CHASE_PCT = 0.05                    # Close <= Rim * 1.05
+CUP_FORMING_BAND_PCT = 0.035                # Forming within 3.5% below Rim
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 9. UPTREND PAUSE SCANNER CONSTANTS (Established Uptrend + 2-3 Bar Pause)
+# 9. UPTREND PAUSE SCANNER CONSTANTS (Established Uptrend + Min 3-Bar Pause)
 # ═══════════════════════════════════════════════════════════════════════════
+PAUSE_MIN_BARS = 3                          # Strictly minimum 3 bars (exclude 1-2 bar pauses)
+PAUSE_MAX_BARS = 4                          # Short pause phase (3-4 consecutive bars)
 PAUSE_DAILY_MIN_HISTORY = 65
 PAUSE_WEEKLY_MIN_HISTORY = 45
 PAUSE_DAILY_FAST_MA_PERIOD = 20
@@ -265,3 +277,26 @@ PAUSE_DAILY_MAX_BODY_PCT = 1.5              # Small candle body <= 1.5% on Daily
 PAUSE_WEEKLY_MAX_BODY_PCT = 2.8             # Small candle body <= 2.8% on Weekly
 PAUSE_DOJI_MAX_BODY_RATIO = 0.28            # Doji body <= 28% of total candle range
 PAUSE_MAX_RANGE_ATR_MULT = 1.75             # Total pause range <= 1.75x ATR
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 10. WEEKLY TRENDLINE BREAKOUT CONSTANTS (Strictly Weekly, Strong Bodies)
+# ═══════════════════════════════════════════════════════════════════════════
+TL_MIN_WEEKLY_BARS = 35                     # Minimum weekly history (~8 months)
+TL_MAX_LOOKBACK_WEEKS = 210                 # Scan up to ~4 years of weekly bars
+TL_MIN_SPAN_WEEKS = 14                      # Trendline must span >= 14 weeks
+TL_MIN_ANCHOR_GAP_WEEKS = 4                 # Minimum spacing between body touches
+TL_PIVOT_WINDOW = 2                         # Swing high confirmation window (weekly)
+TL_PIVOT_MIN_SEPARATION = 4                 # Min weekly bars between swing highs
+TL_STRONG_BODY_MIN_RATIO = 0.30             # Anchor candle body >= 30% of bar range
+TL_STRONG_BODY_MAX_UPPER_WICK_RATIO = 0.60  # Reject hollow pin-bar upper wicks
+TL_SLOPE_NORM_MIN = -0.015                  # -1.50% per week steepest allowed slope
+TL_SLOPE_NORM_MAX = -0.0006                 # -0.06% per week (strictly descending)
+TL_MIN_DECLINE_PCT = 0.08                   # Trendline must fall >= 8% from first peak
+TL_MIN_R2 = 0.55                            # Trendline fit R² for 3+ body touches
+TL_BREAKOUT_BUFFER = 0.004                  # Close >= trendline * 1.004
+TL_BREAKOUT_MIN_BODY_RATIO = 0.40           # Strong green breakout candle body >= 40%
+TL_BREAKOUT_VOL_MULT = 1.15                 # Breakout week vol >= 1.15x 12W average
+TL_MAX_CHASE_PCT = 0.18                     # Within +18% of trendline breakout level
+TL_FORMING_BAND_PCT = 0.045                 # Watchlist within 4.5% below trendline
+TL_RETEST_LOOKBACK_MIN = 3                  # Minimum weeks after BO for retest
+TL_RETEST_LOOKBACK_MAX = 10                 # Maximum weeks after BO for retest

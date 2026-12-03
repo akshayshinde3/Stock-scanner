@@ -1,17 +1,19 @@
 """
-patterns/uptrend_pause.py — Established Uptrend + Short 2-3 Bar Pause Scanner
-==============================================================================
+patterns/uptrend_pause.py — Established Uptrend + Minimum 3-Bar Pause Scanner
+=============================================================================
 Identifies stocks in a clear, established bullish uptrend that have entered a
-short 2–3 bar consolidation/pause phase characterized by Doji or small-bodied
-indecision candles inside a narrow, defined price range.
+short consolidation/pause phase of at least 3 consecutive bars (3–4 bars)
+characterized by Doji or small-bodied indecision candles inside a narrow range.
 
-Strictly excludes sideways, bearish, and downtrending stocks across both Daily
-and Weekly timeframes, returning only stocks matching all conditions.
+Strictly excludes 1–2 bar pauses as well as sideways, bearish, and
+downtrending stocks across both Daily and Weekly timeframes.
 """
 
 from typing import Any, Dict, List, Optional, Tuple
 
 from patterns.config import (
+    PAUSE_MIN_BARS,
+    PAUSE_MAX_BARS,
     PAUSE_DAILY_MIN_HISTORY,
     PAUSE_WEEKLY_MIN_HISTORY,
     PAUSE_DAILY_FAST_MA_PERIOD,
@@ -174,14 +176,14 @@ def _evaluate_pause_window(
     is_weekly: bool,
 ) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
     """
-    Validates a 2–3 bar pause window ending at the latest candle:
+    Validates a minimum 3-bar pause window ending at the latest candle:
       - Every bar is a Doji or small-bodied candle (temporary indecision)
       - Combined price movement stays within a narrow, defined horizontal range
       - Consecutive pause bars overlap and stay smaller than pre-pause trend bars
     """
     pause_len = len(closes) - pause_start
-    if pause_len not in (2, 3):
-        return False, None, "Pause phase must last 2–3 consecutive bars."
+    if pause_len < PAUSE_MIN_BARS or pause_len > PAUSE_MAX_BARS:
+        return False, None, f"Pause phase must last at least {PAUSE_MIN_BARS} consecutive bars (1–2 bars excluded)."
 
     p_opens = opens[pause_start:]
     p_highs = highs[pause_start:]
@@ -237,7 +239,7 @@ def _evaluate_pause_window(
         pre_4_high = max(highs[pause_start - 4 : pause_start])
         pre_4_low = min(lows[pause_start - 4 : pause_start])
         if pre_4_high <= pause_high * 1.004 and pre_4_low >= pause_low * 0.996:
-            return False, None, "Consolidation already lasted 6+ bars (not a fresh 2–3 bar pause)."
+            return False, None, "Consolidation already lasted 7+ bars (not a short pause)."
 
     # Check Doji / small-bodied candle criteria for every bar in the pause
     max_body_pct = PAUSE_WEEKLY_MAX_BODY_PCT if is_weekly else PAUSE_DAILY_MAX_BODY_PCT
@@ -271,12 +273,17 @@ def _evaluate_pause_window(
     if doji_count == 0 and cur_atr > 0 and avg_pause_body > (0.45 * cur_atr):
         return False, None, "Pause lacks Doji or tight small-bodied indecision candles."
 
-    # Pre-pause impulse bars (6 bars before pause) should have larger average body than the pause
+    # Pre-pause impulse bars (6 bars before pause) should have larger average body than the pause,
+    # and the first pause bar itself must show genuine body contraction (prevents 2-bar pauses from grabbing bar -3)
     pre_b_start = max(0, pause_start - 6)
     pre_bodies = [abs(closes[i] - opens[i]) for i in range(pre_b_start, pause_start)]
     avg_pre_body = (sum(pre_bodies) / len(pre_bodies)) if pre_bodies else avg_pause_body
     if avg_pre_body > 0 and avg_pause_body > (0.80 * max(avg_pre_body, cur_atr * 0.65)):
         return False, None, "Pause candle bodies did not contract relative to prior uptrend bars."
+    if avg_pre_body > 0 and bodies[0] > (0.80 * avg_pre_body):
+        return False, None, "First bar of pause window did not contract vs prior trend (fewer than 3 pause bars)."
+    if cur_atr > 0 and bodies[0] > (0.50 * cur_atr) and (bodies[0] / max(1e-9, p_highs[0] - p_lows[0])) > PAUSE_DOJI_MAX_BODY_RATIO:
+        return False, None, "First bar of pause window is not an indecision/small-body pause candle."
 
     # Reject heavy-volume bearish distribution candle inside the pause
     pause_mid = (pause_high + pause_low) / 2.0
@@ -342,8 +349,8 @@ def detect_uptrend_pause(
     sma_slow = _sma_series(closes, slow_period)
     diag_reasons: List[str] = []
 
-    # Try 3-bar pause first, then 2-bar pause
-    for pause_len in (3, 2):
+    # Check longest short pause first down to PAUSE_MIN_BARS (strictly >= 3 bars; 1-2 bars excluded)
+    for pause_len in range(PAUSE_MAX_BARS, PAUSE_MIN_BARS - 1, -1):
         pause_start = n - pause_len
         if pause_start < slow_period + 8:
             continue
@@ -452,7 +459,7 @@ def detect_uptrend_pause(
         unique_reasons = [r for r in diag_reasons if not (r in seen or seen.add(r))]
         if not unique_reasons:
             unique_reasons = [
-                f"Does not match strict established uptrend + 2–3 bar narrow Doji/small-body pause on {tf_norm} timeframe."
+                f"Does not match strict established uptrend + minimum {PAUSE_MIN_BARS}-bar narrow Doji/small-body pause on {tf_norm} timeframe."
             ]
         return None, unique_reasons
     return None

@@ -2,11 +2,13 @@
 test_patterns.py — Pytest Unit Tests for Chart Patterns & 44 MA Geometry
 ========================================================================
 Tests:
-  1. Clean Ascending Triangle (Breakout & Retest, R:R >= 3.0)
-  2. Clean Symmetrical Triangle (Coil Contraction, Volume Dry-up, Apex check)
-  3. Clean Bull Pole & Flag (Daily & Weekly)
-  4. Random Walk Data (Must produce ZERO false signals)
-  5. 44 MA Distance Band (-1.0% to +3.0% strictly enforced)
+  1. Body-Anchored Symmetrical Triangle (Coil Contraction, Volume Dry-up, Apex & Bear Rejection)
+  2. Strong-Body Bull Pole & Flag (Daily & Weekly)
+  3. Textbook U-Shaped Cup & Handle (Daily & Weekly, V-bottom & Deep-Handle Rejection)
+  4. Weekly-Only Strong-Body Trendline Breakout (No Daily, Rejects Weak Wick Spikes)
+  5. Random Walk Data (Must produce ZERO false signals)
+  6. 44 MA Distance Band (-1.0% to +3.0% strictly enforced, no Rising/Green filters)
+  7. 52-Week High & Uptrend Pause (Min 3 Bar)
 """
 
 import datetime as dt
@@ -19,10 +21,12 @@ from patterns.geometry import (
     touches_on_line,
     line_value,
     compute_tolerance,
+    resample_to_4h,
 )
-from patterns.ascending_triangle import detect_ascending_triangle
 from patterns.symmetrical_triangle import detect_symmetrical_triangle
 from patterns.pole_and_flag import detect_pole_and_flag
+from patterns.cup_and_handle import detect_cup_and_handle, get_cup_and_handle_debug
+from patterns.trendline_breakout import detect_trendline_breakout, get_trendline_breakout_debug
 from strategies import (
     is_in_44ma_band,
     get_status,
@@ -52,84 +56,7 @@ def _generate_synthetic_candle(date_str, o, h, l, c, v):
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 1. CLEAN ASCENDING TRIANGLE TEST
-# ═══════════════════════════════════════════════════════════════════════════
-def test_clean_ascending_triangle():
-    """
-    Constructs a textbook ascending triangle:
-      - 50 prior bars establishing an uptrend
-      - Resistance flat at 100.0 (touches at 100.0, 99.9, 100.1)
-      - Rising support from 90.0 -> 94.0 -> 97.0
-      - Triangle height = 100.0 - 90.0 = 10.0 (10% of price)
-      - Breakout candle closing at 100.4 (> 100.2) with 2x volume
-      - Apex converges within 1-15 bars
-    """
-    candles = []
-    start_date = dt.date(2023, 1, 1)
-
-    # 1. Prior trend (50 bars rising from 70 to 95)
-    price = 70.0
-    for i in range(50):
-        d_str = (start_date + dt.timedelta(days=i)).isoformat()
-        price += 0.5
-        candles.append(_generate_synthetic_candle(d_str, price - 0.2, price + 0.4, price - 0.5, price, 100000))
-
-    # 2. Ascending Triangle Consolidation (45 bars)
-    # Target shape:
-    # Highs peak near 100.0 at bar 5, 20, 35
-    # Lows rise: bar 0 at 90.0, bar 15 at 93.5, bar 30 at 96.5, bar 40 at 98.0
-    # Resistance = 100.0, Support slope approx +0.20/bar
-    pat_start = 50
-    for i in range(45):
-        d_str = (start_date + dt.timedelta(days=50 + i)).isoformat()
-        day_in_pat = i
-
-        # Calculate rising support and flat resistance bounds
-        sup_lvl = 90.0 + (day_in_pat * 0.20)
-        res_lvl = 100.0
-
-        if day_in_pat in [5, 20, 35]:
-            # Swing High touch near 100.0
-            h = 100.0
-            c = 99.6
-            l = sup_lvl + 2.0
-            o = 98.5
-            v = 110000
-        elif day_in_pat in [0, 14, 28, 38]:
-            # Swing Low touch near rising support
-            l = sup_lvl
-            o = sup_lvl + 1.0
-            c = sup_lvl + 1.5
-            h = sup_lvl + 3.0
-            v = 80000
-        else:
-            mid = (sup_lvl + res_lvl) / 2
-            o = mid - 0.5
-            c = mid + 0.5
-            h = mid + 1.5
-            l = mid - 1.5
-            v = 90000
-
-        candles.append(_generate_synthetic_candle(d_str, o, h, l, c, v))
-
-    # 3. Breakout bar on final day (day 45)
-    d_breakout = (start_date + dt.timedelta(days=95)).isoformat()
-    candles.append(_generate_synthetic_candle(d_breakout, 99.8, 101.2, 99.5, 100.5, 250000))
-
-    setup = detect_ascending_triangle("TEST_ASC", "Test Ascending Corp", candles, timeframe="daily")
-
-    assert setup is not None, "Failed to detect clean ascending triangle"
-    assert setup["pattern"] == "Ascending Triangle"
-    assert setup["status"] in ["Confirmed Breakout", "Retest Entry"]
-    assert setup["resistance_level"] == pytest.approx(100.0, rel=0.015)
-    assert setup["triangle_height"] >= 3.0
-    assert setup["rr_ratio"] >= 3.0, f"R:R {setup['rr_ratio']} must be >= 3.0"
-    assert len(setup["upper_touches"]) >= 2
-    assert len(setup["lower_touches"]) >= 2
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# 2. CLEAN SYMMETRICAL TRIANGLE TEST
+# 1. CLEAN SYMMETRICAL TRIANGLE TEST
 # ═══════════════════════════════════════════════════════════════════════════
 def test_clean_symmetrical_triangle():
     """
@@ -259,6 +186,42 @@ def test_clean_pole_and_flag():
     assert setup["rr_ratio"] >= 2.0
 
 
+def test_pole_and_flag_strong_body_ignores_wicks():
+    """Verify Pole & Flag draws channel lines across strong candle bodies rather than extreme wicks."""
+    candles = []
+    start_date = dt.date(2024, 1, 1)
+
+    for i in range(25):
+        d_str = (start_date + dt.timedelta(days=i)).isoformat()
+        candles.append(_generate_synthetic_candle(d_str, 99.5, 100.4, 99.0, 100.0, 80_000))
+
+    p = 100.0
+    for i in range(8):
+        d_str = (start_date + dt.timedelta(days=25 + i)).isoformat()
+        o = p
+        p += 2.25
+        candles.append(_generate_synthetic_candle(d_str, o, p + 0.3, o - 0.2, p, 180_000))
+
+    # 8 Flag bars with strong bodies (~1.6pt tall) and tall wicks sticking +/-1.3pt beyond bodies
+    for i in range(8):
+        d_str = (start_date + dt.timedelta(days=33 + i)).isoformat()
+        b_hi = 117.2 - (0.25 * i)
+        b_lo = 115.6 - (0.25 * i)
+        hi = b_hi + (1.3 if i in (1, 5) else 0.3)
+        lo = b_lo - (1.3 if i in (2, 6) else 0.3)
+        candles.append(_generate_synthetic_candle(d_str, b_hi, hi, lo, b_lo, 55_000))
+
+    # Green breakout bar closing firmly above strong-body upper line (~115.2)
+    d_bo = (start_date + dt.timedelta(days=41)).isoformat()
+    candles.append(_generate_synthetic_candle(d_bo, 114.6, 118.4, 114.4, 117.8, 220_000))
+
+    res = detect_pole_and_flag("FLAGBODY", "Flag Strong Body Ltd.", candles, timeframe="daily")
+    assert res is not None
+    assert res["status"] == "Pole & Flag Breakout"
+    assert res["upper_line_points"][0]["value"] == pytest.approx(117.2, abs=0.25)
+    assert res["lower_line_points"][0]["value"] == pytest.approx(115.6, abs=0.25)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # 4. RANDOM WALK TEST (MUST PRODUCE ZERO SIGNALS)
 # ═══════════════════════════════════════════════════════════════════════════
@@ -283,13 +246,15 @@ def test_random_walk_produces_zero_signals():
         v = int(np.random.uniform(50000, 150000))
         candles.append(_generate_synthetic_candle(d_str, o, h, l, c, v))
 
-    asc = detect_ascending_triangle("RAND_WALK", "Random Walk Corp", candles, timeframe="daily")
     sym = detect_symmetrical_triangle("RAND_WALK", "Random Walk Corp", candles, timeframe="daily")
     flag = detect_pole_and_flag("RAND_WALK", "Random Walk Corp", candles, timeframe="daily")
+    cup = detect_cup_and_handle("RAND_WALK", "Random Walk Corp", candles, timeframe="daily")
+    tl_w = detect_trendline_breakout("RAND_WALK", "Random Walk Corp", candles, timeframe="weekly")
 
-    assert asc is None, f"Ascending triangle falsely triggered on random walk: {asc}"
     assert sym is None, f"Symmetrical triangle falsely triggered on random walk: {sym}"
     assert flag is None, f"Pole & Flag falsely triggered on random walk: {flag}"
+    assert cup is None, f"Cup & Handle falsely triggered on random walk: {cup}"
+    assert tl_w is None, f"Weekly trendline breakout falsely triggered on random walk: {tl_w}"
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1151,359 +1116,58 @@ def test_symmetrical_triangle_weekly_and_math_preservation():
     assert 0.18 <= res_w["apex_midpoint_ratio"] <= 0.82
 
 
-# ---------------------------------------------------------------------------
-# Improved Ascending Triangle (Bullish BUY-Only) Tests
-# ---------------------------------------------------------------------------
-
-def _build_asc_triangle_candles(
-    res_start: float = 100.0,
-    res_slope: float = 0.0,
-    sup_start: float = 86.0,
-    sup_slope: float = 0.28,
-    pat_len: int = 43,
-    pre_bars: int = 40,
-    pre_start_price: float = 70.0,
-    pre_end_price: float = 91.0,
-    high_pivots: tuple = (4, 18, 32),
-    low_pivots: tuple = (0, 11, 25, 36),
-    timeframe: str = "daily",
-    breakout_close_offset: float = 0.65,
-    breakout_vol: float = 220_000,
-    breakout_bearish_candle: bool = False,
-) -> list:
-    """Builds monotonic pre-trend + clean Ascending Triangle zig-zag candles ending at pat_len - 1."""
-    step_days = 7 if timeframe == "weekly" else 1
-    base_d = dt.date(2023, 1, 2)
-    dates = [(base_d + dt.timedelta(days=step_days * i)).strftime("%Y-%m-%d") for i in range(pre_bars + pat_len + 15)]
-
-    candles = []
-    for i in range(pre_bars):
-        px = pre_start_price + ((pre_end_price - pre_start_price) * (i / max(1, pre_bars - 1)))
-        o = round(px - 0.25, 2)
-        c = round(px + 0.25, 2)
-        candles.append(_generate_synthetic_candle(dates[i], o, round(c + 0.25, 2), round(o - 0.25, 2), c, 100_000))
-
-    anchors = []
-    for x in high_pivots:
-        anchors.append((x, "H", res_start + res_slope * x))
-    for x in low_pivots:
-        anchors.append((x, "L", sup_start + sup_slope * x))
-    anchors.sort(key=lambda a: a[0])
-
-    early_hr = 1.0
-    late_hr = 0.7
-    half_len = pat_len // 2
-    end_coil_x = pat_len - 2
-    end_upper = res_start + res_slope * end_coil_x
-    end_lower = sup_start + sup_slope * end_coil_x
-    pre_bo_center = min(end_upper - late_hr - 0.2, max(end_lower + late_hr + 0.2, end_upper - 0.9))
-
-    anchor_centers = []
-    for ax, akind, alevel in anchors:
-        hr = early_hr if ax <= half_len else late_hr
-        center = (alevel - hr) if akind == "H" else (alevel + hr)
-        anchor_centers.append((ax, akind, alevel, center, hr))
-    anchor_centers.append((end_coil_x, "M", pre_bo_center, pre_bo_center, late_hr))
-
-    for x in range(pat_len - 1):
-        d = dates[pre_bars + x]
-        seg_idx = 0
-        while seg_idx + 1 < len(anchor_centers) and x > anchor_centers[seg_idx + 1][0]:
-            seg_idx += 1
-        x0, k0, lvl0, c0, hr0 = anchor_centers[seg_idx]
-        if seg_idx + 1 < len(anchor_centers):
-            x1, _, _, c1, hr1 = anchor_centers[seg_idx + 1]
-            t = 0.0 if x1 == x0 else (x - x0) / float(x1 - x0)
-            center = c0 + t * (c1 - c0)
-            cur_hr = hr0 + t * (hr1 - hr0)
-        else:
-            center = c0
-            cur_hr = hr0
-
-        if x == x0 and k0 == "H":
-            h = round(lvl0, 2)
-            l = round(h - 2.0 * cur_hr, 2)
-            o = round(l + 0.35, 2)
-            c = round(h - 0.35, 2)
-        elif x == x0 and k0 == "L":
-            l = round(lvl0, 2)
-            h = round(l + 2.0 * cur_hr, 2)
-            o = round(h - 0.35, 2)
-            c = round(l + 0.35, 2)
-        else:
-            h = round(center + cur_hr, 2)
-            l = round(center - cur_hr, 2)
-            o = round(center - cur_hr * 0.3, 2)
-            c = round(center + cur_hr * 0.3, 2)
-
-        u_x = res_start + res_slope * x
-        l_x = sup_start + sup_slope * x
-        if x != x0 or k0 == "M":
-            h = min(h, round(u_x - 0.15, 2))
-            l = max(l, round(l_x + 0.15, 2))
-        c = min(max(c, round(l_x + 0.25, 2)), round(u_x - 0.25, 2))
-        o = min(max(o, round(l_x + 0.25, 2)), round(u_x - 0.25, 2))
-        candles.append(_generate_synthetic_candle(d, o, max(o, c, h), min(o, c, l), c, 100_000))
-
-    bx = pat_len - 1
-    bd = dates[pre_bars + bx]
-    u_bo = res_start + res_slope * bx
-    bo_close = round(u_bo + breakout_close_offset, 2)
-    if breakout_bearish_candle:
-        bo_open = round(bo_close + 1.4, 2)
-        bo_high = round(bo_open + 0.25, 2)
-        bo_low = round(bo_close - 0.25, 2)
-    elif breakout_close_offset >= 0:
-        bo_open = round(u_bo - 0.2, 2)
-        bo_high = round(bo_close + 0.3, 2)
-        bo_low = round(bo_open - 0.2, 2)
-    else:
-        bo_open = round(bo_close - 0.6, 2)
-        bo_high = round(bo_close + 0.25, 2)
-        bo_low = round(bo_open - 0.3, 2)
-    candles.append(_generate_synthetic_candle(bd, bo_open, max(bo_open, bo_close, bo_high), min(bo_open, bo_close, bo_low), bo_close, breakout_vol))
-    return candles
-
-
-def test_ascending_triangle_differentiation_and_rejections():
-    """Distinguish Ascending Triangles from Symmetrical/Descending Triangles, Parallel Channels & bad touches."""
-    from patterns.ascending_triangle import get_ascending_triangle_debug
-
-    # 1. Symmetrical Triangle (steep converging and mild diagonal slopes must both be rejected)
-    symm_steep = _build_asc_triangle_candles(res_start=110.0, res_slope=-0.25, sup_start=86.0, sup_slope=+0.25)
-    assert detect_ascending_triangle("SYMSTEEP", "Symm Steep Ltd.", symm_steep, timeframe="daily") is None
-
-    symm_mild = _build_asc_triangle_candles(res_start=104.0, res_slope=-0.09, sup_start=90.0, sup_slope=+0.10)
-    assert detect_ascending_triangle("SYMMILD", "Symm Mild Ltd.", symm_mild, timeframe="daily") is None
-
-    # 2. Descending Triangle (falling resistance + flat horizontal support)
-    desc_tri = _build_asc_triangle_candles(res_start=112.0, res_slope=-0.26, sup_start=86.0, sup_slope=0.0)
-    assert detect_ascending_triangle("DESCTRI", "Descending Tri Ltd.", desc_tri, timeframe="daily") is None
-    dbg_desc = get_ascending_triangle_debug("DESCTRI", "Descending Tri Ltd.", desc_tri, timeframe="daily")
-    assert dbg_desc["qualified"] is False
-    assert len(dbg_desc["reject_reasons"]) >= 1
-
-    # 3. Parallel Sideways Channel & Rising Parallel Channel
-    flat_ch = _build_asc_triangle_candles(res_start=100.0, res_slope=0.0, sup_start=88.0, sup_slope=0.0)
-    assert detect_ascending_triangle("FLATCH", "Flat Channel Ltd.", flat_ch, timeframe="daily") is None
-    rise_ch = _build_asc_triangle_candles(res_start=100.0, res_slope=+0.10, sup_start=88.0, sup_slope=+0.10)
-    assert detect_ascending_triangle("RISECH", "Rising Channel Ltd.", rise_ch, timeframe="daily") is None
-
-    # 4. Disjoint & Clustered two-random-point illusions
-    disjoint = _build_asc_triangle_candles(high_pivots=(2, 6, 10), low_pivots=(22, 29, 36))
-    assert detect_ascending_triangle("ASCDISJ", "Asc Disjoint Ltd.", disjoint, timeframe="daily") is None
-
-    # 5. Inconsistent upper resistance (erratic interior spike breaking flat ceiling)
-    inconsistent = _build_asc_triangle_candles()
-    d_m, o_m, _, l_m, c_m, v_m = inconsistent[40 + 21]
-    inconsistent[40 + 21] = _generate_synthetic_candle(d_m, o_m, 106.5, l_m, c_m, v_m)
-    assert detect_ascending_triangle("INCONRES", "Inconsistent Res Ltd.", inconsistent, timeframe="daily") is None
-
-
-def test_ascending_triangle_bullish_only_and_invalidation():
-    """Enforce Bullish BUY-only execution: support breakdown & failed higher-low structure only invalidate."""
-    # 1. Downside support breakdown on final candle must invalidate (never SELL/SHORT)
-    breakdown = _build_asc_triangle_candles(breakout_close_offset=-0.8)
-    d_last = breakdown[-1][0]
-    lower_at_end = 86.0 + 0.28 * 42
-    breakdown[-1] = _generate_synthetic_candle(d_last, lower_at_end + 0.5, lower_at_end + 0.7, lower_at_end - 3.5, lower_at_end - 3.0, 260_000)
-    assert detect_ascending_triangle("ASCDOWN", "Support Break Ltd.", breakdown, timeframe="daily") is None
-
-    # 2. Failed higher-low sequence (final swing low drops sharply below prior swing low)
-    failed_hl = _build_asc_triangle_candles()
-    # Replace low pivot at x=36 (idx 40+36) with lower low 89.0 (< earlier low 93.0)
-    d_hl, o_hl, h_hl, _, c_hl, v_hl = failed_hl[40 + 36]
-    failed_hl[40 + 36] = _generate_synthetic_candle(d_hl, o_hl, h_hl, 89.0, 90.2, v_hl)
-    assert detect_ascending_triangle("FAILHL", "Failed Higher Low Ltd.", failed_hl, timeframe="daily") is None
-
-    # 3. Short coil (< 35 bars) immediately out of a steep bear crash (> 25% drop) rejected
-    bear_collapse = _build_asc_triangle_candles(
-        res_start=100.0,
-        res_slope=0.0,
-        sup_start=86.0,
-        sup_slope=+0.45,
-        pat_len=26,
-        pre_bars=40,
-        pre_start_price=160.0,
-        pre_end_price=91.0,
-        high_pivots=(4, 12, 19),
-        low_pivots=(0, 8, 16, 21),
+def test_symmetrical_triangle_body_anchors_and_bear_bounce_rejection():
+    """
+    Verify Symmetrical Triangle draws strictly from candle bodies (ignoring wicks)
+    and rejects falling-44-MA downtrend crash/V-bottom bear bounces.
+    """
+    # 1. Body-anchored trendlines vs prominent wicks
+    wicky = _build_sym_triangle_candles(
+        res_start=110.0,
+        res_slope=-0.18,
+        sup_start=90.0,
+        sup_slope=+0.18,
+        breakout_close_offset=+1.5,
+        breakout_vol=1_800_000,
     )
-    assert detect_ascending_triangle("ASCBEAR", "Bear Crash Coil Ltd.", bear_collapse, timeframe="daily") is None
+    # _build_sym_triangle_candles places body high at (lvl0 - 0.6) and body low at (lvl0 + 0.6);
+    # amplify wicks on pivot bars inside allowed spike envelope (+1.8 above body / -1.8 below body)
+    first_h_idx = 40 + 0
+    d0, o0, h0, l0, c0, v0 = wicky[first_h_idx]
+    body_hi_0 = max(o0, c0)
+    wicky[first_h_idx] = _generate_synthetic_candle(d0, o0, body_hi_0 + 1.8, l0, c0, v0)
 
+    first_l_idx = 40 + 4
+    dl, ol, hl, ll, cl, vl = wicky[first_l_idx]
+    body_lo_0 = min(ol, cl)
+    wicky[first_l_idx] = _generate_synthetic_candle(dl, ol, hl, body_lo_0 - 1.8, cl, vl)
 
-def test_ascending_triangle_stages_and_breakout_rules():
-    """Verify Watch ('Forming'), Red-Breakout & Failed-Breakout rejection, Intraday cross, and Confirmed Breakout."""
-    # Stage 1: Bullish Breakout Watch (Forming near resistance — NOT a BUY signal)
-    watch_c = _build_asc_triangle_candles(breakout_close_offset=-0.85, breakout_vol=90_000)
-    res_w = detect_ascending_triangle("ASCWATCH", "Asc Watch Ltd.", watch_c, timeframe="daily")
-    assert res_w is not None
-    assert res_w["status"] == "Forming"
-    assert res_w["development_stage"] == "Bullish Breakout Watch"
-    assert res_w["direction"] == "BULLISH_BUY_ONLY"
+    res_body = detect_symmetrical_triangle("SYMBODY", "Body Anchor Symm Ltd.", wicky, timeframe="daily")
+    assert res_body is not None
+    assert res_body["status"] == "Confirmed Breakout"
+    # Upper and lower anchors must sit on candle body (~109.4 and ~91.32), NOT extreme wicks (~111.2 and ~89.52)
+    assert res_body["upper_touches"][0]["price"] == pytest.approx(body_hi_0, abs=0.25)
+    assert res_body["upper_line_points"][0]["value"] == pytest.approx(body_hi_0, abs=0.4)
+    assert res_body["lower_touches"][0]["price"] == pytest.approx(body_lo_0, abs=0.25)
+    assert res_body["lower_line_points"][0]["value"] == pytest.approx(body_lo_0, abs=0.4)
 
-    # Stage 2: Red/Bearish candle closing slightly above resistance must NOT confirm breakout
-    red_bo = _build_asc_triangle_candles(breakout_close_offset=+0.65, breakout_vol=220_000, breakout_bearish_candle=True)
-    assert detect_ascending_triangle("ASCREDBO", "Asc Red Breakout Ltd.", red_bo, timeframe="daily") is None
-
-    # Stage 3: Intraday-only wick above resistance closing back inside below trigger is NOT Confirmed Breakout
-    intraday_c = _build_asc_triangle_candles(breakout_close_offset=-0.35, breakout_vol=110_000)
-    d_in, o_in, _, l_in, c_in, v_in = intraday_c[-1]
-    intraday_c[-1] = _generate_synthetic_candle(d_in, o_in, 101.2, l_in, 99.65, v_in)
-    res_intra = detect_ascending_triangle("ASCINTRA", "Intraday Wick Ltd.", intraday_c, timeframe="daily")
-    assert res_intra is None or res_intra["status"] != "Confirmed Breakout"
-
-    # Stage 4: Failed prior-bar breakout slipping back below resistance (b_offset == 2 trap)
-    bo_bar = _build_asc_triangle_candles(breakout_close_offset=+1.35, breakout_vol=240_000)
-    d_next = (dt.date.fromisoformat(bo_bar[-1][0]) + dt.timedelta(days=1)).isoformat()
-    bo_failed = list(bo_bar) + [_generate_synthetic_candle(d_next, 100.8, 100.9, 99.1, 99.3, 180_000)]
-    assert detect_ascending_triangle("ASCFAILBO", "Failed Breakout Trap Ltd.", bo_failed, timeframe="daily") is None
-
-    # Stage 5: Completed Bullish Candle Breakout Confirmation
-    bull_bo = _build_asc_triangle_candles(breakout_close_offset=+0.75, breakout_vol=220_000)
-    res_bo = detect_ascending_triangle("ASCBULL", "Bullish Asc Breakout Ltd.", bull_bo, timeframe="daily")
-    assert res_bo is not None
-    assert res_bo["status"] == "Confirmed Breakout"
-    assert res_bo["development_stage"] == "Confirmed Bullish Breakout"
-    assert res_bo["direction"] == "BULLISH_BUY_ONLY"
-
-
-def test_ascending_triangle_retest_rules():
-    """Verify Bullish Breakout Retest requires volume breakout + former-resistance hold + bullish reaction."""
-    from patterns.config import ASC_RETEST_LOOKBACK_MIN, ASC_RETEST_LOOKBACK_MAX
-
-    r_offset = min(max(3, ASC_RETEST_LOOKBACK_MIN), ASC_RETEST_LOOKBACK_MAX)
-    base_bo = _build_asc_triangle_candles(
+    # 2. Long downtrend crash + V-bottom bear bounce even when coil spans >= 38 bars -> MUST reject
+    bear_bounce = _build_sym_triangle_candles(
+        res_start=106.0,
+        res_slope=-0.16,
         sup_start=86.0,
-        sup_slope=0.25,
+        sup_slope=+0.20,
         pat_len=43,
-        breakout_close_offset=+2.0,
-        breakout_vol=220_000,
+        pre_bars=45,
+        pre_start_price=155.0,
+        pre_end_price=92.0,
+        breakout_close_offset=-0.5,
     )
-    last_bo_date = dt.date.fromisoformat(base_bo[-1][0])
-    extra_dates = [(last_bo_date + dt.timedelta(days=k + 1)).isoformat() for k in range(r_offset)]
-
-    pullback_mid = []
-    for k in range(r_offset - 1):
-        px_close = round(101.2 - 0.35 * k, 2)
-        pullback_mid.append(
-            _generate_synthetic_candle(extra_dates[k], round(px_close + 0.3, 2), round(px_close + 0.5, 2), round(100.2, 2), px_close, 95_000)
-        )
-
-    # 1. Valid Bullish Candle Bounce on Retest
-    retest_green = list(base_bo) + list(pullback_mid) + [
-        _generate_synthetic_candle(extra_dates[-1], 100.15, 101.35, 99.75, 101.10, 110_000)
-    ]
-    res_rt = detect_ascending_triangle("ASCRTGOOD", "Asc Retest Good Ltd.", retest_green, timeframe="daily")
-    assert res_rt is not None
-    assert res_rt["status"] == "Retest Entry"
-    assert res_rt["development_stage"] == "Bullish Breakout Retest"
-    assert res_rt["direction"] == "BULLISH_BUY_ONLY"
-
-    # 2. Valid Doji / Bullish Rejection Hammer at Retest Zone (matching video pattern)
-    retest_doji = list(base_bo) + list(pullback_mid) + [
-        _generate_synthetic_candle(extra_dates[-1], 100.55, 100.70, 99.70, 100.55, 110_000)
-    ]
-    res_doji = detect_ascending_triangle("ASCRTDOJI", "Asc Retest Doji Ltd.", retest_doji, timeframe="daily")
-    assert res_doji is not None
-    assert res_doji["status"] == "Retest Entry"
-
-    # 3. Retest alone without bullish reaction (weak red closing down with minimal lower wick) -> rejected
-    retest_weak = list(base_bo) + list(pullback_mid) + [
-        _generate_synthetic_candle(extra_dates[-1], 101.00, 101.10, 100.05, 100.15, 100_000)
-    ]
-    assert detect_ascending_triangle("ASCRTWEAK", "Asc Retest Weak Ltd.", retest_weak, timeframe="daily") is None
-
-    # 4. Failed Retest plunging deep back inside triangle below resistance support -> rejected
-    retest_plunge = list(base_bo) + list(pullback_mid) + [
-        _generate_synthetic_candle(extra_dates[-1], 100.30, 101.20, 96.00, 101.00, 110_000)
-    ]
-    assert detect_ascending_triangle("ASCRTFAIL", "Asc Retest Plunge Ltd.", retest_plunge, timeframe="daily") is None
-
-    # 5. Retest following weak/low-volume breakout -> rejected
-    weak_bo = _build_asc_triangle_candles(
-        sup_start=86.0,
-        sup_slope=0.25,
-        pat_len=43,
-        breakout_close_offset=+2.0,
-        breakout_vol=75_000,
-    )
-    retest_low_vol = list(weak_bo) + list(pullback_mid) + [
-        _generate_synthetic_candle(extra_dates[-1], 100.15, 101.35, 99.75, 101.10, 110_000)
-    ]
-    assert detect_ascending_triangle("ASCRTLV", "Asc Low Vol Retest Ltd.", retest_low_vol, timeframe="daily") is None
+    assert detect_symmetrical_triangle("BEARVBOT", "Bear Bounce VBottom Ltd.", bear_bounce, timeframe="daily") is None
 
 
-def test_ascending_triangle_weekly_and_math_preservation():
-    """Verify Weekly Ascending Triangle detection and exact preservation of existing trade formulas."""
-    from patterns.config import ASC_MIN_WEEKLY_BARS, ASC_MAX_WEEKLY_BARS, ASC_MIN_RR
-
-    w_len = max(24, min(ASC_MAX_WEEKLY_BARS - 2, ASC_MIN_WEEKLY_BARS + 10))
-    w_sup_slope = 11.2 / max(1, w_len - 1)
-    w_h0 = 3
-    w_h1 = max(8, int(round(w_len * 0.42)))
-    w_h2 = max(w_h1 + 5, int(round(w_len * 0.72)))
-    w_l1 = max(5, int(round(w_len * 0.25)))
-    w_l2 = max(w_h1 + 2, int(round(w_len * 0.56)))
-    w_l3 = min(w_len - 4, max(w_h2 + 2, int(round(w_len * 0.84))))
-
-    weekly_candles = _build_asc_triangle_candles(
-        res_start=100.0,
-        res_slope=0.0,
-        sup_start=86.0,
-        sup_slope=w_sup_slope,
-        pat_len=w_len,
-        pre_bars=25,
-        pre_start_price=70.0,
-        pre_end_price=91.0,
-        high_pivots=(w_h0, w_h1, w_h2),
-        low_pivots=(0, w_l1, w_l2, w_l3),
-        timeframe="weekly",
-        breakout_close_offset=+0.75,
-        breakout_vol=220_000,
-    )
-    res_w = detect_ascending_triangle("WEEKASC", "Weekly Asc Triangle Ltd.", weekly_candles, timeframe="weekly")
-    assert res_w is not None
-    assert res_w["timeframe"] == "Weekly"
-    assert res_w["status"] == "Confirmed Breakout"
-    assert res_w["direction"] == "BULLISH_BUY_ONLY"
-
-    expected_entry = round(float(weekly_candles[-1][4]), 2)
-    assert res_w["buy_price"] == expected_entry
-    assert res_w["stop_loss"] < res_w["buy_price"]
-    assert res_w["target"] == pytest.approx(round(res_w["buy_price"] + res_w["triangle_height"], 2), abs=0.01)
-    expected_rr = round((res_w["target"] - res_w["buy_price"]) / (res_w["buy_price"] - res_w["stop_loss"]), 2)
-    assert res_w["rr_ratio"] == pytest.approx(expected_rr, abs=0.01)
-    assert res_w["rr_ratio"] >= ASC_MIN_RR
-    assert 72 <= res_w["confidence"] <= 98
-
-
-def test_triangles_ignore_internal_minor_swings():
-    """Real NSE consolidations often contain minor interior bounces; boundary selection should still detect clean outer structure."""
-    # 1. Ascending Triangle with internal mid-coil bounce lows/highs
-    asc_c = _build_asc_triangle_candles(
-        res_start=100.0,
-        res_slope=0.0,
-        sup_start=86.0,
-        sup_slope=0.28,
-        pat_len=43,
-        breakout_close_offset=+0.8,
-        breakout_vol=220_000,
-    )
-    # Inject a minor interior dip-peak at x=14 (well below 100 ceiling) and minor higher-low bounce at x=21 (above rising support)
-    d14, _, _, l14, _, v14 = asc_c[40 + 14]
-    asc_c[40 + 14] = _generate_synthetic_candle(d14, 93.2, 95.8, l14, 94.0, v14)
-    d13, o13, h13, _, c13, v13 = asc_c[40 + 13]
-    asc_c[40 + 13] = _generate_synthetic_candle(d13, o13, h13, 91.5, c13, v13)
-    d15, o15, h15, _, c15, v15 = asc_c[40 + 15]
-    asc_c[40 + 15] = _generate_synthetic_candle(d15, o15, h15, 91.8, c15, v15)
-
-    res_asc = detect_ascending_triangle("ASCINT", "Asc Internal Swing Ltd.", asc_c, timeframe="daily")
-    assert res_asc is not None
-    assert res_asc["status"] == "Confirmed Breakout"
-    assert res_asc["resistance_level"] == pytest.approx(100.0, abs=1.0)
-
-    # 2. Symmetrical Triangle with a minor internal pullback high well inside upper boundary
+def test_symmetrical_triangle_ignores_internal_minor_swings():
+    """Real NSE consolidations often contain minor interior bounces; boundary selection still detects clean outer body structure."""
     sym_c = _build_sym_triangle_candles(
         res_start=110.0,
         res_slope=-0.18,
@@ -1513,7 +1177,7 @@ def test_triangles_ignore_internal_minor_swings():
         breakout_close_offset=+1.5,
         breakout_vol=1_800_000,
     )
-    # Force minor interior peak at x=10 (high 101.5 < upper 108.2; adjacent bars strictly lower)
+    # Force minor interior peak at x=10 (well inside upper body boundary; adjacent bars strictly lower)
     for ox, hi, lo in [(8, 99.0, 95.0), (9, 100.2, 96.2), (10, 101.5, 97.5), (11, 99.8, 95.8), (12, 99.4, 95.4)]:
         dx, _, _, _, _, vx = sym_c[40 + ox]
         sym_c[40 + ox] = _generate_synthetic_candle(dx, hi - 1.2, hi, lo, hi - 0.5, vx)
@@ -1589,93 +1253,113 @@ def test_high_52w_daily_and_weekly():
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# 9. RANGE BREAKOUT SCANNER TESTS (DAILY >= 5 BARS, WEEKLY >= 3-4 BARS)
+# 9. CUP & HANDLE SCANNER TESTS (DAILY & WEEKLY, TEXTBOOK U-SHAPE)
 # ═══════════════════════════════════════════════════════════════════════════
-def test_range_breakout_daily_and_weekly():
-    """Verifies Daily (>= 5 bar range) and Weekly (>= 3-4 bar range) Range Breakout detection."""
-    from patterns.range_breakout import detect_range_breakout, get_range_breakout_debug
+def _build_cup_and_handle_candles(
+    timeframe: str = "daily",
+    v_shape: bool = False,
+    deep_handle: bool = False,
+    with_breakout: bool = False,
+) -> list:
+    is_w = (timeframe == "weekly")
+    step_days = 7 if is_w else 1
+    base_d = dt.date(2024, 1, 5)
 
-    dates = _build_weekday_dates(45)
-    # Rising daily base up to 194.0 (disjoint from [200, 208] box so exact box length is isolated)
-    d_base = []
-    for i in range(20):
-        px = 165.0 + i * 1.4
-        d_base.append(_generate_synthetic_candle(dates[i], px - 1.5, px + 1.8, px - 1.8, px + 0.5, 100_000))
+    pre_bars = 16 if is_w else 35
+    cup_bars = 16 if is_w else 34
+    handle_bars = 4 if is_w else 7
+    total_bars = pre_bars + cup_bars + handle_bars + 5
+    dates = [(base_d + dt.timedelta(days=step_days * i)).isoformat() for i in range(total_bars)]
 
-    d_box_6 = [
-        _generate_synthetic_candle(dates[20], 201.0, 208.0, 200.0, 206.0, 90_000),
-        _generate_synthetic_candle(dates[21], 206.0, 207.2, 201.0, 202.0, 85_000),
-        _generate_synthetic_candle(dates[22], 202.0, 208.0, 200.5, 207.0, 80_000),
-        _generate_synthetic_candle(dates[23], 206.5, 207.5, 201.2, 202.5, 75_000),
-        _generate_synthetic_candle(dates[24], 202.5, 207.8, 200.8, 206.5, 70_000),
-        _generate_synthetic_candle(dates[25], 206.0, 207.6, 201.5, 207.0, 80_000),
-    ]
+    candles = []
+    # 1. Prior uptrend climbing monotonically from 70.0 to 100.0 (Left Rim)
+    for i in range(pre_bars):
+        px = 70.0 + (28.5 * i / max(1, pre_bars - 1))
+        candles.append(_generate_synthetic_candle(dates[i], px - 0.5, px + 0.7, px - 0.8, px, 130_000))
 
-    # 1. Daily Range Forming (6 bars >= 5)
-    res_form = detect_range_breakout("RNGFORM", "Range Forming Ltd.", d_base + d_box_6, timeframe="daily")
+    # Left Rim peak (confirmed body swing high at 100.0)
+    left_rim_idx = pre_bars
+    candles.append(_generate_synthetic_candle(dates[left_rim_idx], 98.8, 100.4, 98.4, 100.0, 160_000))
+
+    # 2. Cup interior (k = 1 .. cup_bars - 1)
+    mid_k = cup_bars / 2.0
+    for k in range(1, cup_bars):
+        d = dates[left_rim_idx + k]
+        t = abs(k - mid_k) / mid_k
+        if v_shape:
+            # Sharp V-spike plunging rapidly to 80.0 right at center with minimal bottom rounding
+            px = 80.0 + 20.0 * (t ** 0.35)
+            vol = 150_000
+        else:
+            # Smooth U-shaped flat/rounded bowl (t^4 spends long time near floor 80.0)
+            px = 80.0 + 20.0 * (t ** 4)
+            vol = 135_000 if k < mid_k else 175_000
+        candles.append(_generate_synthetic_candle(d, px - 0.35, px + 0.65, px - 0.65, px + 0.15, vol))
+
+    # Right Rim peak (confirmed body swing high at 99.8, matching Left Rim)
+    right_rim_idx = left_rim_idx + cup_bars
+    candles.append(_generate_synthetic_candle(dates[right_rim_idx], 98.6, 100.2, 98.2, 99.8, 185_000))
+
+    # 3. Shallow Handle pullback with volume contraction
+    for h in range(1, handle_bars + 1):
+        d = dates[right_rim_idx + h]
+        if deep_handle:
+            # Deep handle pulling below upper 38% of cup (< 92.4)
+            px = 98.5 - (12.0 * h / handle_bars)
+        else:
+            # Gentle downward drift in upper 20% (98.8 -> 97.4 -> 98.0)
+            px = 98.6 - 0.45 * min(h, 4) + (0.3 * max(0, h - 4))
+        candles.append(_generate_synthetic_candle(d, px + 0.25, px + 0.55, px - 0.55, px, 82_000))
+
+    # 4. Optional high-volume Breakout bar above 100.0 rim
+    if with_breakout:
+        d_bo = dates[right_rim_idx + handle_bars + 1]
+        candles.append(_generate_synthetic_candle(d_bo, 98.9, 103.2, 98.7, 102.6, 320_000))
+
+    return candles
+
+
+def test_cup_and_handle_daily_and_weekly():
+    """Verifies U-shaped Daily & Weekly Cup & Handle detection and V-bottom / deep-handle rejections."""
+    # 1. Daily Forming Cup & Handle
+    d_form = _build_cup_and_handle_candles(timeframe="daily", with_breakout=False)
+    res_form = detect_cup_and_handle("CUPFORM", "Cup Forming Ltd.", d_form, timeframe="daily")
     assert res_form is not None
-    assert res_form["status"] == "Range Forming"
-    assert res_form["range_bars"] == 6
-    assert res_form["range_high"] == 208.0
-    assert res_form["range_low"] == 200.0
+    assert res_form["pattern"] == "Cup & Handle"
+    assert res_form["status"] == "Cup & Handle Forming"
+    assert res_form["is_confirmed"] is False
+    assert res_form["rim_level"] == pytest.approx(100.0, abs=0.5)
+    assert 10.0 <= res_form["cup_depth_pct"] <= 36.0
+    assert res_form["handle_depth_pct"] <= 12.0
     assert len(res_form["upper_line_points"]) == 2
-    assert len(res_form["lower_line_points"]) == 2
+    assert len(res_form["lower_line_points"]) >= 5  # Multi-point U-curve points preserved
 
-    # 2. Daily Range Breakout (6-bar range + volume breakout bar)
-    d_bo = d_base + d_box_6 + [
-        _generate_synthetic_candle(dates[26], 206.8, 212.5, 206.2, 211.2, 220_000)
-    ]
-    res_bo = detect_range_breakout("RNGBO", "Range Breakout Ltd.", d_bo, timeframe="daily")
+    # 2. Daily Confirmed Cup & Handle Breakout
+    d_bo = _build_cup_and_handle_candles(timeframe="daily", with_breakout=True)
+    res_bo = detect_cup_and_handle("CUPBO", "Cup Breakout Ltd.", d_bo, timeframe="daily")
     assert res_bo is not None
-    assert res_bo["status"] == "Range Breakout"
-    assert res_bo["range_bars"] == 6
+    assert res_bo["status"] == "Cup & Handle Breakout"
     assert res_bo["is_confirmed"] is True
+    assert res_bo["vol_ratio"] >= 1.35
 
-    # 3. Daily < 5 bar box must NOT qualify
-    d_short_4 = d_base + d_box_6[:4] + [
-        _generate_synthetic_candle(dates[24], 206.8, 212.5, 206.2, 211.2, 220_000)
-    ]
-    assert detect_range_breakout("RNG4", "Short 4-Bar Daily Ltd.", d_short_4, timeframe="daily") is None
+    # 3. Sharp V-Bottom MUST be rejected (not a rounded U cup)
+    d_v = _build_cup_and_handle_candles(timeframe="daily", v_shape=True, with_breakout=False)
+    assert detect_cup_and_handle("CUPVSHP", "Sharp V Bottom Ltd.", d_v, timeframe="daily") is None
+    dbg_v = get_cup_and_handle_debug("CUPVSHP", "Sharp V Bottom Ltd.", d_v, timeframe="daily")
+    assert dbg_v["qualified"] is False
+    assert len(dbg_v["reject_reasons"]) >= 1
 
-    # 4. Weekly 3-bar and 4-bar Range Breakout
-    w_start = dt.date(2024, 1, 5)
-    w_dates = [(w_start + dt.timedelta(days=7 * i)).isoformat() for i in range(30)]
-    w_base = []
-    for i in range(15):
-        px = 155.0 + i * 2.2
-        w_base.append(_generate_synthetic_candle(w_dates[i], px - 2.0, px + 3.0, px - 3.0, px + 0.5, 450_000))
+    # 4. Deep Handle plunging into lower half of cup MUST be rejected
+    d_deep = _build_cup_and_handle_candles(timeframe="daily", deep_handle=True, with_breakout=False)
+    assert detect_cup_and_handle("CUPDEEP", "Deep Handle Ltd.", d_deep, timeframe="daily") is None
 
-    w_box_3 = [
-        _generate_synthetic_candle(w_dates[15], 202.0, 212.0, 200.0, 210.0, 420_000),
-        _generate_synthetic_candle(w_dates[16], 210.0, 211.0, 201.0, 203.0, 380_000),
-        _generate_synthetic_candle(w_dates[17], 203.0, 211.5, 200.5, 209.5, 360_000),
-    ]
-    w_bo_3 = w_base + w_box_3 + [
-        _generate_synthetic_candle(w_dates[18], 209.5, 219.0, 208.5, 217.5, 850_000)
-    ]
-    res_w3 = detect_range_breakout("WRNG3", "Weekly 3-Bar Range Ltd.", w_bo_3, timeframe="weekly")
-    assert res_w3 is not None
-    assert res_w3["timeframe"] == "Weekly"
-    assert res_w3["status"] == "Range Breakout"
-    assert res_w3["range_bars"] == 3
-
-    w_box_4 = w_box_3 + [
-        _generate_synthetic_candle(w_dates[18], 209.0, 211.8, 201.2, 208.5, 350_000),
-    ]
-    w_bo_4 = w_base + w_box_4 + [
-        _generate_synthetic_candle(w_dates[19], 208.5, 218.5, 207.8, 217.0, 850_000)
-    ]
-    res_w4 = detect_range_breakout("WRNG4", "Weekly 4-Bar Range Ltd.", w_bo_4, timeframe="weekly")
-    assert res_w4 is not None
-    assert res_w4["range_bars"] == 4
-
-    # Weekly 2-bar box must NOT qualify (< 3 bars)
-    w_bo_2 = w_base + w_box_3[:2] + [
-        _generate_synthetic_candle(w_dates[17], 209.5, 219.0, 208.5, 217.5, 850_000)
-    ]
-    assert detect_range_breakout("WRNG2", "Weekly 2-Bar Range Ltd.", w_bo_2, timeframe="weekly") is None
-    dbg_rng = get_range_breakout_debug("WRNG2", "Weekly 2-Bar Range Ltd.", w_bo_2, timeframe="weekly")
-    assert dbg_rng["qualified"] is False
+    # 5. Weekly Cup & Handle Breakout
+    w_bo = _build_cup_and_handle_candles(timeframe="weekly", with_breakout=True)
+    res_w = detect_cup_and_handle("CUPWK", "Weekly Cup Ltd.", w_bo, timeframe="weekly")
+    assert res_w is not None
+    assert res_w["timeframe"] == "Weekly"
+    assert res_w["status"] == "Cup & Handle Breakout"
+    assert res_w["is_confirmed"] is True
 
 
 def test_44ma_without_rising_and_green_filters():
@@ -1735,14 +1419,17 @@ def test_uptrend_pause_daily_and_weekly_strict():
     assert res_d3["pause_range_pct"] <= 4.0
     assert res_d3["trend_gain_pct"] >= 10.0
 
-    # 1B. 2-Bar Narrow Small-Body Pause
+    # 1B. 2-Bar and 1-Bar Pauses MUST NOT qualify (minimum 3 bars required)
     pause_2 = up_base + [
         _generate_synthetic_candle(dates[67], 153.3, 154.5, 152.5, 153.4, 130_000),
         _generate_synthetic_candle(dates[68], 153.4, 154.3, 152.6, 153.8, 120_000),
     ]
-    res_d2 = detect_uptrend_pause("UP2D", "Uptrend 2-Bar Pause Ltd.", pause_2, timeframe="daily")
-    assert res_d2 is not None
-    assert res_d2["pause_bars"] == 2
+    assert detect_uptrend_pause("UP2D", "Uptrend 2-Bar Pause Ltd.", pause_2, timeframe="daily") is None
+
+    pause_1 = up_base + [
+        _generate_synthetic_candle(dates[67], 153.3, 154.5, 152.5, 153.4, 130_000),
+    ]
+    assert detect_uptrend_pause("UP1D", "Uptrend 1-Bar Pause Ltd.", pause_1, timeframe="daily") is None
 
     # 2. Strict Rejections: Sideways, Downtrending, and Wide Directional Bars
     # 2A. Sideways stock with 3 Dojis -> MUST reject
@@ -1799,6 +1486,10 @@ def test_uptrend_pause_daily_and_weekly_strict():
     assert res_w["pause_bars"] == 3
     assert res_w["doji_count"] == 3
 
+    # Weekly 2-bar pause MUST NOT qualify (< 3 bars)
+    w_pause_2 = w_up + w_pause[47:49]
+    assert detect_uptrend_pause("UPW2", "Weekly 2-Bar Pause Ltd.", w_pause_2, timeframe="weekly") is None
+
     # Weekly downtrend -> MUST reject
     w_down = []
     for i in range(47):
@@ -1810,6 +1501,258 @@ def test_uptrend_pause_daily_and_weekly_strict():
         _generate_synthetic_candle(w_dates[49], 136.0, 137.8, 134.4, 136.1, 330_000),
     ]
     assert detect_uptrend_pause("DOWNW", "Weekly Downtrend Ltd.", w_down, timeframe="weekly") is None
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 11. WEEKLY-ONLY TRENDLINE BREAKOUT TESTS (STRONG BODY ANCHORS, NO DAILY)
+# ═══════════════════════════════════════════════════════════════════════════
+def test_trendline_breakout_weekly_only_strong_body():
+    """
+    Verifies Weekly-Only Descending Trendline Breakout:
+      - Strictly excludes Daily timeframe (returns None + diagnostic)
+      - Draws descending trendline strictly across strong candle bodies (ignoring tall wicks)
+      - Detects both Near Trendline (Forming) and Confirmed Breakout
+      - Rejects weak/pin-bar wick spikes that lack strong candle bodies
+    """
+    w_start = dt.date(2024, 1, 5)
+    w_dates = [(w_start + dt.timedelta(days=7 * i)).isoformat() for i in range(85)]
+
+    def _tl(idx: int) -> float:
+        return 400.0 - 1.5 * idx
+
+    candles = []
+    # Initial climb leading into first strong-body peak at idx=15 (tl(15) = 377.5)
+    for i in range(15):
+        px = 310.0 + i * 4.2
+        candles.append(_generate_synthetic_candle(w_dates[i], px - 4.0, px + 3.0, px - 6.0, px, 450_000))
+
+    # Build bars 15..77 along tl(i) = 400 - 1.5*i with strong-body peaks at 15, 38, 60 (plus tall upper wicks!)
+    anchors = {15: _tl(15) + 14.5, 38: _tl(38) + 10.0, 60: _tl(60) + 8.0}
+    valleys = [(15, 38, 26.5, 11.5), (38, 60, 49.0, 11.0), (60, 78, 68.5, 8.5)]
+
+    for i in range(15, 78):
+        if i in anchors:
+            b_hi = _tl(i)
+            b_lo = b_hi - 14.0
+            candles.append(_generate_synthetic_candle(w_dates[i], b_lo, anchors[i], b_lo - 2.0, b_hi, 520_000))
+        else:
+            # Smooth bowl staying cleanly below trendline, climbing into bar 77 near trendline
+            offset_drop = 15.0
+            for s_i, e_i, mid_v, half_w in valleys:
+                if s_i < i < e_i:
+                    v = abs(i - mid_v) / half_w
+                    offset_drop = 26.0 * (1.0 - min(1.0, v * v)) + 5.0
+                    break
+            c_val = _tl(i) - offset_drop
+            candles.append(_generate_synthetic_candle(w_dates[i], c_val - 3.5, c_val + 2.5, c_val - 5.5, c_val, 420_000))
+
+    # Set bar 77 (near trendline 284.5): green bar coiling within 2.5% below descending line
+    candles[77] = _generate_synthetic_candle(w_dates[77], 273.0, 280.0, 271.5, 278.5, 450_000)
+
+    # 1. Daily timeframe MUST be rejected (Weekly only)
+    assert detect_trendline_breakout("TL_DAILY", "Daily Reject Ltd.", candles, timeframe="daily") is None
+    dbg_daily = get_trendline_breakout_debug("TL_DAILY", "Daily Reject Ltd.", candles, timeframe="daily")
+    assert dbg_daily["qualified"] is False
+    assert any("weekly" in r.lower() for r in dbg_daily["reject_reasons"])
+
+    # 2. Weekly Forming Watchlist (Near Trendline Breakout)
+    res_form = detect_trendline_breakout("TLFORM", "Weekly TL Forming Ltd.", candles, timeframe="weekly")
+    assert res_form is not None
+    assert res_form["timeframe"] == "Weekly"
+    assert res_form["status"] == "Near Trendline"
+    assert res_form["is_confirmed"] is False
+    assert res_form["touches"] == 3
+    # Must anchor strictly to strong body 377.5, NOT wick high 392.0!
+    assert res_form["upper_line_points"][0]["value"] == pytest.approx(377.5, abs=0.5)
+    assert res_form["upper_touches"][0]["price"] == pytest.approx(377.5, abs=0.5)
+
+    # 3. Weekly Confirmed Breakout on bar 78 (tl(78) = 283.0)
+    bo_candles = list(candles) + [
+        _generate_synthetic_candle(w_dates[78], 278.5, 298.0, 277.0, 295.0, 900_000)
+    ]
+    res_bo = detect_trendline_breakout("TLBO", "Weekly TL Breakout Ltd.", bo_candles, timeframe="weekly")
+    assert res_bo is not None
+    assert res_bo["timeframe"] == "Weekly"
+    assert res_bo["status"] == "Trendline Breakout"
+    assert res_bo["is_confirmed"] is True
+    assert res_bo["touches"] == 3
+    assert res_bo["upper_line_points"][0]["value"] == pytest.approx(377.5, abs=0.5)
+    assert len(res_bo["markers"]) == 1
+
+    # 4. Weak pin-bar / thin-doji wick spikes at all anchor peaks (no strong bodies) -> MUST reject
+    weak_candles = list(bo_candles)
+    for idx in (15, 38, 60):
+        b_hi = _tl(idx)
+        weak_candles[idx] = _generate_synthetic_candle(w_dates[idx], b_hi - 0.8, b_hi + 22.0, b_hi - 18.0, b_hi, 520_000)
+    assert detect_trendline_breakout("TLWEAK", "Weak Wick Anchor Ltd.", weak_candles, timeframe="weekly") is None
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 12. 1H & 4H INTRADAY LIQUIDITY SCANNER TESTS
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _build_nse_intraday_timestamps(num_days: int, slots: tuple, start: dt.date = dt.date(2024, 1, 1)) -> list:
+    timestamps = []
+    for d in _build_weekday_dates(num_days, start=start):
+        for hhmm in slots:
+            timestamps.append(f"{d} {hhmm}")
+    return timestamps
+
+
+def _aggregate_daily_from_intraday(intraday_candles: list) -> list:
+    daily = []
+    cur_day = None
+    o = h = l = c = v = 0.0
+    for row in intraday_candles:
+        day_str = str(row[0])[:10]
+        if day_str != cur_day:
+            if cur_day is not None:
+                daily.append([cur_day, o, h, l, c, v])
+            cur_day = day_str
+            o, h, l, c, v = float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[5])
+        else:
+            h = max(h, float(row[2]))
+            l = min(l, float(row[3]))
+            c = float(row[4])
+            v += float(row[5])
+    if cur_day is not None:
+        daily.append([cur_day, o, h, l, c, v])
+    return daily
+
+
+def _build_96bar_liquidity_sequence(timestamps: list, bar_vol: float, sweep_vol: float, fvg_vol: float) -> list:
+    """Builds the 96-bar EQL-sweep -> Displacement+MSS+FVG -> Confirmed BUY sequence over given timestamps."""
+    candles = []
+    for i in range(90):
+        t = timestamps[i]
+        if i in (25, 45):
+            h = 290.0 if i == 25 else 290.1
+            candles.append(_generate_synthetic_candle(t, 282.0, h, 280.0, 286.0, bar_vol))
+        elif i in (23, 24, 26, 27, 43, 44, 46, 47):
+            candles.append(_generate_synthetic_candle(t, 275.0, 281.0, 272.0, 277.0, bar_vol))
+        elif i in (35, 70):
+            lo = 225.0 if i == 35 else 225.2
+            candles.append(_generate_synthetic_candle(t, 229.0, 232.0, lo, 230.0, bar_vol))
+        elif i in (33, 34, 36, 37, 68, 69, 71, 72):
+            candles.append(_generate_synthetic_candle(t, 233.0, 236.0, 229.5, 234.0, bar_vol))
+        elif i == 80:
+            candles.append(_generate_synthetic_candle(t, 236.0, 240.0, 235.0, 238.0, bar_vol))
+        elif i in (78, 79, 81, 82):
+            candles.append(_generate_synthetic_candle(t, 233.0, 236.0, 231.0, 234.0, bar_vol))
+        elif 83 <= i <= 89:
+            px = 234.0 - (i - 83) * 0.9
+            candles.append(_generate_synthetic_candle(t, px + 0.6, px + 1.4, px - 0.8, px, bar_vol))
+        else:
+            candles.append(_generate_synthetic_candle(t, 246.0, 250.0, 243.0, 247.0, bar_vol))
+
+    # Bar 90: SSL sweep below 225.0 and reclaim
+    candles.append(_generate_synthetic_candle(timestamps[90], 228.0, 229.0, 221.0, 226.5, sweep_vol))
+    # Bars 91-93: Displacement + Bullish MSS (> 240.0) + FVG [231.0, 237.0]
+    candles.append(_generate_synthetic_candle(timestamps[91], 226.5, 231.0, 226.0, 230.0, bar_vol * 1.2))
+    candles.append(_generate_synthetic_candle(timestamps[92], 230.2, 241.5, 229.8, 240.8, fvg_vol))
+    candles.append(_generate_synthetic_candle(timestamps[93], 240.8, 244.0, 237.0, 243.0, bar_vol * 1.3))
+    # Bar 94: Retrace into FVG
+    candles.append(_generate_synthetic_candle(timestamps[94], 242.0, 242.5, 233.5, 234.2, bar_vol))
+    # Bar 95: Bullish confirmation inside FVG
+    candles.append(_generate_synthetic_candle(timestamps[95], 234.5, 239.5, 233.8, 238.5, fvg_vol))
+    return candles
+
+
+def test_liquidity_1h_and_4h_intraday():
+    """
+    Verifies NSE 1H -> 4H session resampling plus 1H and 4H Liquidity Scanner detection,
+    intraday timestamp preservation ("YYYY-MM-DD HH:MM"), and HTF context labels.
+    """
+    # 1. Verify resample_to_4h splits NSE session into [09:15..12:15] and [13:15..15:15]
+    sample_1h = [
+        ["2024-01-02 09:15", 100.0, 104.0, 99.0, 102.0, 10_000],
+        ["2024-01-02 10:15", 102.0, 106.0, 101.0, 103.5, 12_000],
+        ["2024-01-02 11:15", 103.5, 105.0, 100.5, 104.0, 8_000],
+        ["2024-01-02 12:15", 104.0, 107.0, 103.0, 105.5, 11_000],
+        ["2024-01-02 13:15", 105.5, 109.0, 104.5, 108.0, 15_000],
+        ["2024-01-02 14:15", 108.0, 110.5, 107.0, 109.0, 9_000],
+        ["2024-01-02 15:15", 109.0, 111.0, 108.0, 110.2, 16_000],
+    ]
+    sample_4h = resample_to_4h(sample_1h)
+    assert len(sample_4h) == 2
+    assert sample_4h[0] == ["2024-01-02 09:15", 100.0, 107.0, 99.0, 105.5, 41_000.0]
+    assert sample_4h[1] == ["2024-01-02 13:15", 105.5, 111.0, 104.5, 110.2, 40_000.0]
+
+    # 2. 1H Liquidity Setup with 4H HTF confluence (24 NSE trading days -> 168 hourly bars)
+    nse_1h_slots = ("09:15", "10:15", "11:15", "12:15", "13:15", "14:15", "15:15")
+    ts_1h = _build_nse_intraday_timestamps(24, nse_1h_slots)
+    prefix_1h = [
+        _generate_synthetic_candle(t, 246.0, 249.5, 243.5, 247.0, 120_000)
+        for t in ts_1h[:72]
+    ]
+    seq_1h = _build_96bar_liquidity_sequence(ts_1h[72:168], bar_vol=120_000, sweep_vol=220_000, fvg_vol=280_000)
+    h1_candles = prefix_1h + seq_1h
+    h4_htf_from_1h = resample_to_4h(h1_candles)
+    daily_filter_1h = _aggregate_daily_from_intraday(h1_candles)
+
+    setup_1h = detect_liquidity_setup(
+        "LIQ1H",
+        "Hourly Liquidity Ltd.",
+        h1_candles,
+        htf_candles=h4_htf_from_1h,
+        timeframe="1h",
+        daily_candles_for_filter=daily_filter_1h,
+    )
+    assert setup_1h is not None
+    assert setup_1h["timeframe"] == "1H"
+    assert setup_1h["stage"] == "CONFIRMED BUY"
+    assert setup_1h["status"] == "Confirmed BUY"
+    assert len(setup_1h["sweep_date"]) == 16 and ":" in setup_1h["sweep_date"]
+    assert len(setup_1h["reclaim_date"]) == 16 and ":" in setup_1h["reclaim_date"]
+    assert len(setup_1h["mss_date"]) == 16 and ":" in setup_1h["mss_date"]
+    assert len(setup_1h["fvg_date"]) == 16 and ":" in setup_1h["fvg_date"]
+    assert all(len(str(m["time"])) == 16 and ":" in str(m["time"]) for m in setup_1h["markers"])
+    assert setup_1h["htf_timeframe"] == "4H"
+    assert "4H Range" in setup_1h["htf_context"]
+
+    ok_1h, _, _ = passes_liquidity_filter(h1_candles, timeframe="1h")
+    assert ok_1h is True
+
+    mgr = LiquiditySignalManager(persist=False)
+    rec = mgr.reconcile_scan("1h", [setup_1h], candle_map={"LIQ1H": h1_candles})
+    assert len(rec["new_alerts"]) == 1
+    assert len(mgr.active_signals) == 1
+    assert list(mgr.active_signals.values())[0]["timeframe"] == "1H"
+
+    # 3. 4H Liquidity Setup with Daily HTF confluence (53 NSE days -> 106 4H bars)
+    nse_4h_slots = ("09:15", "13:15")
+    ts_4h = _build_nse_intraday_timestamps(53, nse_4h_slots)
+    prefix_4h = [
+        _generate_synthetic_candle(t, 246.0, 249.5, 243.5, 247.0, 350_000)
+        for t in ts_4h[:10]
+    ]
+    seq_4h = _build_96bar_liquidity_sequence(ts_4h[10:106], bar_vol=350_000, sweep_vol=550_000, fvg_vol=750_000)
+    h4_candles = prefix_4h + seq_4h
+    daily_htf_from_4h = _aggregate_daily_from_intraday(h4_candles)
+
+    setup_4h = detect_liquidity_setup(
+        "LIQ4H",
+        "FourHour Liquidity Ltd.",
+        h4_candles,
+        htf_candles=daily_htf_from_4h,
+        timeframe="4h",
+        daily_candles_for_filter=daily_htf_from_4h,
+    )
+    assert setup_4h is not None
+    assert setup_4h["timeframe"] == "4H"
+    assert setup_4h["stage"] == "CONFIRMED BUY"
+    assert len(setup_4h["sweep_date"]) == 16 and ":" in setup_4h["sweep_date"]
+    assert len(setup_4h["reclaim_date"]) == 16 and ":" in setup_4h["reclaim_date"]
+    assert len(setup_4h["mss_date"]) == 16 and ":" in setup_4h["mss_date"]
+    assert len(setup_4h["fvg_date"]) == 16 and ":" in setup_4h["fvg_date"]
+    assert all(len(str(m["time"])) == 16 and ":" in str(m["time"]) for m in setup_4h["markers"])
+    assert setup_4h["htf_timeframe"] == "Daily"
+    assert "Daily Range" in setup_4h["htf_context"]
+
+    ok_4h, _, _ = passes_liquidity_filter(h4_candles, timeframe="4h")
+    assert ok_4h is True
+
+
 
 
 

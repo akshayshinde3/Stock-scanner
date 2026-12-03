@@ -19,6 +19,20 @@ from typing import Any, Dict, List, Optional
 from patterns.config import LIQ_MAX_HISTORY_RECORDS, LIQ_MAX_SETUP_AGE_BARS
 
 
+def _bar_key(val: Any) -> str:
+    s = str(val).strip()
+    return s[:16] if len(s) >= 16 else s[:10]
+
+
+def _format_tf_label(timeframe: str) -> str:
+    tl = timeframe.lower().strip()
+    if tl in ("1h", "1hr", "60m", "hourly"):
+        return "1H"
+    if tl in ("4h", "4hr", "240m"):
+        return "4H"
+    return tl.capitalize()
+
+
 class LiquiditySignalManager:
     """Thread-safe signal lifecycle manager for Liquidity Scanner."""
 
@@ -88,7 +102,7 @@ class LiquiditySignalManager:
             return 0
         count = 0
         for c in candles:
-            d = str(c[0])[:10]
+            d = _bar_key(c[0])
             if d > start_date and d <= end_date:
                 count += 1
         return count
@@ -160,7 +174,7 @@ class LiquiditySignalManager:
           - Emits deduplicated new alerts
         Returns {"new_alerts": [...], "active_count": int, "history_count": int}.
         """
-        tf_norm = timeframe.capitalize()
+        tf_norm = _format_tf_label(timeframe)
         candle_map = candle_map or {}
         new_alerts: List[Dict[str, Any]] = []
         seen_keys = set()
@@ -173,7 +187,7 @@ class LiquiditySignalManager:
 
                 candles = candle_map.get(sym)
                 bar_date = scan_date or setup.get("pattern_end_date") or (
-                    str(candles[-1][0])[:10] if candles else ""
+                    _bar_key(candles[-1][0]) if candles else ""
                 )
 
                 existing = self.active_signals.get(key)
@@ -186,7 +200,8 @@ class LiquiditySignalManager:
                     existing = None
 
                 if existing is None:
-                    sig_id = f"LIQ-{sym}-{tf_norm[:1]}-{uuid.uuid4().hex[:6].upper()}"
+                    tf_tag = tf_norm if tf_norm in ("1H", "4H") else tf_norm[:1]
+                    sig_id = f"LIQ-{sym}-{tf_tag}-{uuid.uuid4().hex[:6].upper()}"
                     rec = {
                         "signal_id": sig_id,
                         "symbol": sym,
@@ -284,7 +299,7 @@ class LiquiditySignalManager:
                 sym = rec["symbol"]
                 candles = candle_map.get(sym)
                 latest_bar = candles[-1] if candles else None
-                cur_date = scan_date or (str(latest_bar[0])[:10] if latest_bar else rec.get("last_updated_date", ""))
+                cur_date = scan_date or (_bar_key(latest_bar[0]) if latest_bar else rec.get("last_updated_date", ""))
 
                 outcome = "Expired (Inactive)"
                 if latest_bar:
@@ -330,7 +345,7 @@ class LiquiditySignalManager:
             }
 
     def get_snapshot(self, timeframe: Optional[str] = None, limit: int = 50) -> Dict[str, Any]:
-        tf_norm = timeframe.capitalize() if timeframe else None
+        tf_norm = _format_tf_label(timeframe) if timeframe else None
         with self._lock:
             hist = [
                 h for h in self.history

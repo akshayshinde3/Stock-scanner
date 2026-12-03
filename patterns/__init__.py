@@ -1,5 +1,5 @@
 """
-patterns package — Geometry, Ascending Triangle, Symmetrical Triangle, Pole & Flag
+patterns package — Geometry, Symmetrical Triangle, Cup & Handle, Pole & Flag, Liquidity, 52W High & Uptrend Pause
 """
 
 from patterns.config import (
@@ -7,7 +7,6 @@ from patterns.config import (
     DIST_MAX,
     TOLERANCE_PRICE_PCT,
     TOLERANCE_ATR_MULT,
-    ASC_MIN_RR,
     SYM_MIN_RR,
     FLAG_MIN_RR,
 )
@@ -20,18 +19,24 @@ from patterns.geometry import (
     line_value,
     compute_tolerance,
     resample_to_weekly,
-)
-from patterns.ascending_triangle import (
-    detect_ascending_triangle,
-    get_ascending_triangle_debug,
+    resample_to_4h,
+    resample_to_monthly,
 )
 from patterns.symmetrical_triangle import (
     detect_symmetrical_triangle,
     get_symmetrical_triangle_debug,
 )
+from patterns.cup_and_handle import (
+    detect_cup_and_handle,
+    get_cup_and_handle_debug,
+)
 from patterns.pole_and_flag import (
     detect_pole_and_flag,
     get_pole_and_flag_debug,
+)
+from patterns.trendline_breakout import (
+    detect_trendline_breakout,
+    get_trendline_breakout_debug,
 )
 from patterns.liquidity import (
     PRESETUP_STATUSES,
@@ -52,10 +57,6 @@ from patterns.high_52w import (
     detect_high_52w,
     get_high_52w_debug,
 )
-from patterns.range_breakout import (
-    detect_range_breakout,
-    get_range_breakout_debug,
-)
 from patterns.uptrend_pause import (
     detect_uptrend_pause,
     get_uptrend_pause_debug,
@@ -66,7 +67,6 @@ __all__ = [
     "DIST_MAX",
     "TOLERANCE_PRICE_PCT",
     "TOLERANCE_ATR_MULT",
-    "ASC_MIN_RR",
     "SYM_MIN_RR",
     "FLAG_MIN_RR",
     "atr",
@@ -77,13 +77,16 @@ __all__ = [
     "line_value",
     "compute_tolerance",
     "resample_to_weekly",
+    "resample_to_4h",
     "resample_to_monthly",
-    "detect_ascending_triangle",
-    "get_ascending_triangle_debug",
     "detect_symmetrical_triangle",
     "get_symmetrical_triangle_debug",
+    "detect_cup_and_handle",
+    "get_cup_and_handle_debug",
     "detect_pole_and_flag",
     "get_pole_and_flag_debug",
+    "detect_trendline_breakout",
+    "get_trendline_breakout_debug",
     "PRESETUP_STATUSES",
     "passes_liquidity_filter",
     "identify_liquidity_levels",
@@ -99,8 +102,6 @@ __all__ = [
     "LiquiditySignalManager",
     "detect_high_52w",
     "get_high_52w_debug",
-    "detect_range_breakout",
-    "get_range_breakout_debug",
     "detect_uptrend_pause",
     "get_uptrend_pause_debug",
 ]

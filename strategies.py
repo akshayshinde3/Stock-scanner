@@ -51,17 +51,21 @@ from patterns.geometry import (
     compute_tolerance,
     resample_to_weekly,
 )
-from patterns.ascending_triangle import (
-    detect_ascending_triangle,
-    get_ascending_triangle_debug,
-)
 from patterns.symmetrical_triangle import (
     detect_symmetrical_triangle,
     get_symmetrical_triangle_debug,
 )
+from patterns.cup_and_handle import (
+    detect_cup_and_handle,
+    get_cup_and_handle_debug,
+)
 from patterns.pole_and_flag import (
     detect_pole_and_flag,
     get_pole_and_flag_debug,
+)
+from patterns.trendline_breakout import (
+    detect_trendline_breakout,
+    get_trendline_breakout_debug,
 )
 from patterns.liquidity import (
     detect_liquidity_setup,
@@ -70,10 +74,6 @@ from patterns.liquidity import (
 from patterns.high_52w import (
     detect_high_52w,
     get_high_52w_debug,
-)
-from patterns.range_breakout import (
-    detect_range_breakout,
-    get_range_breakout_debug,
 )
 from patterns.uptrend_pause import (
     detect_uptrend_pause,
@@ -509,25 +509,36 @@ def get_strategy_debug(
     symbol: str,
     company: str,
     candles: list,
-    strategy: str = "ascending",
+    strategy: str = "symmetrical",
     timeframe: str = "daily",
     daily_candles: Optional[list] = None,
     weekly_candles: Optional[list] = None,
+    htf_candles: Optional[list] = None,
 ) -> Dict[str, Any]:
     """
     Returns detailed diagnostics and reject reasons for a stock and strategy.
     """
     strat = strategy.lower().strip()
-    if strat in ["ascending", "asc", "ascending_triangle"]:
-        return get_ascending_triangle_debug(symbol, company, candles, timeframe=timeframe)
-    elif strat in ["symmetrical", "symm", "symmetrical_triangle"]:
+    if strat in ["symmetrical", "symm", "symmetrical_triangle"]:
         return get_symmetrical_triangle_debug(symbol, company, candles, timeframe=timeframe)
+    elif strat in ["cup_and_handle", "cup", "cuphandle"]:
+        return get_cup_and_handle_debug(symbol, company, candles, timeframe=timeframe)
     elif strat in ["pole_and_flag", "flag", "pole"]:
         return get_pole_and_flag_debug(symbol, company, candles, timeframe=timeframe)
+    elif strat in ["trendline_breakout", "trendline", "tl_breakout"]:
+        tf_eval = "weekly"
+        eval_c = weekly_candles if weekly_candles is not None else candles
+        if timeframe.lower().strip() != "weekly" and weekly_candles is None:
+            return get_trendline_breakout_debug(symbol, company, candles, timeframe=timeframe)
+        return get_trendline_breakout_debug(symbol, company, eval_c, timeframe=tf_eval)
     elif strat in ["44ma", "ma44"]:
         return get_44ma_debug(symbol, company, candles, timeframe=timeframe)
     elif strat in ["liquidity", "liq", "liquidity_scanner"]:
-        htf = weekly_candles if timeframe.lower() == "daily" else None
+        tf_l = timeframe.lower().strip()
+        if tf_l in ("1h", "1hr", "4h", "4hr", "60m", "240m"):
+            htf = htf_candles
+        else:
+            htf = htf_candles if htf_candles is not None else (weekly_candles if tf_l == "daily" else None)
         return get_liquidity_debug(
             symbol,
             company,
@@ -538,8 +549,6 @@ def get_strategy_debug(
         )
     elif strat in ["high52", "52w_high", "high_52w", "52week"]:
         return get_high_52w_debug(symbol, company, candles, timeframe=timeframe)
-    elif strat in ["range_breakout", "range", "rangebreakout"]:
-        return get_range_breakout_debug(symbol, company, candles, timeframe=timeframe)
     elif strat in ["uptrend_pause", "pause", "doji_pause"]:
         return get_uptrend_pause_debug(symbol, company, candles, timeframe=timeframe)
     else:

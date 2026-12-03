@@ -68,6 +68,8 @@ from patterns.config import (
     LIQ_MIN_ACTIVE_VOL_DAYS,
     LIQ_MIN_AVG_TRADED_VALUE_20D,
     LIQ_MIN_CONSISTENT_VOL_DAYS,
+    LIQ_MIN_1H_BARS,
+    LIQ_MIN_4H_BARS,
     LIQ_MIN_DAILY_BARS,
     LIQ_MIN_PRICE,
     LIQ_MIN_RR,
@@ -97,6 +99,7 @@ from patterns.geometry import (
     confirmed_pivots,
     fit_line_through_pivots,
     line_value,
+    resample_to_4h,
     resample_to_monthly,
     resample_to_weekly,
     touches_on_line,
@@ -109,6 +112,58 @@ PRESETUP_STATUSES = (
     "Liquidity Swept – Awaiting Confirmation",
     "Bullish Setup Developing",
 )
+
+
+def _bar_key(val: Any) -> str:
+    """Preserves full 'YYYY-MM-DD HH:MM' for intraday bars and 'YYYY-MM-DD' for daily/weekly."""
+    s = str(val).strip()
+    return s[:16] if len(s) >= 16 else s[:10]
+
+
+def _normalize_liq_tf(timeframe: str) -> str:
+    tl = timeframe.lower().strip()
+    if tl in ("1h", "1hr", "60m", "hourly"):
+        return "1h"
+    if tl in ("4h", "4hr", "240m"):
+        return "4h"
+    return tl
+
+
+def _format_tf_label(tf: str) -> str:
+    tn = _normalize_liq_tf(tf)
+    if tn == "1h":
+        return "1H"
+    if tn == "4h":
+        return "4H"
+    return tn.capitalize()
+
+
+def _resample_intraday_to_daily(candles: list) -> list:
+    """Aggregates chronological intraday candles into daily OHLCV bars for 4H->Daily HTF fallback."""
+    if not candles:
+        return []
+    daily = []
+    cur_d = ""
+    d_o = d_h = d_l = d_c = 0.0
+    d_v = 0
+    for row in candles:
+        d_str = str(row[0]).strip()[:10]
+        o, h, l, c, v = float(row[1]), float(row[2]), float(row[3]), float(row[4]), int(row[5])
+        if d_str != cur_d:
+            if cur_d:
+                daily.append([cur_d, round(d_o, 2), round(d_h, 2), round(d_l, 2), round(d_c, 2), d_v])
+            cur_d = d_str
+            d_o, d_h, d_l, d_c, d_v = o, h, l, c, v
+        else:
+            if h > d_h:
+                d_h = h
+            if l < d_l:
+                d_l = l
+            d_c = c
+            d_v += v
+    if cur_d:
+        daily.append([cur_d, round(d_o, 2), round(d_h, 2), round(d_l, 2), round(d_c, 2), d_v])
+    return daily
 
 
 def _current_ist_dt() -> dt.datetime:
@@ -158,20 +213,31 @@ def passes_liquidity_filter(
       - Consistent trading volume (exclude illiquid / frozen / penny stocks)
       - Exclude stocks with insufficient historical data
     """
-    is_weekly = timeframe.lower() == "weekly"
-    req_bars = min_bars if min_bars is not None else (LIQ_MIN_WEEKLY_BARS if is_weekly else LIQ_MIN_DAILY_BARS)
+    tf_norm = _normalize_liq_tf(timeframe)
+    is_weekly = tf_norm == "weekly"
+    if min_bars is not None:
+        req_bars = min_bars
+    elif tf_norm == "1h":
+        req_bars = LIQ_MIN_1H_BARS
+    elif tf_norm == "4h":
+        req_bars = LIQ_MIN_4H_BARS
+    elif is_weekly:
+        req_bars = LIQ_MIN_WEEKLY_BARS
+    else:
+        req_bars = LIQ_MIN_DAILY_BARS
 
     if not candles or len(candles) < req_bars:
         avail = len(candles) if candles else 0
         return (
             False,
             {"bars": avail, "cmp": 0.0, "avg_traded_value_cr": 0.0},
-            [f"Insufficient historical data: {avail} {timeframe} bars available, requires >= {req_bars}."],
+            [f"Insufficient historical data: {avail} {_format_tf_label(tf_norm)} bars available, requires >= {req_bars}."],
         )
 
     # Prefer daily candles for accurate 20-day traded value & consistency checks
     ref_candles = daily_candles_for_filter if (daily_candles_for_filter and len(daily_candles_for_filter) >= 20) else candles
-    ref_is_weekly = is_weekly and (ref_candles is candles) and (daily_candles_for_filter is None)
+    using_daily_ref = (daily_candles_for_filter is not None and ref_candles is daily_candles_for_filter)
+    ref_is_weekly = is_weekly and (not using_daily_ref)
 
     cmp_price = float(candles[-1][4])
     reasons: List[str] = []
@@ -186,8 +252,17 @@ def passes_liquidity_filter(
     ranges = [float(c[2]) - float(c[3]) for c in recent]
 
     raw_avg_tv = sum(traded_values) / win if win > 0 else 0.0
-    # Convert weekly bar traded value to daily equivalent if daily candles weren't provided
-    avg_daily_tv = (raw_avg_tv / 5.0) if ref_is_weekly else raw_avg_tv
+    # Convert non-daily bar traded value to daily equivalent if daily candles weren't provided
+    if using_daily_ref or tf_norm == "daily":
+        avg_daily_tv = raw_avg_tv
+    elif ref_is_weekly:
+        avg_daily_tv = raw_avg_tv / 5.0
+    elif tf_norm == "1h":
+        avg_daily_tv = raw_avg_tv * 7.0
+    elif tf_norm == "4h":
+        avg_daily_tv = raw_avg_tv * 2.0
+    else:
+        avg_daily_tv = raw_avg_tv
     avg_tv_cr = round(avg_daily_tv / 1e7, 2)
 
     if avg_daily_tv < min_avg_traded_value:
@@ -340,7 +415,7 @@ def identify_liquidity_levels(
     base_offset = len(candles) - len(sub)
     n = len(sub)
 
-    dates = [str(c[0])[:10] for c in sub]
+    dates = [_bar_key(c[0]) for c in sub]
     highs = [float(c[2]) for c in sub]
     lows = [float(c[3]) for c in sub]
     closes = [float(c[4]) for c in sub]
@@ -441,7 +516,7 @@ def detect_descending_trendline_liquidity(
     lows = [float(c[3]) for c in candles]
     closes = [float(c[4]) for c in candles]
     if dates is None:
-        dates = [str(c[0])[:10] for c in candles]
+        dates = [_bar_key(c[0]) for c in candles]
 
     cmp_price = closes[-1]
     tol = compute_tolerance(cmp_price, atr_val)
@@ -566,7 +641,7 @@ def detect_bullish_liquidity_sweeps(
     highs = [float(c[2]) for c in candles]
     lows = [float(c[3]) for c in candles]
     closes = [float(c[4]) for c in candles]
-    dates = [str(c[0])[:10] for c in candles]
+    dates = [_bar_key(c[0]) for c in candles]
 
     cmp_price = closes[-1]
     search_start = max(2, n - lookback)
@@ -718,7 +793,7 @@ def detect_bullish_displacement_and_mss(
     highs = [float(c[2]) for c in candles]
     lows = [float(c[3]) for c in candles]
     closes = [float(c[4]) for c in candles]
-    dates = [str(c[0])[:10] for c in candles]
+    dates = [_bar_key(c[0]) for c in candles]
 
     sweep_idx = int(sweep["sweep_idx"])
     sweep_low = float(sweep["sweep_low"])
@@ -829,7 +904,7 @@ def detect_bullish_fvgs(
     highs = [float(c[2]) for c in candles]
     lows = [float(c[3]) for c in candles]
     closes = [float(c[4]) for c in candles]
-    dates = [str(c[0])[:10] for c in candles]
+    dates = [_bar_key(c[0]) for c in candles]
 
     cur_atr = atr_val if atr_val is not None else atr(candles, period=14)
     cmp_price = closes[-1]
@@ -939,22 +1014,40 @@ def detect_bullish_fvgs(
 def analyze_htf_context(
     ltf_candles: list,
     htf_candles: Optional[list] = None,
-    timeframe: str = "daily",
+    timeframe: str = "1h",
 ) -> Dict[str, Any]:
     """
     Establishes Higher-Timeframe (HTF) liquidity pools, range structure,
-    and bullish bias/context using Weekly (for Daily) or Monthly (for Weekly) bars.
-    Strictly uses the supplied historical candles to avoid look-ahead bias.
+    and bullish bias/context:
+      - 1H LTF -> 4H HTF (Prev 4H High/Low: P4H/P4L)
+      - 4H LTF -> Daily HTF (Prev Day High/Low: PDH/PDL)
+      - Daily LTF -> Weekly HTF (PWH/PWL)
+      - Weekly LTF -> Monthly HTF (PMH/PML)
+    Strictly uses supplied historical candles to avoid look-ahead bias.
     """
-    is_weekly_ltf = timeframe.lower() == "weekly"
-    if htf_candles is None:
-        htf = resample_to_monthly(ltf_candles) if is_weekly_ltf else resample_to_weekly(ltf_candles)
-        htf_label = "Monthly" if is_weekly_ltf else "Weekly"
+    tf_norm = _normalize_liq_tf(timeframe)
+    if tf_norm == "1h":
+        htf = htf_candles if htf_candles is not None else resample_to_4h(ltf_candles)
+        htf_label = "4H"
+        pwh_high_label, pwh_label = "P4H", "P4L"
+        min_htf_bars = 8
+    elif tf_norm == "4h":
+        htf = htf_candles if htf_candles is not None else _resample_intraday_to_daily(ltf_candles)
+        htf_label = "Daily"
+        pwh_high_label, pwh_label = "PDH", "PDL"
+        min_htf_bars = 8
+    elif tf_norm == "weekly":
+        htf = htf_candles if htf_candles is not None else resample_to_monthly(ltf_candles)
+        htf_label = "Monthly"
+        pwh_high_label, pwh_label = "PMH", "PML"
+        min_htf_bars = 10
     else:
-        htf = htf_candles
-        htf_label = "Monthly" if is_weekly_ltf else "Weekly"
+        htf = htf_candles if htf_candles is not None else resample_to_weekly(ltf_candles)
+        htf_label = "Weekly"
+        pwh_high_label, pwh_label = "PWH", "PWL"
+        min_htf_bars = 10
 
-    if not htf or len(htf) < 10:
+    if not htf or len(htf) < min_htf_bars:
         # Configurable graceful fallback when limited history exists
         sub = ltf_candles[-min(len(ltf_candles), 90):]
         r_high = max(float(c[2]) for c in sub)
@@ -962,7 +1055,7 @@ def analyze_htf_context(
         cmp_p = float(ltf_candles[-1][4])
         r_mid = (r_high + r_low) / 2.0
         return {
-            "htf_timeframe": f"Macro {timeframe.capitalize()}",
+            "htf_timeframe": f"Macro {_format_tf_label(tf_norm)}",
             "htf_bars": len(sub),
             "htf_bsl": [{"side": "BSL", "kind": "HTF_RANGE_HIGH", "price": round(r_high, 2), "zone_low": round(r_high, 2), "zone_high": round(r_high, 2), "priority": 3, "swept": False}],
             "htf_ssl": [{"side": "SSL", "kind": "HTF_RANGE_LOW", "price": round(r_low, 2), "zone_low": round(r_low, 2), "zone_high": round(r_low, 2), "priority": 3, "swept": False}],
@@ -992,12 +1085,10 @@ def analyze_htf_context(
     htf_dates = levels["dates"]
     cmp_price = float(ltf_candles[-1][4])
 
-    # Previous completed HTF bar High/Low (PWH/PWL or PMH/PML)
+    # Previous completed HTF bar High/Low (P4H/P4L, PDH/PDL, PWH/PWL or PMH/PML)
     prev_htf_idx = len(htf_sub) - 2
     pwh = round(htf_highs[prev_htf_idx], 2)
     pwl = round(htf_lows[prev_htf_idx], 2)
-    pwh_label = "PML" if is_weekly_ltf else "PWL"
-    pwh_high_label = "PMH" if is_weekly_ltf else "PWH"
 
     htf_bsl = []
     for p in levels["bsl"]:
@@ -1257,6 +1348,10 @@ def _format_liquidity_label(kind: str) -> str:
         "PWH": "Prev Week High (BSL)",
         "PML": "Prev Month Low (SSL)",
         "PMH": "Prev Month High (BSL)",
+        "PDL": "Prev Day Low (SSL)",
+        "PDH": "Prev Day High (BSL)",
+        "P4L": "Prev 4H Low (SSL)",
+        "P4H": "Prev 4H High (BSL)",
         "TRENDLINE_HIGH_BSL": "Trendline High (BSL)",
     }
     return mapping.get(kind, kind.replace("_", " ").title())
@@ -1283,8 +1378,8 @@ def detect_liquidity_setup(
     Or None if no valid bullish liquidity setup exists.
     If collect_diagnostics=True, returns (setup, checklist_reasons).
     """
-    tf_norm = timeframe.lower().strip()
-    is_weekly = tf_norm == "weekly"
+    tf_norm = _normalize_liq_tf(timeframe)
+    tf_label = _format_tf_label(tf_norm)
     eval_candles = filter_completed_candles(candles, timeframe=tf_norm, exclude_incomplete_bar=exclude_incomplete_bar)
     diag: List[str] = []
 
@@ -1435,7 +1530,7 @@ def detect_liquidity_setup(
 
         if c1_sweep and c2_reclaim and c3_disp and c4_mss and c5_fvg and c6_retrace and c7_react and c8_target and c9_rr:
             conf_score = 76
-            if sweep["ssl_kind"] in ("EQL", "HTF_EQL", "HTF_MAJOR_SWING_LOW", "PWL", "PML"):
+            if sweep["ssl_kind"] in ("EQL", "HTF_EQL", "HTF_MAJOR_SWING_LOW", "PWL", "PML", "PDL", "P4L"):
                 conf_score += 7
             if htf_ctx["in_discount"] or htf_ctx["htf_swept_ssl"]:
                 conf_score += 5
@@ -1492,7 +1587,7 @@ def detect_liquidity_setup(
                 "risk_reward": f"1:{tgt_confirmed['rr_ratio']}",
                 "rr_ratio": tgt_confirmed["rr_ratio"],
                 "confidence": conf_score,
-                "timeframe": timeframe.capitalize(),
+                "timeframe": tf_label,
                 "liquidity_level": ssl_price,
                 "liquidity_type": _format_liquidity_label(sweep["ssl_kind"]),
                 "sweep_low": sweep_low,
@@ -1581,7 +1676,7 @@ def detect_liquidity_setup(
             conf_pre = 74
         elif pre_status == "Liquidity Swept – Awaiting Confirmation":
             conf_pre = 70
-        if sweep["ssl_kind"] in ("EQL", "HTF_EQL", "HTF_MAJOR_SWING_LOW", "PWL", "PML"):
+        if sweep["ssl_kind"] in ("EQL", "HTF_EQL", "HTF_MAJOR_SWING_LOW", "PWL", "PML", "PDL", "P4L"):
             conf_pre += 6
         if htf_ctx["in_discount"]:
             conf_pre += 4
@@ -1631,7 +1726,7 @@ def detect_liquidity_setup(
             "risk_reward": f"1:{pre_tgt['rr_ratio']}",
             "rr_ratio": pre_tgt["rr_ratio"],
             "confidence": conf_pre,
-            "timeframe": timeframe.capitalize(),
+            "timeframe": tf_label,
             "liquidity_level": ssl_price,
             "liquidity_type": _format_liquidity_label(sweep["ssl_kind"]),
             "sweep_low": sweep_low,
@@ -1704,7 +1799,7 @@ def detect_liquidity_setup(
             if not p.get("swept")
             and p["price"] < cmp_price
             and (
-                p["kind"] in ("EQL", "HTF_EQL", "HTF_MAJOR_SWING_LOW", "PWL", "PML", "MAJOR_SWING_LOW")
+                p["kind"] in ("EQL", "HTF_EQL", "HTF_MAJOR_SWING_LOW", "PWL", "PML", "PDL", "P4L", "MAJOR_SWING_LOW")
                 or (trendline_info is not None and p["priority"] >= 1)
             )
         ]
@@ -1740,7 +1835,7 @@ def detect_liquidity_setup(
             if not pre_tgt:
                 continue
 
-            if pool["kind"] in ("EQL", "HTF_EQL", "PWL", "PML"):
+            if pool["kind"] in ("EQL", "HTF_EQL", "PWL", "PML", "PDL", "P4L"):
                 conf_score += 5
             if htf_ctx["in_discount"]:
                 conf_score += 4
@@ -1771,7 +1866,7 @@ def detect_liquidity_setup(
                 "risk_reward": f"1:{pre_tgt['rr_ratio']}",
                 "rr_ratio": pre_tgt["rr_ratio"],
                 "confidence": min(85, conf_score),
-                "timeframe": timeframe.capitalize(),
+                "timeframe": tf_label,
                 "liquidity_level": ssl_px,
                 "liquidity_type": _format_liquidity_label(pool["kind"]),
                 "sweep_low": None,
