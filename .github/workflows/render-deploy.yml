@@ -1,0 +1,81 @@
+name: Deploy to Render on Push
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - ".github/workflows/render-keepalive.yml"
+  workflow_dispatch:
+    inputs:
+      clear_cache:
+        description: "Clear Render build cache during deploy"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: render-deploy
+  cancel-in-progress: true
+
+jobs:
+  verify-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Verify Python syntax & strategy engine imports
+        run: |
+          python -m py_compile \
+            app.py \
+            strategies.py \
+            patterns/__init__.py \
+            patterns/config.py \
+            patterns/geometry.py \
+            patterns/ascending_triangle.py \
+            patterns/symmetrical_triangle.py \
+            patterns/_descending_pattern.py \
+            patterns/falling_wedge.py \
+            patterns/downward_channel.py \
+            patterns/pole_and_flag.py
+          python -c "import strategies; print('Strategy and pattern modules OK')"
+
+      - name: Trigger Render Deploy Hook
+        env:
+          HOOK_SECRET: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+          HOOK_VAR: ${{ vars.RENDER_DEPLOY_HOOK_URL }}
+          CLEAR_CACHE: ${{ github.event.inputs.clear_cache }}
+        run: |
+          HOOK_URL="${HOOK_SECRET:-${HOOK_VAR:-}}"
+          HOOK_URL="${HOOK_URL//[[:space:]]/}"
+          if [ -z "$HOOK_URL" ]; then
+            echo "::notice::RENDER_DEPLOY_HOOK_URL is not configured in GitHub Secrets/Variables yet."
+            echo "Add your Render Deploy Hook URL as secret RENDER_DEPLOY_HOOK_URL (or rely on Render Auto-Deploy)."
+            exit 0
+          fi
+
+          if [ "$CLEAR_CACHE" = "true" ]; then
+            case "$HOOK_URL" in
+              *\?*) HOOK_URL="${HOOK_URL}&clear=cache" ;;
+              *) HOOK_URL="${HOOK_URL}?clear=cache" ;;
+            esac
+          fi
+
+          echo "Triggering Render deployment..."
+          HTTP_CODE="$(curl -sS -X POST -o /tmp/deploy_resp.txt -w '%{http_code}' --max-time 30 --retry 2 --retry-delay 5 "$HOOK_URL" || echo '000')"
+          echo "Render Deploy Hook HTTP status: $HTTP_CODE"
+          cat /tmp/deploy_resp.txt || true
+          echo ""
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::error::Render deploy trigger failed with HTTP $HTTP_CODE"
+            exit 1
+          fi
