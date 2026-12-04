@@ -860,13 +860,13 @@
         if (funnelEl) {
           const failCnt = (res.perm_failed || 0) + (res.transient_failed || 0);
           const parts = [`Loaded: ${res.cached}/${res.total}`];
-          if (res.liq_eligible != null) parts.push(`>1L Liq: ${res.liq_eligible}`);
+          if (res.liq_eligible != null) parts.push(`Eligible: ${res.liq_eligible}`);
           if (failCnt > 0) parts.push(`Failed/Retry: ${failCnt}`);
           funnelEl.textContent = parts.join(" • ");
           if (res.perm_failed_sample && res.perm_failed_sample.length > 0) {
             funnelEl.title = `Sample Yahoo 404/no-data tickers: ${res.perm_failed_sample.join(", ")}`;
           } else {
-            funnelEl.title = "NSE stocks cached & eligible after >1L previous-day volume and ₹2Cr turnover filters";
+            funnelEl.title = "NSE stocks cached & eligible after liquidity filters (CMP ≥ ₹30 and 20D avg turnover ≥ ₹2 Cr)";
           }
         }
       }
@@ -1283,7 +1283,7 @@
           const list = filterAndSort(maFiltered);
           renderChildBar(maFormCnt, maBreakoutCnt);
           countText.textContent = list.length;
-          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">44 MA (${tf.toUpperCase()})</b> &bull; Rising 44 SMA &bull; Pullback + Green Candle &bull; Prev Vol &gt; 1L`;
+          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">44 MA (${tf.toUpperCase()})</b> &bull; Rising 44 SMA &bull; Pullback + Green Candle`;
           render44MaTable(list, myToken);
           return;
         }
@@ -1324,7 +1324,7 @@
         };
         const titleName = titleMap[activeSection] || "Pattern Scanner";
 
-        bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">${titleName} (${tf.toUpperCase()})</b> &bull; Confirmed: ${confirmedList.length} &bull; Formation: ${formingList.length} &bull; Prev Vol &gt; 1L`;
+        bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">${titleName} (${tf.toUpperCase()})</b> &bull; Confirmed: ${confirmedList.length} &bull; Formation: ${formingList.length}`;
         renderPatternTable(confirmedList, "tableHead", "tableBody", false, myToken);
         renderPatternTable(formingList, "watchTableHead", "watchTableBody", true, myToken);
       }
@@ -1694,10 +1694,10 @@
             color: (c.close >= c.open) ? "rgba(8, 153, 129, 0.35)" : "rgba(242, 54, 69, 0.32)",
           }))
         );
+        let maPts = [];
         if (data.ma44_line && data.ma44_line.length > 0) {
           const rawMa = data.ma44_line.map(pt => ({ ...pt, time: toChartTime(pt.time) })).filter(pt => pt.time != null && pt.value != null);
           rawMa.sort((a, b) => (a.time > b.time ? 1 : (a.time < b.time ? -1 : 0)));
-          const maPts = [];
           for (const pt of rawMa) {
             if (maPts.length > 0 && maPts[maPts.length - 1].time === pt.time) maPts[maPts.length - 1] = pt;
             else maPts.push(pt);
@@ -1805,7 +1805,7 @@
 
         chart.timeScale().fitContent();
 
-        // Exact StockEdge-style Shaded Triangle Polygon Overlay synced with pan/zoom/resize
+        // Exact StockEdge-style Shaded Pattern Polygon locked natively to chart zoom/pan/scale frames
         if (hasShadedTriangle) {
           const ov = pat.triangle_overlay;
           if (ov.breakout_level != null && ov.kind === "ascending") {
@@ -1819,16 +1819,6 @@
             });
           }
 
-          const overlayCanvas = document.createElement("canvas");
-          overlayCanvas.style.position = "absolute";
-          overlayCanvas.style.top = "0";
-          overlayCanvas.style.left = "0";
-          overlayCanvas.style.width = "100%";
-          overlayCanvas.style.height = "100%";
-          overlayCanvas.style.pointerEvents = "none";
-          overlayCanvas.style.zIndex = "4";
-          container.appendChild(overlayCanvas);
-
           const tStartGoal = toChartTime(ov.start_time);
           const tEndGoal = toChartTime(ov.end_time);
 
@@ -1841,14 +1831,37 @@
             return chartCandles.length - 1;
           };
           const startIdx = Math.max(0, findCandleIdx(tStartGoal));
-          const endIdx = Math.max(startIdx + 1, findCandleIdx(tEndGoal));
+          const endIdx = Math.min(chartCandles.length - 1, Math.max(startIdx + 1, findCandleIdx(tEndGoal)));
 
-          const coordForIndex = (idx) => {
+          // Build exact timeline index mapping (identical to chartCandles index unless ma44 adds non-candle timestamps)
+          let timeToLogicalMap = null;
+          if (maPts.length > 0) {
+            const candleTimeSet = new Set(chartCandles.map(c => c.time));
+            const extraTimes = [];
+            for (const pt of maPts) {
+              if (!candleTimeSet.has(pt.time)) extraTimes.push(pt.time);
+            }
+            if (extraTimes.length > 0) {
+              const mergedTimes = Array.from(new Set([...candleTimeSet, ...extraTimes])).sort((a, b) => (a > b ? 1 : (a < b ? -1 : 0)));
+              timeToLogicalMap = new Map();
+              mergedTimes.forEach((t, i) => timeToLogicalMap.set(t, i));
+            }
+          }
+
+          const resolveXForBar = (idx) => {
+            const clampedIdx = Math.max(0, Math.min(chartCandles.length - 1, idx));
             const tsApi = chart.timeScale();
-            const direct = tsApi.timeToCoordinate(chartCandles[idx].time);
+            const tVal = chartCandles[clampedIdx].time;
+            const direct = tsApi.timeToCoordinate(tVal);
             if (direct != null && isFinite(direct)) return direct;
 
-            // Interpolate / extrapolate off-screen endpoint smoothly from any two visible bars
+            // Exact off-screen X via Lightweight Charts' internal logical spacing (no coordinateToLogical rounding drift)
+            if (typeof tsApi.logicalToCoordinate === "function") {
+              const logicalIdx = timeToLogicalMap ? (timeToLogicalMap.get(tVal) ?? clampedIdx) : clampedIdx;
+              const lx = tsApi.logicalToCoordinate(logicalIdx);
+              if (lx != null && isFinite(lx)) return lx;
+            }
+
             let iA = -1, xA = null, iB = -1, xB = null;
             for (let k = 0; k < chartCandles.length; k++) {
               const xk = tsApi.timeToCoordinate(chartCandles[k].time);
@@ -1858,46 +1871,29 @@
               }
             }
             if (iA >= 0 && iB > iA) {
-              const step = (xB - xA) / (iB - iA);
-              return xA + (idx - iA) * step;
+              return xA + (clampedIdx - iA) * ((xB - xA) / (iB - iA));
             }
             return null;
           };
 
-          const drawTriangle = () => {
-            if (chartInstance !== chart || !overlayCanvas.isConnected) return;
-            const cssW = container.clientWidth || 720;
-            const cssH = container.clientHeight || 450;
-            const dpr = window.devicePixelRatio || 1;
-            if (overlayCanvas.width !== Math.round(cssW * dpr) || overlayCanvas.height !== Math.round(cssH * dpr)) {
-              overlayCanvas.width = Math.round(cssW * dpr);
-              overlayCanvas.height = Math.round(cssH * dpr);
-            }
-            const ctx = overlayCanvas.getContext("2d");
-            if (!ctx) return;
-            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-            ctx.clearRect(0, 0, cssW, cssH);
-
-            const tsApi = chart.timeScale();
-            const plotW = (typeof tsApi.width === "function" ? tsApi.width() : 0) || Math.max(100, cssW - 68);
-            const tsH = (typeof tsApi.height === "function" ? tsApi.height() : 0) || 26;
-            const plotH = Math.max(100, cssH - tsH);
-
-            const xS = coordForIndex(startIdx);
-            const xE = coordForIndex(endIdx);
+          const computePolyCoords = () => {
+            const xS = resolveXForBar(startIdx);
+            const xE = resolveXForBar(endIdx);
             const yUs = candleSeries.priceToCoordinate(Number(ov.upper_start));
             const yUe = candleSeries.priceToCoordinate(Number(ov.upper_end));
             const yLs = candleSeries.priceToCoordinate(Number(ov.lower_start));
             const yLe = candleSeries.priceToCoordinate(Number(ov.lower_end));
+            if ([xS, xE, yUs, yUe, yLs, yLe].some(v => v == null || !isFinite(v))) return null;
+            return { xS, xE, yUs, yUe, yLs, yLe };
+          };
 
-            if ([xS, xE, yUs, yUe, yLs, yLe].some(v => v == null || !isFinite(v))) return;
-
+          const paintPatternShape = (ctx, xS, xE, yUs, yUe, yLs, yLe, clipW, clipH, strokeScale = 1) => {
             ctx.save();
             ctx.beginPath();
-            ctx.rect(0, 0, plotW, plotH);
+            ctx.rect(0, 0, clipW, clipH);
             ctx.clip();
 
-            // Shaded triangle wedge
+            // Shaded polygon fill
             ctx.beginPath();
             ctx.moveTo(xS, yUs);
             ctx.lineTo(xE, yUe);
@@ -1907,11 +1903,11 @@
             ctx.fillStyle = ov.fill_color;
             ctx.fill();
 
-            // Subtle vertical left/right boundary edges (StockEdge wedge outline)
+            // Subtle vertical left/right boundary edges (StockEdge outline)
             ctx.save();
             ctx.strokeStyle = ov.stroke_color;
             ctx.globalAlpha = 0.25;
-            ctx.lineWidth = 1;
+            ctx.lineWidth = Math.max(1, 1 * strokeScale);
             ctx.beginPath();
             ctx.moveTo(xS, yUs);
             ctx.lineTo(xS, yLs);
@@ -1920,9 +1916,9 @@
             ctx.stroke();
             ctx.restore();
 
-            // Crisp top & bottom trendline borders
+            // Crisp upper & lower trendline borders
             ctx.strokeStyle = ov.stroke_color;
-            ctx.lineWidth = 1.75;
+            ctx.lineWidth = 1.75 * strokeScale;
             ctx.beginPath();
             ctx.moveTo(xS, yUs);
             ctx.lineTo(xE, yUe);
@@ -1933,16 +1929,93 @@
             ctx.restore();
           };
 
-          let ovRaf = null;
-          const scheduleRedraw = () => {
-            if (ovRaf) cancelAnimationFrame(ovRaf);
-            ovRaf = requestAnimationFrame(drawTriangle);
-          };
-          redrawTriangleOverlayFn = scheduleRedraw;
+          if (typeof candleSeries.attachPrimitive === "function") {
+            let cachedCoords = null;
+            const primitiveRenderer = {
+              draw: (target) => {
+                const coords = computePolyCoords() || cachedCoords;
+                if (!coords || typeof target.useBitmapCoordinateSpace !== "function") return;
+                target.useBitmapCoordinateSpace((scope) => {
+                  const hpr = scope.horizontalPixelRatio || 1;
+                  const vpr = scope.verticalPixelRatio || 1;
+                  const scale = (hpr + vpr) * 0.5;
+                  paintPatternShape(
+                    scope.context,
+                    coords.xS * hpr,
+                    coords.xE * hpr,
+                    coords.yUs * vpr,
+                    coords.yUe * vpr,
+                    coords.yLs * vpr,
+                    coords.yLe * vpr,
+                    scope.bitmapSize.width,
+                    scope.bitmapSize.height,
+                    scale,
+                  );
+                });
+              },
+            };
+            const primitivePaneView = {
+              zOrder: () => "bottom",
+              update: () => { cachedCoords = computePolyCoords(); },
+              renderer: () => primitiveRenderer,
+            };
+            const shadedPrimitive = {
+              attached: ({ requestUpdate }) => {
+                if (typeof requestUpdate === "function") requestUpdate();
+              },
+              detached: () => { cachedCoords = null; },
+              updateAllViews: () => { primitivePaneView.update(); },
+              paneViews: () => [primitivePaneView],
+            };
+            candleSeries.attachPrimitive(shadedPrimitive);
+            redrawTriangleOverlayFn = () => { chart.timeScale().applyOptions({}); };
+          } else {
+            const overlayCanvas = document.createElement("canvas");
+            overlayCanvas.style.position = "absolute";
+            overlayCanvas.style.top = "0";
+            overlayCanvas.style.left = "0";
+            overlayCanvas.style.width = "100%";
+            overlayCanvas.style.height = "100%";
+            overlayCanvas.style.pointerEvents = "none";
+            overlayCanvas.style.zIndex = "4";
+            container.appendChild(overlayCanvas);
 
-          chart.timeScale().subscribeVisibleLogicalRangeChange(scheduleRedraw);
-          chart.timeScale().subscribeVisibleTimeRangeChange(scheduleRedraw);
-          requestAnimationFrame(() => requestAnimationFrame(drawTriangle));
+            const drawTriangleFallback = () => {
+              if (chartInstance !== chart || !overlayCanvas.isConnected) return;
+              const cssW = container.clientWidth || 720;
+              const cssH = container.clientHeight || 450;
+              const dpr = window.devicePixelRatio || 1;
+              if (overlayCanvas.width !== Math.round(cssW * dpr) || overlayCanvas.height !== Math.round(cssH * dpr)) {
+                overlayCanvas.width = Math.round(cssW * dpr);
+                overlayCanvas.height = Math.round(cssH * dpr);
+              }
+              const ctx = overlayCanvas.getContext("2d");
+              if (!ctx) return;
+              ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+              ctx.clearRect(0, 0, cssW, cssH);
+
+              const tsApi = chart.timeScale();
+              const plotW = (typeof tsApi.width === "function" ? tsApi.width() : 0) || Math.max(100, cssW - 68);
+              const tsH = (typeof tsApi.height === "function" ? tsApi.height() : 0) || 26;
+              const plotH = Math.max(100, cssH - tsH);
+              const coords = computePolyCoords();
+              if (!coords) return;
+              paintPatternShape(ctx, coords.xS, coords.xE, coords.yUs, coords.yUe, coords.yLs, coords.yLe, plotW, plotH, 1);
+            };
+
+            let ovRaf = null;
+            const scheduleRedraw = () => {
+              if (ovRaf) cancelAnimationFrame(ovRaf);
+              ovRaf = requestAnimationFrame(drawTriangleFallback);
+            };
+            redrawTriangleOverlayFn = scheduleRedraw;
+
+            chart.timeScale().subscribeVisibleLogicalRangeChange(scheduleRedraw);
+            chart.timeScale().subscribeVisibleTimeRangeChange(scheduleRedraw);
+            container.addEventListener("wheel", scheduleRedraw, { passive: true });
+            container.addEventListener("pointerup", scheduleRedraw, { passive: true });
+            requestAnimationFrame(() => requestAnimationFrame(drawTriangleFallback));
+          }
         }
       }
 

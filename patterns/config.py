@@ -25,7 +25,6 @@ MA44_GREEN_CANDLE = True      # Chartink rule 5: Close > Open
 
 # Shared NSE Universe Liquidity & Tradeability Thresholds
 MIN_SCAN_PRICE = 30.0                      # Exclude sub-₹30 micro/penny counters
-MIN_PREV_DAY_VOLUME = 100_000              # Previous trading day volume strictly > 1,00,000 (1 Lakh)
 MIN_AVG_DAILY_TURNOVER_INR = 20_000_000.0  # ₹2.0 Crore 20D avg daily traded value
 MIN_ACTIVE_VOL_BARS_RATIO = 0.85           # >= 85% active non-zero volume sessions
 MAX_BREAKOUT_GAP_OPEN_PCT = 0.040          # Reject > 4.0% gap-up exhaustion above trigger

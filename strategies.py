@@ -43,7 +43,6 @@ from patterns.config import (
     TOLERANCE_PRICE_PCT,
     TOLERANCE_ATR_MULT,
     MIN_SCAN_PRICE,
-    MIN_PREV_DAY_VOLUME,
     MIN_AVG_DAILY_TURNOVER_INR,
 )
 from patterns.geometry import (
@@ -56,7 +55,6 @@ from patterns.geometry import (
     resample_to_weekly,
     adjusted_bar_volume,
     get_prev_day_volume,
-    passes_prev_day_volume,
     passes_basic_liquidity,
 )
 from patterns.ascending_triangle import (
@@ -470,8 +468,7 @@ def get_44ma_debug(
     if not liq_ok:
         reasons.append(f"❌ Liquidity Failed: {liq_err}")
     else:
-        pv = get_prev_day_volume(candles) if timeframe.lower().strip() == "daily" else int(float(candles[-2][5]) / 5.0)
-        reasons.append(f"✓ Liquidity Passed: Active turnover, CMP ₹{cur_close:.2f} >= ₹{MIN_SCAN_PRICE:.0f}, & Prev Vol {pv:,} > {MIN_PREV_DAY_VOLUME:,}")
+        reasons.append(f"✓ Liquidity Passed: Active turnover & CMP ₹{cur_close:.2f} >= ₹{MIN_SCAN_PRICE:.0f}")
 
     # Rule 1
     r1 = cur_ma_close > ma_1d
@@ -518,9 +515,6 @@ def get_44ma_debug(
 
     all_passed = liq_ok and r1 and r2 and r3 and r4 and r5 and r6
     setup = analyze_44ma_timeframe(candles, strict_chartink=True, timeframe=timeframe) if all_passed else None
-    if all_passed and setup is None:
-        reasons.append(f"❌ Risk:Reward Failed: Structural R:R below minimum 1:{MA44_MIN_RR:.1f}.")
-        all_passed = False
 
     # Filter reasons: if not all passed, keep only the failing ones for clear debugging
     failing_reasons = [r for r in reasons if r.startswith("❌")]

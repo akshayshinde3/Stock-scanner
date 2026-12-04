@@ -34,12 +34,10 @@ from patterns.geometry import (
     resample_to_weekly,
     merge_daily_and_weekly_delta,
     get_prev_day_volume,
-    passes_prev_day_volume,
     passes_basic_liquidity,
 )
 from patterns.config import (
     MIN_SCAN_PRICE,
-    MIN_PREV_DAY_VOLUME,
     MIN_AVG_DAILY_TURNOVER_INR,
 )
 
@@ -1085,18 +1083,12 @@ def _ensure_tf_scans_computed(
         is_weekly = (tf_norm == "weekly")
         cached_cnt = 0
         liq_eligible_cnt = 0
-        prev_vol_rejected_cnt = 0
 
         for sym in universe:
             d_candles, w_candles = get_cached_candles(sym, fetch_if_missing=False)
             if not d_candles:
                 continue
             cached_cnt += 1
-
-            ok_pv, _ = passes_prev_day_volume(d_candles)
-            if not ok_pv:
-                prev_vol_rejected_cnt += 1
-                continue
 
             candles = w_candles if is_weekly else d_candles
             if not candles or len(candles) < 17:
@@ -1171,7 +1163,6 @@ def _ensure_tf_scans_computed(
         funnel_info = {
             "total": len(universe),
             "cached": cached_cnt,
-            "prev_vol_filtered": prev_vol_rejected_cnt,
             "liq_eligible": liq_eligible_cnt,
         }
         _SCAN_FUNNEL_CACHE[cache_key] = funnel_info
@@ -1505,13 +1496,6 @@ def api_debug_symbol(symbol: str):
         strategy=strategy,
         timeframe=tf,
     )
-    ok_pv, pv_err = passes_prev_day_volume(d_candles)
-    if not ok_pv and pv_err:
-        diag["qualified"] = False
-        reasons = list(diag.get("reject_reasons") or [])
-        if not any("previous day volume" in r.lower() for r in reasons):
-            reasons.insert(0, f"❌ {pv_err}")
-        diag["reject_reasons"] = reasons
     return jsonify({
         "symbol": sym,
         "company": comp_name,

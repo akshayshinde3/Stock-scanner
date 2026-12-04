@@ -7,7 +7,6 @@ from patterns.config import (
     DIST_MAX,
     TOLERANCE_PRICE_PCT,
     TOLERANCE_ATR_MULT,
-    MIN_PREV_DAY_VOLUME,
 )
 from patterns.geometry import (
     atr,
@@ -24,7 +23,6 @@ from patterns.geometry import (
     current_ist_dt,
     adjusted_bar_volume,
     get_prev_day_volume,
-    passes_prev_day_volume,
     passes_basic_liquidity,
     nearest_overhead_supply,
 )
@@ -54,7 +52,6 @@ __all__ = [
     "DIST_MAX",
     "TOLERANCE_PRICE_PCT",
     "TOLERANCE_ATR_MULT",
-    "MIN_PREV_DAY_VOLUME",
     "atr",
     "atr_series",
     "confirmed_pivots",
@@ -69,7 +66,6 @@ __all__ = [
     "current_ist_dt",
     "adjusted_bar_volume",
     "get_prev_day_volume",
-    "passes_prev_day_volume",
     "passes_basic_liquidity",
     "nearest_overhead_supply",
     "detect_ascending_triangle",

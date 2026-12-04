@@ -19,7 +19,6 @@ from patterns.config import (
     TOLERANCE_PRICE_PCT,
     TOLERANCE_ATR_MULT,
     MIN_SCAN_PRICE,
-    MIN_PREV_DAY_VOLUME,
     MIN_AVG_DAILY_TURNOVER_INR,
     MIN_ACTIVE_VOL_BARS_RATIO,
 )
@@ -99,36 +98,16 @@ def get_prev_day_volume(daily_candles: list) -> int:
     return int(float(daily_candles[-1][5]))
 
 
-def passes_prev_day_volume(
-    daily_candles: list,
-    min_prev_vol: int = MIN_PREV_DAY_VOLUME,
-) -> Tuple[bool, Optional[str]]:
-    """Enforces previous trading day volume strictly > min_prev_vol (default > 1,00,000 / 1 Lakh)."""
-    if min_prev_vol <= 0:
-        return True, None
-    if not daily_candles or len(daily_candles) < 2:
-        return False, "Insufficient daily sessions to verify previous day volume."
-    prev_vol = float(daily_candles[-2][5])
-    if prev_vol <= min_prev_vol:
-        return (
-            False,
-            f"Low volume: previous day volume {int(prev_vol):,} <= {min_prev_vol:,} (1 Lakh) minimum.",
-        )
-    return True, None
-
-
 def passes_basic_liquidity(
     candles: list,
     timeframe: str = "daily",
     min_price: float = MIN_SCAN_PRICE,
     min_daily_turnover: float = MIN_AVG_DAILY_TURNOVER_INR,
-    min_prev_day_vol: int = MIN_PREV_DAY_VOLUME,
     daily_candles: Optional[list] = None,
 ) -> Tuple[bool, Optional[str]]:
     """
     Zero-allocation NSE liquidity & tradeability gate:
       - Minimum CMP price (default ₹30)
-      - Previous trading day volume strictly > 1,00,000 (1 Lakh shares)
       - Active non-zero latest volume (allowing brief 09:15–09:45 IST feed lag when 20D history is liquid)
       - 20-bar trailing average daily traded value >= min_daily_turnover (default ₹2 Cr/day)
       - Consistent non-zero volume & non-frozen sessions (excludes illiquid/circuit junk).
@@ -144,24 +123,6 @@ def passes_basic_liquidity(
     n = len(candles)
     tf_norm = timeframe.lower().strip()
     is_weekly = (tf_norm == "weekly")
-
-    # Enforce previous trading day volume > 1,00,000 (uses real daily bars whenever available)
-    if min_prev_day_vol > 0:
-        if daily_candles is not None and len(daily_candles) >= 2:
-            pv_ok, pv_err = passes_prev_day_volume(daily_candles, min_prev_day_vol)
-            if not pv_ok:
-                return False, pv_err
-        elif not is_weekly:
-            pv_ok, pv_err = passes_prev_day_volume(candles, min_prev_day_vol)
-            if not pv_ok:
-                return False, pv_err
-        elif n >= 2:
-            prev_w_daily_avg = float(candles[-2][5]) / 5.0
-            if prev_w_daily_avg <= min_prev_day_vol:
-                return (
-                    False,
-                    f"Low volume: prior week daily avg {int(prev_w_daily_avg):,} <= {min_prev_day_vol:,} (1 Lakh) minimum.",
-                )
 
     cur_vol = float(last_bar[5])
     if cur_vol <= 0:
