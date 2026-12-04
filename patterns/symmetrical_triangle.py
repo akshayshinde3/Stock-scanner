@@ -37,46 +37,18 @@ from patterns.config import (
     SYM_RETEST_LOOKBACK_MAX,
     SYM_FORMING_BAND_PCT,
     SYM_FORMING_MIN_CONFIDENCE,
-    SYM_STOP_ATR_MULT,
-    SYM_MIN_RR,
     MAX_BREAKOUT_GAP_OPEN_PCT,
 )
 from patterns.geometry import (
     atr,
-    confirmed_pivots,
+    merge_multiscale_pivots,
     select_boundary_pivots,
     line_value,
     compute_tolerance,
     adjusted_bar_volume,
     passes_basic_liquidity,
+    nearest_overhead_supply,
 )
-
-
-def _merge_multiscale_pivots(
-    highs: List[float],
-    lows: List[float],
-    base_window: int,
-    min_sep: int = 3,
-) -> Tuple[List[Tuple[int, float]], List[Tuple[int, float]]]:
-    """Combines base and macro pivots so 6M–1Y wedges (e.g. CHOICEIN 1Y) retain major outer bounds."""
-    sh2, sl2 = confirmed_pivots(highs, lows, window=base_window, min_separation=min_sep)
-    sh4, sl4 = confirmed_pivots(highs, lows, window=max(3, base_window + 2), min_separation=max(4, min_sep + 2))
-
-    def _dedup(items: List[Tuple[int, float]], is_high: bool) -> List[Tuple[int, float]]:
-        merged: Dict[int, float] = {}
-        for idx, px in items:
-            merged[idx] = px
-        ordered = sorted(merged.items(), key=lambda x: x[0])
-        out: List[Tuple[int, float]] = []
-        for idx, px in ordered:
-            if out and (idx - out[-1][0]) < min_sep:
-                if (is_high and px > out[-1][1]) or ((not is_high) and px < out[-1][1]):
-                    out[-1] = (idx, px)
-            else:
-                out.append((idx, px))
-        return out
-
-    return _dedup(sh2 + sh4, is_high=True), _dedup(sl2 + sl4, is_high=False)
 
 
 def _has_constructive_context(
@@ -268,7 +240,7 @@ def detect_symmetrical_triangle(
             reason = "Context check failed: sustained bear downtrend (falling 44 MA above price)."
             return (None, [reason]) if collect_diagnostics else None
 
-    all_sh, all_sl = _merge_multiscale_pivots(
+    all_sh, all_sl = merge_multiscale_pivots(
         eval_highs, eval_lows, base_window=pivot_window, min_sep=3
     )
     if len(all_sh) < 2 or len(all_sl) < 2:
@@ -453,16 +425,14 @@ def detect_symmetrical_triangle(
         status = None
         development_stage = None
         entry_type = None
-        entry_price = None
-        stop_loss = None
         breakout_date = None
         breakout_bar_idx = None
         draw_end_x = pat_len - 1
         bo_vol_ratio = round(adjusted_bar_volume(cur_vol, pattern_window[-1][0], timeframe=tf_norm) / max(1.0, v_20), 2)
 
-        # A. Confirmed Breakout (last 1–3 completed bars with strong green close + >= 1.25x volume)
+        # A. Confirmed Breakout (last 1–2 completed bars, strictly holding upper line + >= 1.25x volume)
         close_viol_tol = max(cur_atr * 0.25, avg_price * 0.0025)
-        for b_offset in (1, 2, 3):
+        for b_offset in (1, 2):
             b_idx = pat_len - b_offset
             if b_idx < 5 or b_idx <= (polygon_start_x + 3) or b_idx >= x_apex:
                 continue
@@ -496,9 +466,9 @@ def detect_symmetrical_triangle(
                 continue
             if cur_close > (b_upper * (1.0 + SYM_MAX_CHASE_PCT)):
                 if collect_diagnostics:
-                    diag_reasons.append("Price already extended > 6% above breakout level.")
+                    diag_reasons.append("Price already extended > 5% above breakout level.")
                 continue
-            if any(window_closes[m] < (line_value(res_slope, res_intercept, m) * 0.994) for m in range(b_idx, pat_len)):
+            if any(window_closes[m] < (line_value(res_slope, res_intercept, m) * 0.998) for m in range(b_idx, pat_len)) or cur_close < (upper_now * 0.998):
                 continue
             if b_offset >= 2 and cur_close < cur_open and cur_close < ((b_open + b_close) / 2.0):
                 continue
@@ -519,14 +489,13 @@ def detect_symmetrical_triangle(
                 status = "Confirmed Breakout"
                 development_stage = "Confirmed Bullish Breakout"
                 entry_type = "Coil Breakout Entry"
-                entry_price = round(cur_close, 2)
                 breakout_date = pattern_window[b_idx][0]
                 breakout_bar_idx = b_idx
                 draw_end_x = b_idx
                 bo_vol_ratio = round(eff_b_vol / max(1.0, b_v20), 2)
                 break
 
-        # B. Bullish Breakout Retest Entry
+        # B. Bullish Breakout Retest Entry (checks dynamic sloped resistance across pullback bars)
         if not status and pat_len >= (SYM_RETEST_LOOKBACK_MAX + 4):
             for r_offset in range(SYM_RETEST_LOOKBACK_MIN, min(pat_len - 4, SYM_RETEST_LOOKBACK_MAX) + 1):
                 prior_idx = pat_len - 1 - r_offset
@@ -560,15 +529,18 @@ def detect_symmetrical_triangle(
                     continue
                 if any(window_closes[k] > line_value(res_slope, res_intercept, k) + close_viol_tol for k in range(polygon_start_x, prior_idx)):
                     continue
-                if any(window_closes[m] < line_value(res_slope, res_intercept, m) * 0.992 for m in range(prior_idx + 1, pat_len)):
-                    continue
 
                 apex_progress = (prior_idx - polygon_start_x) / max(1.0, (x_apex - polygon_start_x))
                 if SYM_APEX_PROGRESS_MIN <= apex_progress <= SYM_APEX_PROGRESS_MAX:
-                    retest_low = min(window_lows[prior_idx + 1 :])
-                    touched_res = retest_low <= (p_upper + tolerance)
-                    held_res = retest_low >= (min(upper_now, p_upper) - tolerance)
-                    if touched_res and held_res and cur_close >= upper_now and cur_close <= (p_upper * (1.0 + SYM_MAX_CHASE_PCT)):
+                    touched_res = any(
+                        window_lows[m] <= (line_value(res_slope, res_intercept, m) + tolerance)
+                        for m in range(prior_idx + 1, pat_len)
+                    )
+                    held_res = all(
+                        window_closes[m] >= (line_value(res_slope, res_intercept, m) * 0.995)
+                        for m in range(prior_idx + 1, pat_len)
+                    )
+                    if touched_res and held_res and cur_close >= (upper_now * 0.998) and cur_close <= (p_upper * (1.0 + SYM_MAX_CHASE_PCT)):
                         cur_rng = max(1e-9, cur_high - cur_low)
                         cur_lower_wick = min(cur_open, cur_close) - cur_low
                         bullish_react = (cur_close >= cur_open) or ((cur_lower_wick / cur_rng) >= 0.35 and cur_close >= upper_now)
@@ -576,11 +548,9 @@ def detect_symmetrical_triangle(
                             status = "Retest Entry"
                             development_stage = "Bullish Breakout Retest"
                             entry_type = "Coil Retest Entry"
-                            entry_price = round(cur_close, 2)
                             breakout_date = pattern_window[prior_idx][0]
                             breakout_bar_idx = prior_idx
                             draw_end_x = prior_idx
-                            stop_loss = round(retest_low - (SYM_STOP_ATR_MULT * cur_atr), 2)
                             bo_vol_ratio = round(eff_p_vol / max(1.0, p_v20), 2)
                             break
 
@@ -614,12 +584,11 @@ def detect_symmetrical_triangle(
                 and not heavy_red
                 and pos_in_coil >= 0.55
                 and (0.50 <= current_progress <= SYM_APEX_PROGRESS_MAX)
-                and (upper_now * (1.0 - SYM_FORMING_BAND_PCT)) <= cur_close < upper_now
+                and (upper_now * (1.0 - SYM_FORMING_BAND_PCT)) <= cur_close <= (upper_now * (1.0 + SYM_BREAKOUT_PRICE_BUFFER))
             ):
                 status = "Forming"
                 development_stage = "Near to Breakout"
                 entry_type = "Near to Breakout (BO Zone)"
-                entry_price = round(upper_now * 1.002, 2)
                 breakout_bar_idx = pat_len - 1
                 draw_end_x = pat_len - 1
 
@@ -629,28 +598,8 @@ def detect_symmetrical_triangle(
                 diag_reasons.append(f"Price ₹{cur_close:.2f} is {dist_to_upper:.1f}% below descending resistance ₹{upper_now:.2f}.")
             continue
 
-        # Target & Risk:Reward
-        b_idx_eval = breakout_bar_idx if breakout_bar_idx is not None else (pat_len - 1)
-        lower_line_at_breakout = line_value(sup_slope, sup_intercept, b_idx_eval)
-        last_sl_price = sl_in_pat[-1][1]
-
-        if stop_loss is None:
-            tighter_support = max(last_sl_price, lower_line_at_breakout)
-            raw_stop = tighter_support - (SYM_STOP_ATR_MULT * cur_atr)
-            breakout_low = window_lows[b_idx_eval]
-            if raw_stop >= breakout_low:
-                raw_stop = breakout_low - (SYM_STOP_ATR_MULT * cur_atr)
-            stop_loss = round(raw_stop, 2)
-
-        target = round(entry_price + base_height, 2)
-        risk = entry_price - stop_loss
-        if risk <= 0:
-            continue
-        rr = round((target - entry_price) / risk, 2)
-        if rr < SYM_MIN_RR:
-            if collect_diagnostics:
-                diag_reasons.append(f"Risk:Reward ratio 1:{rr:.2f} below 1:{SYM_MIN_RR} threshold.")
-            continue
+        pre_supply_highs = eval_highs[: start_idx + polygon_start_x]
+        overhead = nearest_overhead_supply(pre_supply_highs, upper_now, excl_tail=1, min_gap_pct=0.025)
 
         conf_score = 72
         if len(res_touches) >= 3:
@@ -661,9 +610,11 @@ def detect_symmetrical_triangle(
             conf_score += 6
         if (width_now / base_height) <= 0.45:
             conf_score += 3
-        if status == "Confirmed Breakout" and bo_vol_ratio >= 1.4:
+        if status in ("Confirmed Breakout", "Retest Entry") and bo_vol_ratio >= 1.4:
             conf_score += 4
-        conf_score = min(98, conf_score)
+        if overhead is not None and overhead < (upper_now + 0.55 * base_height):
+            conf_score -= 4
+        conf_score = max(50, min(98, conf_score))
 
         # Keep Near-to-Breakout list limited to highest quality setups
         if status == "Forming" and conf_score < SYM_FORMING_MIN_CONFIDENCE:
@@ -727,11 +678,6 @@ def detect_symmetrical_triangle(
             "support_level": round(l_end_val, 2),
             "triangle_height": round(base_height, 2),
             "base_height": round(base_height, 2),
-            "buy_price": entry_price,
-            "stop_loss": stop_loss,
-            "target": target,
-            "risk_reward": f"1:{rr}",
-            "rr_ratio": rr,
             "touches": len(res_touches) + len(sup_touches),
             "upper_touches_count": len(res_touches),
             "lower_touches_count": len(sup_touches),
@@ -754,10 +700,12 @@ def detect_symmetrical_triangle(
             "reject_reasons": [],
         }
 
+        duration_bonus = min(effective_bars, 90) / 15.0
         rank = (
             1 if status in ("Confirmed Breakout", "Retest Entry") else 0,
-            conf_score,
-            round(len(res_touches) + len(sup_touches) - abs_dist, 2),
+            round(conf_score + duration_bonus, 2),
+            len(res_touches) + len(sup_touches),
+            round(-abs_dist, 2),
         )
         if rank > best_rank:
             best_rank = rank

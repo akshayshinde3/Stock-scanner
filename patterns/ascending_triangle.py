@@ -41,46 +41,18 @@ from patterns.config import (
     ASC_RETEST_LOOKBACK_MAX,
     ASC_FORMING_BAND_PCT,
     ASC_FORMING_MIN_CONFIDENCE,
-    ASC_STOP_ATR_MULT,
-    ASC_MIN_RR,
     MAX_BREAKOUT_GAP_OPEN_PCT,
 )
 from patterns.geometry import (
     atr,
-    confirmed_pivots,
+    merge_multiscale_pivots,
     select_boundary_pivots,
     line_value,
     compute_tolerance,
     adjusted_bar_volume,
     passes_basic_liquidity,
+    nearest_overhead_supply,
 )
-
-
-def _merge_multiscale_pivots(
-    highs: List[float],
-    lows: List[float],
-    base_window: int,
-    min_sep: int,
-) -> Tuple[List[Tuple[int, float]], List[Tuple[int, float]]]:
-    """Combines base and macro swing pivots so long 100–190 bar bases retain major peaks/troughs."""
-    sh2, sl2 = confirmed_pivots(highs, lows, window=base_window, min_separation=min_sep)
-    sh4, sl4 = confirmed_pivots(highs, lows, window=max(3, base_window + 2), min_separation=max(4, min_sep + 2))
-
-    def _dedup(items: List[Tuple[int, float]], is_high: bool) -> List[Tuple[int, float]]:
-        merged: Dict[int, float] = {}
-        for idx, px in items:
-            merged[idx] = px
-        ordered = sorted(merged.items(), key=lambda x: x[0])
-        out: List[Tuple[int, float]] = []
-        for idx, px in ordered:
-            if out and (idx - out[-1][0]) < min_sep:
-                if (is_high and px > out[-1][1]) or ((not is_high) and px < out[-1][1]):
-                    out[-1] = (idx, px)
-            else:
-                out.append((idx, px))
-        return out
-
-    return _dedup(sh2 + sh4, is_high=True), _dedup(sl2 + sl4, is_high=False)
 
 
 def _has_bullish_prior_context(
@@ -193,7 +165,7 @@ def _validate_ascending_structure(
 
     # Distinguish horizontal resistance from diagonal Symmetrical Triangle or Rising Channel
     norm_res_abs = abs(res_slope / avg_price) if avg_price > 0 else 0.0
-    if res_slope < 0 and norm_res_abs > (0.65 * ASC_RES_MAX_SLOPE_NORM) and (abs(res_slope) / max(1e-9, sup_slope)) > 0.55:
+    if res_slope < 0 and (res_slope / avg_price) <= -0.00038 and (sup_slope / avg_price) >= 0.0004:
         return False, "Upper boundary slopes downward symmetrically rather than holding flat horizontal resistance."
     if res_slope > 0 and sup_slope <= (res_slope * 1.5):
         return False, "Boundaries move nearly parallel rather than converging toward horizontal resistance."
@@ -291,7 +263,7 @@ def detect_ascending_triangle(
             reason = "Prior context rejected: severe bear downtrend (falling 44 MA above price)."
             return (None, [reason]) if collect_diagnostics else None
 
-    all_sh, all_sl = _merge_multiscale_pivots(
+    all_sh, all_sl = merge_multiscale_pivots(
         eval_highs, eval_lows, base_window=pivot_window, min_sep=ASC_MIN_PIVOT_SEPARATION
     )
     if len(all_sh) < 2 or len(all_sl) < 2:
@@ -456,14 +428,12 @@ def detect_ascending_triangle(
         status = None
         development_stage = None
         entry_type = None
-        entry_price = None
-        stop_loss = None
         breakout_date = None
         draw_end_x = pat_len - 1
         bo_vol_ratio = round(adjusted_bar_volume(cur_vol, pattern_window[-1][0], timeframe=tf_norm) / max(1.0, v_20), 2)
 
-        # A. Confirmed Breakout (last 1–3 completed bars, strong green candle + >= 1.30x volume)
-        for b_offset in (1, 2, 3):
+        # A. Confirmed Breakout (last 1–2 completed bars, holding strictly at/above broken resistance + >= 1.30x volume)
+        for b_offset in (1, 2):
             b_idx = pat_len - b_offset
             if b_idx < 5 or b_idx <= (polygon_start_x + 3) or b_idx >= x_apex:
                 continue
@@ -497,11 +467,11 @@ def detect_ascending_triangle(
 
             if cmp_price > (res_level * (1.0 + ASC_MAX_CHASE_PCT)):
                 if collect_diagnostics:
-                    diag_reasons.append("Price already extended > 6% above horizontal resistance.")
+                    diag_reasons.append("Price already extended > 5% above horizontal resistance.")
                 continue
 
-            # Subsequent bars must hold above broken resistance (reject failed breakouts)
-            if any(window_closes[m] < (res_level * 0.992) for m in range(b_idx, pat_len)):
+            # Subsequent bars and current close must hold at/above broken resistance (no failed closes back inside base)
+            if any(window_closes[m] < (res_level * 0.998) for m in range(b_idx, pat_len)) or cur_close < (res_level * 0.998):
                 continue
             if b_offset >= 2 and cur_close < cur_open and cur_close < ((b_open + b_close) / 2.0):
                 continue
@@ -521,14 +491,12 @@ def detect_ascending_triangle(
             status = "Confirmed Breakout"
             development_stage = "Confirmed Bullish Breakout"
             entry_type = "Direct Breakout Entry"
-            entry_price = round(cur_close, 2)
-            stop_loss = round(min(sl_in_pat[-1][1], b_low) - (ASC_STOP_ATR_MULT * cur_atr), 2)
             breakout_date = pattern_window[b_idx][0]
             draw_end_x = b_idx
             bo_vol_ratio = round(eff_b_vol / max(1.0, b_v20), 2)
             break
 
-        # B. Bullish Breakout Retest Entry (e.g. NUVOCO-style breakout & pullback test of horizontal ceiling)
+        # B. Bullish Breakout Retest Entry (e.g. NUVOCO-style breakout & pullback reclaiming flat ceiling)
         if not status and pat_len >= (ASC_RETEST_LOOKBACK_MAX + 4):
             for r_offset in range(ASC_RETEST_LOOKBACK_MIN, min(pat_len - 4, ASC_RETEST_LOOKBACK_MAX) + 1):
                 prior_idx = pat_len - 1 - r_offset
@@ -565,16 +533,14 @@ def detect_ascending_triangle(
 
                 retest_low = min(window_lows[prior_idx + 1 :])
                 touched_res = retest_low <= (res_level + tolerance)
-                held_support = (min(window_closes[prior_idx + 1 :]) >= max(res_level * 0.985, min(res_level * 0.99, lower_now)))
-                in_retest_band = (res_level * 0.985) <= cur_close <= (res_level * (1.0 + ASC_MAX_CHASE_PCT))
+                held_support = (min(window_closes[prior_idx + 1 :]) >= max(res_level * 0.990, lower_now))
+                in_retest_band = (res_level * 0.998) <= cur_close <= (res_level * (1.0 + ASC_MAX_CHASE_PCT))
                 cur_rng = max(1e-9, cur_high - cur_low)
                 bullish_hold = (cur_close >= cur_open) or ((min(cur_open, cur_close) - cur_low) / cur_rng >= 0.35)
                 if touched_res and held_support and in_retest_band and bullish_hold:
                     status = "Retest Entry"
                     development_stage = "Bullish Breakout Retest"
                     entry_type = "Retest Entry"
-                    entry_price = round(cur_close, 2)
-                    stop_loss = round(min(retest_low, lower_now) - (ASC_STOP_ATR_MULT * cur_atr), 2)
                     breakout_date = pattern_window[prior_idx][0]
                     draw_end_x = prior_idx
                     bo_vol_ratio = round(eff_p_vol / max(1.0, p_v20), 2)
@@ -612,13 +578,11 @@ def detect_ascending_triangle(
                 and not heavy_red
                 and tight_squeeze
                 and pos_in_wedge >= 0.62
-                and (res_level * (1.0 - ASC_FORMING_BAND_PCT)) <= cur_close < (res_level * (1.0 + ASC_BREAKOUT_PRICE_BUFFER))
+                and (res_level * (1.0 - ASC_FORMING_BAND_PCT)) <= cur_close <= (res_level * (1.0 + ASC_BREAKOUT_PRICE_BUFFER))
             ):
                 status = "Forming"
                 development_stage = "Near to Breakout"
                 entry_type = "Near to Breakout (BO Zone)"
-                entry_price = round(res_level * 1.002, 2)
-                stop_loss = round(sl_in_pat[-1][1] - (ASC_STOP_ATR_MULT * cur_atr), 2)
                 draw_end_x = pat_len - 1
 
         if not status:
@@ -630,16 +594,8 @@ def detect_ascending_triangle(
                 )
             continue
 
-        # Target & Risk:Reward
-        target = round(entry_price + triangle_height, 2)
-        risk = entry_price - stop_loss
-        if risk <= 0:
-            continue
-        rr = round((target - entry_price) / risk, 2)
-        if rr < ASC_MIN_RR:
-            if collect_diagnostics:
-                diag_reasons.append(f"R:R 1:{rr:.2f} below 1:{ASC_MIN_RR} threshold.")
-            continue
+        pre_supply_highs = eval_highs[: start_idx + polygon_start_x]
+        overhead = nearest_overhead_supply(pre_supply_highs, res_level, excl_tail=1, min_gap_pct=0.025)
 
         # Confidence Scoring
         conf_score = 72
@@ -651,9 +607,11 @@ def detect_ascending_triangle(
             conf_score += 6
         if (width_now / width_start) <= 0.45:
             conf_score += 3
-        if status == "Confirmed Breakout" and bo_vol_ratio >= 1.5:
+        if status in ("Confirmed Breakout", "Retest Entry") and bo_vol_ratio >= 1.5:
             conf_score += 4
-        conf_score = min(98, conf_score)
+        if overhead is not None and overhead < (res_level + 0.55 * triangle_height):
+            conf_score -= 4
+        conf_score = max(50, min(98, conf_score))
 
         # Gate Forming list to strictly limited high-quality setups
         if status == "Forming" and conf_score < ASC_FORMING_MIN_CONFIDENCE:
@@ -713,11 +671,6 @@ def detect_ascending_triangle(
             "resistance_level": res_round,
             "support_level": round(lower_end_val, 2),
             "triangle_height": round(triangle_height, 2),
-            "buy_price": entry_price,
-            "stop_loss": stop_loss,
-            "target": target,
-            "risk_reward": f"1:{rr}",
-            "rr_ratio": rr,
             "touches": len(res_touches) + len(sup_touches),
             "upper_touches_count": len(res_touches),
             "lower_touches_count": len(sup_touches),
@@ -740,10 +693,12 @@ def detect_ascending_triangle(
             "reject_reasons": [],
         }
 
+        duration_bonus = min(effective_bars, 90) / 15.0
         rank = (
             1 if status in ("Confirmed Breakout", "Retest Entry") else 0,
-            conf_score,
-            round(len(res_touches) + len(sup_touches) - abs_dist, 2),
+            round(conf_score + duration_bonus, 2),
+            len(res_touches) + len(sup_touches),
+            round(-abs_dist, 2),
         )
         if rank > best_rank:
             best_rank = rank

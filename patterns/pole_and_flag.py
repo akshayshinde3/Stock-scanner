@@ -9,7 +9,6 @@ Ultra-optimized implementation:
   - Rejects diverging/megaphone channels and floating trendlines
   - Requires breakout volume confirmation on both Confirmed Breakout and Retest Entry
   - Ensures Retest Entry is currently near the breakout level (not stale 5+ bars after peak)
-  - Minimum R:R 2.0 (uninflated)
 """
 
 from typing import Optional, Dict, Any, List, Tuple
@@ -22,6 +21,7 @@ from patterns.config import (
     FLAG_DAILY_FLAG_MIN_BARS,
     FLAG_DAILY_FLAG_MAX_BARS,
     FLAG_MAX_RETRACE,
+    FLAG_MAX_WICK_RETRACE,
     FLAG_SLOPE_NORM_MIN,
     FLAG_SLOPE_NORM_MAX,
     FLAG_MIN_R2,
@@ -33,7 +33,6 @@ from patterns.config import (
     FLAG_RETEST_LOOKBACK_MIN,
     FLAG_RETEST_LOOKBACK_MAX,
     FLAG_FORMING_BAND_PCT,
-    FLAG_MIN_RR,
     FLAG_WEEKLY_POLE_MIN_RISE,
     FLAG_WEEKLY_POLE_MIN_BARS,
     FLAG_WEEKLY_POLE_MAX_BARS,
@@ -49,6 +48,7 @@ from patterns.geometry import (
     compute_tolerance,
     adjusted_bar_volume,
     passes_basic_liquidity,
+    nearest_overhead_supply,
 )
 
 
@@ -243,7 +243,7 @@ def _fit_flag_channel(
     # Bull flag channel cannot drift noticeably upward overall
     if (norm_upper_slope + norm_lower_slope) > 0.0001:
         return None
-    if upper_r2 < FLAG_MIN_R2 and lower_r2 < FLAG_MIN_R2:
+    if min(upper_r2, lower_r2) < 0.25 or ((upper_r2 + lower_r2) / 2.0) < FLAG_MIN_R2:
         return None
     if abs(norm_upper_slope - norm_lower_slope) > FLAG_MAX_SLOPE_DIFF_NORM:
         return None
@@ -293,7 +293,8 @@ def detect_pole_and_flag(
     High-performance Bull Pole & Flag detector.
     Completes in under 0.2ms per stock.
     """
-    is_weekly = (timeframe.lower() == "weekly")
+    tf_norm = timeframe.lower().strip()
+    is_weekly = (tf_norm == "weekly")
     pole_min_rise = FLAG_WEEKLY_POLE_MIN_RISE if is_weekly else FLAG_DAILY_POLE_MIN_RISE
     pole_min_bars = FLAG_WEEKLY_POLE_MIN_BARS if is_weekly else FLAG_DAILY_POLE_MIN_BARS
     pole_max_bars = FLAG_WEEKLY_POLE_MAX_BARS if is_weekly else FLAG_DAILY_POLE_MAX_BARS
@@ -373,6 +374,7 @@ def detect_pole_and_flag(
         candidate_pole_tops.append(best_i)
 
     best_setup = None
+    best_rank = (-1, -1, -999.0)
 
     for pole_top_idx in candidate_pole_tops:
         pole_top_high = highs[pole_top_idx]
@@ -467,11 +469,12 @@ def detect_pole_and_flag(
         min_flag_low = min(flag_lows)
         min_flag_body_low = min(min(o, c) for o, c in zip(flag_opens, flag_closes))
 
-        # Body retracement <= 50% of pole body impulse (allow moderate lower wicks as long as above pole base)
+        # Body retracement <= 50% & extreme wick retracement <= 65% of pole impulse
         retrace = (pole_top_body - min_flag_body_low) / pole_body_height
-        if retrace > FLAG_MAX_RETRACE:
+        wick_retrace = (pole_top_high - min_flag_low) / max(1e-9, pole_height)
+        if retrace > FLAG_MAX_RETRACE or wick_retrace > FLAG_MAX_WICK_RETRACE:
             if collect_diagnostics:
-                diag_reasons.append(f"Flag retraced {retrace * 100:.1f}% of pole (max 50%).")
+                diag_reasons.append(f"Flag retraced {max(retrace, wick_retrace) * 100:.1f}% of pole.")
             continue
 
         if any(c < pole_base_low for c in flag_closes):
@@ -482,11 +485,11 @@ def detect_pole_and_flag(
         # 5. Evaluate Status (Breakout -> Retest -> Forming), fitting strong-body channel strictly BEFORE breakout
         status = None
         entry_type = None
-        entry_price = None
-        stop_loss = None
         breakout_date = None
         channel_fit = None
         fit_used_len = flag_len
+        v_flag_20 = (sum(volumes[-21:-1]) / 20.0) if len(volumes) >= 21 else (sum(volumes[:-1] or volumes) / max(1, len(volumes) - 1))
+        bo_vol_ratio = round(adjusted_bar_volume(flag_vols[-1], flag_candles[-1][0], timeframe=tf_norm) / max(1.0, v_flag_20), 2)
 
         # A. Confirmed Breakout in last 2 bars (must hold breakout above upper flag line without failing)
         for b_offset in (1, 2):
@@ -513,7 +516,7 @@ def detect_pole_and_flag(
             global_b_idx = flag_start_idx + b_idx
             b_start_v = max(0, global_b_idx - 20)
             b_v20 = sum(volumes[b_start_v:global_b_idx]) / max(1, global_b_idx - b_start_v)
-            eff_b_vol = adjusted_bar_volume(b_vol, flag_candles[b_idx][0], timeframe=timeframe)
+            eff_b_vol = adjusted_bar_volume(b_vol, flag_candles[b_idx][0], timeframe=tf_norm)
 
             if (
                 b_span > 0
@@ -523,22 +526,20 @@ def detect_pole_and_flag(
                 and b_open <= (b_upper * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
             ):
                 if eff_b_vol >= (FLAG_BREAKOUT_VOL_MULT * b_v20) and cmp_price <= (b_upper * (1.0 + FLAG_MAX_CHASE_PCT)):
-                    # Subsequent bar (when b_offset == 2) must hold breakout cleanly (no failed breakout!)
+                    # Subsequent bar (when b_offset == 2) must hold above current flag line cleanly
                     if b_offset == 2:
                         if (
-                            cmp_price < max(upper_now_b, b_upper) * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER)
+                            cmp_price < (upper_now_b * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER))
                             or flag_lows[-1] < lower_now_b
                             or (cmp_price < flag_opens[-1] and cmp_price < (b_open + b_close) / 2.0)
                         ):
                             continue
                     status = "Pole & Flag Breakout"
                     entry_type = "Flag Breakout Direct"
-                    entry_price = round(cmp_price, 2)
                     breakout_date = flag_candles[b_idx][0]
-                    pre_flag_low = min(flag_lows[:b_idx])
-                    stop_loss = round(pre_flag_low - (0.5 * cur_atr), 2)
                     channel_fit = fit_res
                     fit_used_len = b_idx
+                    bo_vol_ratio = round(eff_b_vol / max(1.0, b_v20), 2)
                     break
 
         # B. Retest Entry (requires volume-confirmed breakout + recent pullback holding above upper body line)
@@ -561,7 +562,7 @@ def detect_pole_and_flag(
                 global_p_idx = flag_start_idx + p_idx
                 p_start_v = max(0, global_p_idx - 20)
                 p_v20 = sum(volumes[p_start_v:global_p_idx]) / max(1, global_p_idx - p_start_v)
-                eff_p_vol = adjusted_bar_volume(flag_vols[p_idx], flag_candles[p_idx][0], timeframe=timeframe)
+                eff_p_vol = adjusted_bar_volume(flag_vols[p_idx], flag_candles[p_idx][0], timeframe=tf_norm)
                 if eff_p_vol < (FLAG_BREAKOUT_VOL_MULT * p_v20):
                     continue
 
@@ -571,22 +572,23 @@ def detect_pole_and_flag(
                     and ((flag_closes[p_idx] - flag_opens[p_idx]) / p_range) >= 0.35
                     and flag_closes[p_idx] > (p_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER))
                 ):
-                    # Ensure post-breakout bars did not fail deep back inside the flag
-                    if any(flag_closes[m] < (u_slope * m + u_int) * 0.995 for m in range(p_idx + 1, flag_len)):
+                    if any(flag_closes[m] < (u_slope * m + u_int) * 0.996 for m in range(p_idx + 1, flag_len)):
                         continue
-                    recent_retest_low = min(flag_lows[-2:])
+                    touched_retest = any(
+                        flag_lows[m] <= (u_slope * m + u_int + tolerance)
+                        for m in range(p_idx + 1, flag_len)
+                    )
                     cur_rng = max(1e-9, flag_highs[-1] - flag_lows[-1])
                     cur_lwick = min(flag_opens[-1], cmp_price) - flag_lows[-1]
                     cur_bullish_react = (cmp_price > flag_opens[-1]) or ((cur_lwick / cur_rng) >= 0.35)
-                    if recent_retest_low <= (upper_now_r + tolerance) and cmp_price >= upper_now_r and cur_bullish_react:
+                    if touched_retest and cmp_price >= (upper_now_r * 0.998) and cur_bullish_react:
                         if cmp_price <= (upper_now_r * 1.025):
                             status = "Pole & Flag Retest"
                             entry_type = "Flag Retest Entry"
-                            entry_price = round(cmp_price, 2)
                             breakout_date = flag_candles[p_idx][0]
-                            stop_loss = round(min(flag_lows[p_idx + 1 :]) - (0.5 * cur_atr), 2)
                             channel_fit = fit_res
                             fit_used_len = p_idx
+                            bo_vol_ratio = round(eff_p_vol / max(1.0, p_v20), 2)
                             break
 
         # C. Forming Watchlist (coiling cleanly inside strong-body flag channel with NO failed breakout)
@@ -607,12 +609,10 @@ def detect_pole_and_flag(
                 if (
                     not failed_intraday_bo
                     and cmp_price >= lower_now_f
-                    and (upper_now_f * (1.0 - FLAG_FORMING_BAND_PCT)) <= cmp_price < upper_now_f
+                    and (upper_now_f * (1.0 - FLAG_FORMING_BAND_PCT)) <= cmp_price <= (upper_now_f * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER))
                 ):
                     status = "Pole & Flag Forming"
                     entry_type = "Flag Forming Watchlist"
-                    entry_price = round(upper_now_f * 1.002, 2)
-                    stop_loss = round(min_flag_low - (0.5 * cur_atr), 2)
                     channel_fit = fit_res
                     fit_used_len = flag_len
 
@@ -629,17 +629,10 @@ def detect_pole_and_flag(
         if upper_line_now <= 0:
             continue
 
-        target = round(entry_price + pole_height, 2)
-        risk = entry_price - stop_loss
-        if risk <= 0:
-            continue
+        pre_supply_highs = highs[:pole_base_idx]
+        overhead = nearest_overhead_supply(pre_supply_highs, upper_line_now, excl_tail=1, min_gap_pct=0.025)
 
-        rr = round((target - entry_price) / risk, 2)
-        if rr < FLAG_MIN_RR:
-            if collect_diagnostics:
-                diag_reasons.append(f"R:R 1:{rr:.2f} below 1:{FLAG_MIN_RR}.")
-            continue
-
+        avg_flag_p = sum(flag_closes[:fit_used_len]) / max(1, fit_used_len)
         conf = 75
         if (green_count / len(pole_c)) >= 0.70:
             conf += 5
@@ -647,11 +640,13 @@ def detect_pole_and_flag(
             conf += 5
         if upper_r2 >= 0.70:
             conf += 5
-        if abs(upper_slope - lower_slope) <= 0.0005:
+        if avg_flag_p > 0 and (abs(upper_slope - lower_slope) / avg_flag_p) <= 0.0004:
             conf += 5
-        if status == "Pole & Flag Breakout":
+        if status in ("Pole & Flag Breakout", "Pole & Flag Retest") and bo_vol_ratio >= 1.5:
             conf += 4
-        conf = min(98, conf)
+        if overhead is not None and overhead < (upper_line_now + 0.55 * pole_height):
+            conf -= 4
+        conf = max(55, min(98, conf))
 
         # Draw flag body channel lines cleanly across the flag (and through breakout bar when confirmed)
         flag_dates = [c[0] for c in flag_candles]
@@ -676,11 +671,6 @@ def detect_pole_and_flag(
             "status": status,
             "entry_type": entry_type,
             "cmp": round(cmp_price, 2),
-            "buy_price": entry_price,
-            "stop_loss": stop_loss,
-            "target": target,
-            "risk_reward": f"1:{rr}",
-            "rr_ratio": rr,
             "confidence": conf,
             "pole_base_price": round(pole_base_low, 2),
             "pole_top_price": round(pole_top_high, 2),
@@ -695,7 +685,8 @@ def detect_pole_and_flag(
             "flag_low": round(min_flag_low, 2),
             "resistance_level": round(upper_line_now, 2),
             "support_level": round(lower_line_now, 2),
-            "timeframe": timeframe.capitalize(),
+            "vol_ratio": bo_vol_ratio,
+            "timeframe": tf_norm.capitalize(),
             "sparkline": [round(c, 2) for c in flag_closes[-12:]],
             "abs_distance": abs_dist,
             "distance_pct": round(((cmp_price - upper_line_now) / upper_line_now) * 100, 2),
@@ -707,7 +698,13 @@ def detect_pole_and_flag(
             "reject_reasons": [],
         }
 
-        if best_setup is None or setup["confidence"] > best_setup["confidence"]:
+        setup_rank = (
+            1 if status in ("Pole & Flag Breakout", "Pole & Flag Retest") else 0,
+            conf,
+            -abs_dist,
+        )
+        if best_setup is None or setup_rank > best_rank:
+            best_rank = setup_rank
             best_setup = setup
 
     if collect_diagnostics:
@@ -732,11 +729,12 @@ def get_pole_and_flag_debug(
             unique_reasons.append(r)
 
     if not unique_reasons:
-        is_weekly = (timeframe.lower() == "weekly")
+        tf_norm = timeframe.lower().strip()
+        is_weekly = (tf_norm == "weekly")
         min_rise = FLAG_WEEKLY_POLE_MIN_RISE if is_weekly else FLAG_DAILY_POLE_MIN_RISE
         unique_reasons = [
             f"No qualifying pole & flag found (requires >= {min_rise * 100:.0f}% pole near 50-bar high, "
-            f">= 60% green bars, parallel tight flag channel, volume contraction, and R:R >= 2.0)."
+            f">= 60% green bars, parallel tight flag channel, and volume contraction)."
         ]
 
     return {"qualified": False, "setup": None, "reject_reasons": unique_reasons}

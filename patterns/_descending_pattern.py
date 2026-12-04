@@ -21,6 +21,7 @@ from patterns.geometry import (
     compute_tolerance,
     adjusted_bar_volume,
     passes_basic_liquidity,
+    nearest_overhead_supply,
 )
 
 
@@ -423,16 +424,14 @@ def detect_descending_pattern(
         status = None
         development_stage = None
         entry_type = None
-        entry_price = None
-        stop_loss = None
         breakout_date = None
         breakout_bar_idx = None
         draw_end_x = pat_len - 1
         bo_vol_ratio = round(adjusted_bar_volume(cur_vol, pattern_window[-1][0], timeframe=tf_norm) / max(1.0, v_20), 2)
         close_viol_tol = max(cur_atr * 0.30, avg_price * 0.003)
 
-        # A. Confirmed Breakout (last 1–3 bars, strong green candle + >= 1.25x volume)
-        for b_offset in (1, 2, 3):
+        # A. Confirmed Breakout (last 1–2 completed bars, strictly holding upper wall + >= 1.25x volume)
+        for b_offset in (1, 2):
             b_idx = pat_len - b_offset
             if b_idx < 5 or b_idx <= (polygon_start_x + 3) or b_idx >= x_apex:
                 continue
@@ -476,7 +475,7 @@ def detect_descending_pattern(
                     diag_reasons.append(f"Extended > {cfg['max_chase_pct'] * 100:.1f}% above breakout boundary.")
                 continue
 
-            if any(window_closes[m] < (line_value(res_slope, res_intercept, m) * 0.992) for m in range(b_idx, pat_len)):
+            if any(window_closes[m] < (line_value(res_slope, res_intercept, m) * 0.998) for m in range(b_idx, pat_len)) or cur_close < (upper_now * 0.998):
                 continue
             if b_offset >= 2 and cur_close < cur_open and cur_close < ((b_open + b_close) / 2.0):
                 continue
@@ -496,18 +495,13 @@ def detect_descending_pattern(
             status = "Confirmed Breakout"
             development_stage = "Confirmed Bullish Breakout"
             entry_type = "Direct Breakout Entry"
-            entry_price = round(cur_close, 2)
-            raw_sl = min(b_low, b_upper * 0.98) - (cfg["stop_atr_mult"] * cur_atr)
-            if is_wedge and sl_in_pat[-1][1] > (b_upper * 0.92):
-                raw_sl = min(raw_sl, sl_in_pat[-1][1] - cfg["stop_atr_mult"] * cur_atr)
-            stop_loss = round(min(raw_sl, cur_close * 0.975), 2)
             breakout_date = pattern_window[b_idx][0]
             breakout_bar_idx = b_idx
             draw_end_x = b_idx
             bo_vol_ratio = round(eff_b_vol / max(1.0, b_v20), 2)
             break
 
-        # B. Bullish Breakout Retest / Follow-Through Entry (2–10 bars post breakout)
+        # B. Bullish Breakout Retest / Follow-Through Entry (dynamic sloping wall test)
         if not status and pat_len >= (retest_max + 4):
             for r_offset in range(retest_min, min(pat_len - 4, retest_max) + 1):
                 prior_idx = pat_len - 1 - r_offset
@@ -538,8 +532,6 @@ def detect_descending_pattern(
                     continue
                 if cur_close > (p_upper * (1.0 + cfg["max_chase_pct"])):
                     continue
-                if any(window_closes[m] < line_value(res_slope, res_intercept, m) * 0.990 for m in range(prior_idx + 1, pat_len)):
-                    continue
 
                 touches_ok, _ = _validate_descending_touches(
                     res_sh, sl_in_pat, res_touches, sup_touches,
@@ -553,16 +545,21 @@ def detect_descending_pattern(
                 if any(window_closes[k] > line_value(res_slope, res_intercept, k) + close_viol_tol for k in range(polygon_start_x, prior_idx)):
                     continue
 
-                retest_low = min(window_lows[prior_idx + 1 :])
+                touched_res = any(
+                    window_lows[m] <= (line_value(res_slope, res_intercept, m) + tolerance)
+                    for m in range(prior_idx + 1, pat_len)
+                )
+                held_res = all(
+                    window_closes[m] >= (line_value(res_slope, res_intercept, m) * 0.995)
+                    for m in range(prior_idx + 1, pat_len)
+                )
                 cur_rng = max(1e-9, cur_high - cur_low)
                 cur_lwick = min(cur_open, cur_close) - cur_low
                 bullish_hold = (cur_close >= cur_open) or ((cur_lwick / cur_rng) >= 0.35)
-                if bullish_hold and retest_low >= (min(upper_now, p_upper) - tolerance) and cur_close >= upper_now:
+                if bullish_hold and touched_res and held_res and cur_close >= (upper_now * 0.998):
                     status = "Retest Entry"
                     development_stage = "Bullish Breakout Retest"
                     entry_type = "Breakout Retest Entry"
-                    entry_price = round(cur_close, 2)
-                    stop_loss = round(min(retest_low - (cfg["stop_atr_mult"] * cur_atr), cur_close * 0.975), 2)
                     breakout_date = pattern_window[prior_idx][0]
                     breakout_bar_idx = prior_idx
                     draw_end_x = prior_idx
@@ -609,16 +606,11 @@ def detect_descending_pattern(
                 not failed_intraday
                 and not heavy_red
                 and pos_in_box >= cfg["min_pos_in_box"]
-                and forming_floor <= cur_close < (upper_now * (1.0 + bo_buf))
+                and forming_floor <= cur_close <= (upper_now * (1.0 + bo_buf))
             ):
                 status = "Forming"
                 development_stage = "Near to Breakout"
                 entry_type = "Near to Breakout (BO Zone)"
-                entry_price = round(upper_now * 1.002, 2)
-                raw_sl = max(lower_now, cur_low) - (cfg["stop_atr_mult"] * cur_atr)
-                if (entry_price - raw_sl) > (0.60 * base_height):
-                    raw_sl = entry_price - (0.45 * width_now) - (cfg["stop_atr_mult"] * cur_atr)
-                stop_loss = round(min(raw_sl, upper_now * 0.975), 2)
                 breakout_bar_idx = pat_len - 1
                 draw_end_x = pat_len - 1
 
@@ -631,18 +623,8 @@ def detect_descending_pattern(
                 )
             continue
 
-        # Target & Risk:Reward
-        pattern_peak = max(y_res_start, max(window_highs))
-        target_measured = entry_price + base_height
-        target = round(max(target_measured, pattern_peak * 1.01 if pattern_peak > entry_price else target_measured), 2)
-        risk = entry_price - stop_loss
-        if risk <= 0:
-            continue
-        rr = round((target - entry_price) / risk, 2)
-        if rr < cfg["min_rr"]:
-            if collect_diagnostics:
-                diag_reasons.append(f"R:R 1:{rr:.2f} below 1:{cfg['min_rr']:.1f} threshold.")
-            continue
+        pre_supply_highs = eval_highs[: start_idx + polygon_start_x]
+        overhead = nearest_overhead_supply(pre_supply_highs, upper_now, excl_tail=1, min_gap_pct=0.025)
 
         # Confidence Scoring
         conf_score = 72
@@ -656,9 +638,11 @@ def detect_descending_pattern(
             conf_score += 3
         if (not is_wedge) and (0.78 <= (width_now / base_height) <= 1.10):
             conf_score += 3
-        if status == "Confirmed Breakout" and bo_vol_ratio >= 1.45:
+        if status in ("Confirmed Breakout", "Retest Entry") and bo_vol_ratio >= 1.45:
             conf_score += 4
-        conf_score = min(98, conf_score)
+        if overhead is not None and overhead < (upper_now + 0.55 * base_height):
+            conf_score -= 4
+        conf_score = max(50, min(98, conf_score))
 
         # Keep Near-to-Breakout list limited to highest quality setups
         if status == "Forming" and conf_score < cfg["forming_min_conf"]:
@@ -726,11 +710,6 @@ def detect_descending_pattern(
             "support_level": round(l_end_val, 2),
             "triangle_height": round(base_height, 2),
             "base_height": round(base_height, 2),
-            "buy_price": entry_price,
-            "stop_loss": stop_loss,
-            "target": target,
-            "risk_reward": f"1:{rr}",
-            "rr_ratio": rr,
             "touches": len(res_touches) + len(sup_touches),
             "upper_touches_count": len(res_touches),
             "lower_touches_count": len(sup_touches),
@@ -752,10 +731,12 @@ def detect_descending_pattern(
             "reject_reasons": [],
         }
 
+        duration_bonus = min(effective_bars, 90) / 15.0
         rank = (
             1 if status in ("Confirmed Breakout", "Retest Entry") else 0,
-            conf_score,
-            round(len(res_touches) + len(sup_touches) - abs_dist, 2),
+            round(conf_score + duration_bonus, 2),
+            len(res_touches) + len(sup_touches),
+            round(-abs_dist, 2),
         )
         if rank > best_rank:
             best_rank = rank

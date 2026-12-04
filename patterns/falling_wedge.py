@@ -34,8 +34,6 @@ from patterns.config import (
     FW_RETEST_LOOKBACK_MAX,
     FW_FORMING_BAND_PCT,
     FW_FORMING_MIN_CONFIDENCE,
-    FW_STOP_ATR_MULT,
-    FW_MIN_RR,
 )
 from patterns._descending_pattern import (
     detect_descending_pattern,
@@ -70,8 +68,6 @@ _FALLING_WEDGE_CFG: Dict[str, Any] = {
     "forming_band_pct": FW_FORMING_BAND_PCT,
     "forming_min_conf": FW_FORMING_MIN_CONFIDENCE,
     "min_pos_in_box": 0.55,
-    "stop_atr_mult": FW_STOP_ATR_MULT,
-    "min_rr": FW_MIN_RR,
 }
 
 

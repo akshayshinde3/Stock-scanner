@@ -1,34 +1,28 @@
 """
-app.py — 44 MA Touch & Near Scanner Web Application
-===================================================
-A responsive stock screener website for Indian traders (NSE / Nifty 500, 100, 50).
-
-Features:
-  - Universe: Nifty 500, Nifty 100, Nifty 50, Midcap, Smallcap
-  - 5-year Daily & Weekly OHLCV from Yahoo Finance (.NS tickers) with EOD caching
-  - 44 MA Touch & Near Scanner with fixed distance band (-1.0% to +3.0% ONLY):
-      * Status: "Touching", "Above (0–3%)", "Near Below (−1–0%)"
-      * Rising 44 MA & Green Candle filters
-      * Daily, Weekly, and Both Daily+Weekly view
-  - Breakout Pattern Engines:
+app.py — High-Conviction Chart Pattern & 44 MA Stock Screener
+=============================================================
+A responsive, low-memory stock screener for Indian NSE traders:
+  - Universe: Nifty 50, Nifty 100, Nifty 500, Midcap 150, Smallcap 250
+  - 5-year Daily & Weekly OHLCV from Yahoo Finance (.NS tickers) with gzip cache
+  - Strategies:
+      * Symmetrical Triangle (Converging Coil Breakout & Retest)
       * Ascending Triangle (Flat Ceiling + Rising Higher Lows)
-      * Symmetrical Triangle (Converging Coil Breakout)
       * Falling Wedge (StockEdge Green Converging Bullish Wedge)
       * Downward Channel (StockEdge Purple Parallel Channel Breakout)
       * Bull Pole & Flag (Daily & Weekly Strong-Body Channel)
-      * Cup & Handle (Textbook U-Bowl + Shallow Handle)
-      * Bullish Fib 50%–61.8% (Daily Uptrend + Bullish Daily Candle -> 1H Green Close)
-  - Interactive Lightweight Charts with touch pivots and trendlines
-  - Why Rejected debug endpoint: /api/debug/<symbol>
-  - CSV Export & Searchable UI
+      * 44 MA Touch & Near (-1.0% to +3.0% Chartink PMPatil + Pullback)
+  - Interactive Lightweight Charts with Shaded Polygons & Clean Confirmed / Formation Signals
+  - Rule Diagnostics (/api/debug/<symbol>) & Chart Pattern CSV Export
 """
 
 import os
 import io
 import csv
+import gc
 import time
 import gzip
 import json
+import random
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
@@ -37,11 +31,10 @@ import requests
 from flask import Flask, jsonify, request, render_template, Response, session, redirect, url_for
 
 import strategies
-from patterns.geometry import resample_to_weekly, resample_to_4h
+from patterns.geometry import resample_to_weekly, get_prev_day_volume, passes_prev_day_volume
 from patterns.config import (
-    FIB_MIN_PRICE,
-    FIB_MIN_AVG_VOL,
     MIN_SCAN_PRICE,
+    MIN_PREV_DAY_VOLUME,
     MIN_AVG_DAILY_TURNOVER_INR,
 )
 
@@ -154,6 +147,16 @@ COMPANY_NAMES = {
     "SANSERA": "Sansera Engineering Ltd.",
     "ASTRAZEN": "AstraZeneca Pharma India",
     "GICRE": "General Insurance Corp of India",
+    "MCX": "Multi Commodity Exchange of India Ltd.",
+    "CHOICEIN": "Choice International Ltd.",
+    "GVT&D": "GE Vernova T&D India Ltd.",
+    "POWERINDIA": "Hitachi Energy India Ltd.",
+    "NETWEB": "Netweb Technologies India Ltd.",
+    "EMAMILTD": "Emami Ltd.",
+    "NUVOCO": "Nuvoco Vistas Corporation Ltd.",
+    "BLS": "BLS International Services Ltd.",
+    "CENTRALBK": "Central Bank of India",
+    "ENRIN": "Siemens Energy India Ltd.",
 }
 
 
@@ -163,19 +166,58 @@ def load_symbol_file(filename: str) -> List[str]:
     if not os.path.exists(filepath):
         return []
     symbols = []
+    seen = set()
     with open(filepath, "r", encoding="utf-8") as f:
         for line in f:
-            line = line.strip()
-            if line and not line.startswith("#"):
-                symbols.append(line.upper())
+            line = line.strip().upper()
+            if line and not line.startswith("#") and line not in seen:
+                seen.add(line)
+                symbols.append(line)
     return symbols
 
 
+_NIFTY50_SYMBOLS = [
+    "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "BHARTIARTL", "SBIN", "INFY", "ITC",
+    "HINDUNILVR", "LT", "BAJFINANCE", "HCLTECH", "MARUTI", "SUNPHARMA", "ADANIENT",
+    "TATAMOTORS", "KOTAKBANK", "TITAN", "ONGC", "NTPC", "AXISBANK", "POWERGRID",
+    "COALINDIA", "TATASTEEL", "BAJAJFINSV", "M&M", "ADANIPORTS", "ULTRACEMCO",
+    "ASIANPAINT", "GRASIM", "JSWSTEEL", "TECHM", "HINDALCO", "CIPLA", "DRREDDY",
+    "NESTLEIND", "TATACONSUM", "WIPRO", "INDUSINDBK", "APOLLOHOSP", "EICHERMOT",
+    "SBILIFE", "HDFCLIFE", "BAJAJ-AUTO", "TRENT", "BEL", "SHRIRAMFIN", "JIOFIN",
+    "ZOMATO", "INDIGO",
+]
+
+_NIFTY_NEXT50_SYMBOLS = [
+    "HAL", "VEDL", "DLF", "SIEMENS", "IOC", "BPCL", "GAIL", "PFC", "RECLTD", "IRFC",
+    "CHOLAFIN", "TVSMOTOR", "MOTHERSON", "HEROMOTOCO", "BRITANNIA", "DIVISLAB",
+    "PNB", "CANBK", "BANKBARODA", "HAVELLS", "PIDILITIND", "GODREJCP", "DABUR",
+    "MARICO", "AMBUJACEM", "JINDALSTEL", "TORNTPHARM", "SHREECEM", "VBL",
+    "ADANIGREEN", "ADANIPOWER", "ADANIENSOL", "ABB", "BAJAJHLDNG", "BOSCHLTD",
+    "CGPOWER", "DMART", "ICICIGI", "ICICIPRULI", "LTIM", "LICI", "LODHA", "NAUKRI",
+    "NHPC", "OFSS", "POLYCAB", "TATAPOWER", "TORNTPOWER", "UNITDSPR", "ZYDUSLIFE",
+]
+
 UNIVERSE_NIFTY500 = load_symbol_file("nifty500.txt") or list(COMPANY_NAMES.keys())
-UNIVERSE_NIFTY100 = UNIVERSE_NIFTY500[:100] if len(UNIVERSE_NIFTY500) >= 100 else UNIVERSE_NIFTY500
-UNIVERSE_NIFTY50  = UNIVERSE_NIFTY500[:50]  if len(UNIVERSE_NIFTY500) >= 50  else UNIVERSE_NIFTY500
-UNIVERSE_MIDCAP   = load_symbol_file("niftymidcap.txt")
+_NIFTY500_SET = set(UNIVERSE_NIFTY500)
+UNIVERSE_NIFTY50 = [s for s in _NIFTY50_SYMBOLS if s in _NIFTY500_SET] or UNIVERSE_NIFTY500[:50]
+UNIVERSE_NIFTY100 = UNIVERSE_NIFTY50 + [s for s in _NIFTY_NEXT50_SYMBOLS if s in _NIFTY500_SET and s not in UNIVERSE_NIFTY50]
+if len(UNIVERSE_NIFTY100) < 100:
+    _n100_set = set(UNIVERSE_NIFTY100)
+    for _s in UNIVERSE_NIFTY500:
+        if _s not in _n100_set:
+            UNIVERSE_NIFTY100.append(_s)
+            _n100_set.add(_s)
+        if len(UNIVERSE_NIFTY100) >= 100:
+            break
+UNIVERSE_MIDCAP = load_symbol_file("niftymidcap.txt")
 UNIVERSE_SMALLCAP = load_symbol_file("niftysmallcap.txt")
+
+ALL_TRACKED_SYMBOLS: List[str] = []
+_tracked_seen = set()
+for _sym in (UNIVERSE_NIFTY50 + UNIVERSE_NIFTY100 + UNIVERSE_NIFTY500 + UNIVERSE_MIDCAP + UNIVERSE_SMALLCAP):
+    if _sym not in _tracked_seen:
+        _tracked_seen.add(_sym)
+        ALL_TRACKED_SYMBOLS.append(_sym)
 
 
 def get_universe(index_param: str) -> List[str]:
@@ -221,35 +263,29 @@ SYMBOL_MAP = {
     "VENKYS": "VENKEYS",
     "AEGISCHEM": "AEGISLOG",
     "CAPL": "CAPLIPOI",
-    "ISEC": "PVRINOX",
+    "SUVENPHAR": "COHANCE",
+    "CENTURYTEX": "ABREL",
 }
 
-DAILY_CACHE_MAX_BARS = 320   # ~15.5 months daily (bounds RAM for Render 512MB while covering 52W High + warmup)
-WEEKLY_CACHE_MAX_BARS = 260  # ~5 years weekly (covers 210W multi-year trendlines + warmup)
-H1_CACHE_MAX_BARS = 480
-_FAILED_RETRY_COOLDOWN = 21600.0  # 6 hours backoff before retrying failed/delisted tickers
+DAILY_CACHE_MAX_BARS = 300   # ~14.5 months daily (bounds RAM for Render 512MB while covering 200B bases)
+WEEKLY_CACHE_MAX_BARS = 260  # ~5 years weekly
+_PERM_RETRY_COOLDOWN = 21600.0  # 6 hours backoff only for true HTTP 404 / delisted tickers
+_TRANSIENT_RETRY_COOLDOWN = 180.0  # 3 minutes retry for Yahoo 429 rate-limits / network glitches
 
 _daily_cache: Dict[str, list] = {}
 _weekly_cache: Dict[str, list] = {}
-_h1_cache: Dict[str, list] = {}
-_h4_cache: Dict[str, list] = {}
 _daily_fetched_at: Dict[str, float] = {}
-_intraday_fetched_at: Dict[str, float] = {}
-_last_cache_update_time: Optional[dt.datetime] = None
 _cache_lock = threading.Lock()
 _batch_lock = threading.Lock()
-_intraday_batch_lock = threading.Lock()
 _bg_fetch_lock = threading.Lock()
-_bg_intraday_lock = threading.Lock()
+_disk_save_lock = threading.Lock()
 _bg_fetch_active = False
-_bg_intraday_active = False
-_failed_symbols: set = set()
-_intraday_failed_symbols: set = set()
+_perm_failed_symbols: set = set()
 _failed_at: Dict[str, float] = {}
-_intraday_failed_at: Dict[str, float] = {}
+_transient_failed_at: Dict[str, float] = {}
 
 _http_session = requests.Session()
-_adapter = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=1)
+_adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=1)
 _http_session.mount("https://", _adapter)
 _http_session.mount("http://", _adapter)
 _http_session.headers.update({
@@ -312,8 +348,6 @@ def load_disk_cache():
                 data = json.load(f)
             daily_data = data.get("daily", {})
             weekly_data = data.get("weekly", {})
-            h1_data = data.get("h1", {})
-            h4_data = data.get("h4", {})
             schema_v = int(data.get("schema_v") or 1)
             saved_epoch = float(data.get("saved_at_epoch") or 0.0)
             with _cache_lock:
@@ -323,20 +357,13 @@ def load_disk_cache():
                 for sym, c in weekly_data.items():
                     if c:
                         _weekly_cache[sym] = c[-WEEKLY_CACHE_MAX_BARS:]
-                for sym, c in h1_data.items():
-                    if c:
-                        _h1_cache[sym] = c[-H1_CACHE_MAX_BARS:]
-                for sym, c in h4_data.items():
-                    if c:
-                        _h4_cache[sym] = c[-WEEKLY_CACHE_MAX_BARS:]
                 if schema_v >= 2 and saved_epoch > 0:
                     for sym in _daily_cache:
                         w_len = len(_weekly_cache.get(sym, ()))
                         d_len = len(_daily_cache.get(sym, ()))
-                        # Upgrade legacy short caches (e.g. <150W) to 5Y weekly history in background
                         _daily_fetched_at[sym] = saved_epoch if not (w_len < 150 and d_len >= 240) else 0.0
-                    for sym in _h1_cache:
-                        _intraday_fetched_at[sym] = saved_epoch
+            del data, daily_data, weekly_data
+            gc.collect()
             print(f"Loaded {len(_daily_cache)} symbols instantly from {target_file}.")
             return
         except Exception as e:
@@ -354,47 +381,52 @@ def load_disk_cache():
                         _daily_cache[sym] = dc[-DAILY_CACHE_MAX_BARS:]
                     if wc:
                         _weekly_cache[sym] = wc[-WEEKLY_CACHE_MAX_BARS:]
-                    if val.get("h1"):
-                        _h1_cache[sym] = val.get("h1", [])[-H1_CACHE_MAX_BARS:]
-                    if val.get("h4"):
-                        _h4_cache[sym] = val.get("h4", [])[-WEEKLY_CACHE_MAX_BARS:]
+            del data
+            gc.collect()
             print(f"Loaded {len(_daily_cache)} symbols from JSON cache.")
         except Exception as e:
             print(f"Warning: Could not load disk cache: {e}")
 
 
 def _do_save_disk_cache():
+    if not _disk_save_lock.acquire(blocking=False):
+        return
     try:
         ist_now = get_current_ist_time()
         with _cache_lock:
-            data = {
-                "schema_v": 2,
-                "date": ist_now.date().isoformat(),
-                "saved_at_epoch": time.time(),
-                "daily": dict(_daily_cache),
-                "weekly": dict(_weekly_cache),
-                "h1": dict(_h1_cache),
-                "h4": dict(_h4_cache),
-            }
+            daily_snap = dict(_daily_cache)
+            weekly_snap = dict(_weekly_cache)
+        sym_count = len(daily_snap)
+        data = {
+            "schema_v": 3,
+            "date": ist_now.date().isoformat(),
+            "saved_at_epoch": time.time(),
+            "daily": daily_snap,
+            "weekly": weekly_snap,
+        }
 
         target_path = CACHE_GZ_FILE if os.path.isdir(PERSISTENT_DIR) else FALLBACK_GZ_FILE
         tmp_path = target_path + ".tmp"
         try:
             with gzip.open(tmp_path, "wt", compresslevel=1, encoding="utf-8") as f:
-                json.dump(data, f)
+                json.dump(data, f, separators=(",", ":"))
             if os.path.exists(target_path):
                 os.replace(tmp_path, target_path)
             else:
                 os.rename(tmp_path, target_path)
-            print(f"Candle cache saved to disk ({len(data['daily'])} symbols).")
+            print(f"Candle cache saved to disk ({sym_count} symbols).")
         finally:
             if os.path.exists(tmp_path):
                 try:
                     os.remove(tmp_path)
                 except Exception:
                     pass
+            del data, daily_snap, weekly_snap
+            gc.collect()
     except Exception as e:
         print(f"Warning: Could not save disk cache: {e}")
+    finally:
+        _disk_save_lock.release()
 
 
 def save_disk_cache():
@@ -404,24 +436,30 @@ def save_disk_cache():
 load_disk_cache()
 
 
-def fetch_stock_candles_yf(symbol: str) -> tuple:
+def _fetch_stock_candles_yf_status(symbol: str) -> Tuple[Optional[list], Optional[list], Optional[str]]:
     """
-    Fetches 5-year daily candles from Yahoo Finance v8 API, resamples full 5Y weekly
-    history (for 210W Trendline & Weekly scanners), and retains recent daily window in RAM
-    to keep Render memory low.
+    Fetches 5-year daily candles from Yahoo Finance v8 API with host-failover retry on
+    429/5xx transient errors, resamples 5Y weekly history, and retains bounded daily history
+    in RAM for Render 512MB safety.
+    Returns (daily_candles, weekly_candles, error_kind) where error_kind is None | 'perm' | 'transient'.
     """
     sym_upper = symbol.upper()
     mapped_sym = SYMBOL_MAP.get(sym_upper, sym_upper)
     ticker_sym = f"{mapped_sym}.NS"
-    host = "query2.finance.yahoo.com" if (hash(sym_upper) % 2 == 0) else "query1.finance.yahoo.com"
-    url = f"https://{host}/v8/finance/chart/{ticker_sym}?range=5y&interval=1d"
+    primary_host = "query2.finance.yahoo.com" if (hash(sym_upper) % 2 == 0) else "query1.finance.yahoo.com"
+    alt_host = "query1.finance.yahoo.com" if primary_host == "query2.finance.yahoo.com" else "query2.finance.yahoo.com"
 
-    try:
-        resp = _http_session.get(url, timeout=5)
-        if resp.status_code == 200:
-            data = resp.json()
-            res_list = data.get("chart", {}).get("result")
-            if res_list:
+    saw_perm_not_found = False
+    for attempt, host in enumerate((primary_host, alt_host)):
+        url = f"https://{host}/v8/finance/chart/{ticker_sym}?range=5y&interval=1d"
+        try:
+            resp = _http_session.get(url, timeout=6)
+            if resp.status_code == 200:
+                data = resp.json()
+                res_list = data.get("chart", {}).get("result")
+                if not res_list:
+                    saw_perm_not_found = True
+                    continue
                 item = res_list[0]
                 timestamps = item.get("timestamp", [])
                 quotes = item.get("indicators", {}).get("quote", [{}])[0]
@@ -454,13 +492,28 @@ def fetch_stock_candles_yf(symbol: str) -> tuple:
                 if len(daily) >= 45:
                     weekly = resample_to_weekly(daily)[-WEEKLY_CACHE_MAX_BARS:]
                     daily_trimmed = daily[-DAILY_CACHE_MAX_BARS:]
-                    return daily_trimmed, weekly
-        elif resp.status_code == 404:
-            return None, None
-    except Exception:
-        pass
+                    return daily_trimmed, weekly, None
+                saw_perm_not_found = True
+                break
+            elif resp.status_code == 404:
+                return None, None, "perm"
+            elif resp.status_code in (429, 500, 502, 503, 504):
+                if attempt == 0:
+                    time.sleep(0.4 + random.uniform(0.1, 0.4))
+                    continue
+                return None, None, "transient"
+        except Exception:
+            if attempt == 0:
+                time.sleep(0.3 + random.uniform(0.05, 0.25))
+                continue
+            return None, None, "transient"
 
-    return None, None
+    return None, None, ("perm" if saw_perm_not_found else "transient")
+
+
+def fetch_stock_candles_yf(symbol: str) -> tuple:
+    d_c, w_c, _ = _fetch_stock_candles_yf_status(symbol)
+    return d_c, w_c
 
 
 def get_cached_candles(symbol: str, force_refresh: bool = False, fetch_if_missing: bool = True) -> tuple:
@@ -474,242 +527,62 @@ def get_cached_candles(symbol: str, force_refresh: bool = False, fetch_if_missin
     if not fetch_if_missing:
         return None, None
 
-    if sym in _failed_symbols and not force_refresh:
-        if (time.time() - _failed_at.get(sym, 0.0)) < _FAILED_RETRY_COOLDOWN:
+    now_ts = time.time()
+    if not force_refresh:
+        if sym in _perm_failed_symbols and (now_ts - _failed_at.get(sym, 0.0)) < _PERM_RETRY_COOLDOWN:
+            return None, None
+        if sym in _transient_failed_at and (now_ts - _transient_failed_at.get(sym, 0.0)) < _TRANSIENT_RETRY_COOLDOWN:
             return None, None
 
-    d_candles, w_candles = fetch_stock_candles_yf(sym)
+    d_candles, w_candles, err_kind = _fetch_stock_candles_yf_status(sym)
     now_ts = time.time()
     if d_candles and w_candles:
         with _cache_lock:
             _daily_cache[sym] = d_candles
             _weekly_cache[sym] = w_candles
             _daily_fetched_at[sym] = now_ts
-            _failed_symbols.discard(sym)
+            _perm_failed_symbols.discard(sym)
             _failed_at.pop(sym, None)
-    else:
-        _failed_symbols.add(sym)
+            _transient_failed_at.pop(sym, None)
+    elif err_kind == "perm":
+        _perm_failed_symbols.add(sym)
         _failed_at[sym] = now_ts
+        _transient_failed_at.pop(sym, None)
+    else:
+        _transient_failed_at[sym] = now_ts
     return d_candles, w_candles
 
 
-def fetch_stock_intraday_yf(symbol: str) -> tuple:
-    """
-    Fetches 1H (60m) intraday candles for an NSE stock via Yahoo Finance v8 API
-    (range=90d, timestamps stored in IST 'YYYY-MM-DD HH:MM') and resamples 4H session bars.
-    """
-    sym_upper = symbol.upper()
-    mapped_sym = SYMBOL_MAP.get(sym_upper, sym_upper)
-    ticker_sym = f"{mapped_sym}.NS"
-    host = "query2.finance.yahoo.com" if (hash(sym_upper) % 2 == 0) else "query1.finance.yahoo.com"
-    url = f"https://{host}/v8/finance/chart/{ticker_sym}?range=90d&interval=1h"
-
-    try:
-        resp = _http_session.get(url, timeout=5)
-        if resp.status_code == 200:
-            data = resp.json()
-            res_list = data.get("chart", {}).get("result")
-            if res_list:
-                item = res_list[0]
-                timestamps = item.get("timestamp", [])
-                quotes = item.get("indicators", {}).get("quote", [{}])[0]
-                opens = quotes.get("open", [])
-                highs = quotes.get("high", [])
-                lows = quotes.get("low", [])
-                closes = quotes.get("close", [])
-                volumes = quotes.get("volume", [])
-
-                h1 = []
-                seen_ts = set()
-                for ts, o, h, l, c, v in zip(timestamps, opens, highs, lows, closes, volumes):
-                    if o is None or h is None or l is None or c is None:
-                        continue
-                    ist_dt = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)
-                    t_str = ist_dt.strftime("%Y-%m-%d %H:%M")
-                    if t_str in seen_ts:
-                        continue
-                    seen_ts.add(t_str)
-                    h1.append([
-                        t_str,
-                        round(float(o), 2),
-                        round(float(h), 2),
-                        round(float(l), 2),
-                        round(float(c), 2),
-                        int(v or 0),
-                    ])
-                if len(h1) >= 25:
-                    h1_trimmed = h1[-H1_CACHE_MAX_BARS:]
-                    h4 = resample_to_4h(h1_trimmed)
-                    return h1_trimmed, h4
-        elif resp.status_code == 404:
-            return None, None
-    except Exception:
-        pass
-
-    return None, None
-
-
-def get_cached_intraday_candles(symbol: str, force_refresh: bool = False, fetch_if_missing: bool = True) -> tuple:
-    sym = symbol.upper()
-    if not force_refresh:
-        h1 = _h1_cache.get(sym)
-        h4 = _h4_cache.get(sym)
-        if h1 is not None and h4 is not None:
-            return h1, h4
-
-    if not fetch_if_missing:
-        return None, None
-
-    if sym in _intraday_failed_symbols and not force_refresh:
-        if (time.time() - _intraday_failed_at.get(sym, 0.0)) < _FAILED_RETRY_COOLDOWN:
-            return None, None
-
-    h1_candles, h4_candles = fetch_stock_intraday_yf(sym)
-    now_ts = time.time()
-    if h1_candles and h4_candles:
-        with _cache_lock:
-            _h1_cache[sym] = h1_candles[-H1_CACHE_MAX_BARS:]
-            _h4_cache[sym] = h4_candles
-            _intraday_fetched_at[sym] = now_ts
-            _intraday_failed_symbols.discard(sym)
-            _intraday_failed_at.pop(sym, None)
-    else:
-        _intraday_failed_symbols.add(sym)
-        _intraday_failed_at[sym] = now_ts
-    return h1_candles, h4_candles
-
-
-def _fetch_intraday_batch(symbols: List[str], max_workers: int = 16) -> int:
+def _fetch_symbols_batch(symbols: List[str], max_workers: int = 6) -> int:
+    """Fetches daily and weekly candles politely (low worker count avoids Yahoo 429 bursts & GIL stalls)."""
     if not symbols:
         return 0
 
     def _fetch_one(s: str):
-        h1, h4 = fetch_stock_intraday_yf(s)
-        return s, h1, h4
+        d, w, err_kind = _fetch_stock_candles_yf_status(s)
+        return s, d, w, err_kind
 
     new_count = 0
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         for fut in as_completed({executor.submit(_fetch_one, s): s for s in symbols}):
             try:
-                s, h1_candles, h4_candles = fut.result()
-                now_ts = time.time()
-                if h1_candles and h4_candles:
-                    with _cache_lock:
-                        _h1_cache[s] = h1_candles[-H1_CACHE_MAX_BARS:]
-                        _h4_cache[s] = h4_candles
-                        _intraday_fetched_at[s] = now_ts
-                        _intraday_failed_symbols.discard(s)
-                        _intraday_failed_at.pop(s, None)
-                    new_count += 1
-                else:
-                    _intraday_failed_symbols.add(s)
-                    _intraday_failed_at[s] = now_ts
-            except Exception:
-                pass
-    return new_count
-
-
-def ensure_intraday_universe_cached(
-    universe: List[str],
-    force_refresh: bool = False,
-    max_workers: int = 16,
-    on_complete: Optional[Any] = None,
-) -> None:
-    """Non-blocking background fetcher populating and refreshing 1H and 4H intraday caches."""
-    global _bg_intraday_active
-
-    if force_refresh:
-        with _intraday_batch_lock:
-            _intraday_failed_symbols.clear()
-            _intraday_failed_at.clear()
-            symbols_to_fetch = list(universe)
-    else:
-        now_ts = time.time()
-        now_ist = get_current_ist_time()
-        with _cache_lock:
-            symbols_to_fetch = []
-            for s in universe:
-                if s in _intraday_failed_symbols and (now_ts - _intraday_failed_at.get(s, 0.0)) < _FAILED_RETRY_COOLDOWN:
-                    continue
-                if s not in _h1_cache or s not in _h4_cache or _is_symbol_cache_stale(_intraday_fetched_at.get(s, 0.0), now_ts, now_ist):
-                    symbols_to_fetch.append(s)
-
-    if not symbols_to_fetch:
-        if on_complete and not force_refresh:
-            on_complete()
-        return
-
-    if not force_refresh:
-        with _bg_intraday_lock:
-            if _bg_intraday_active:
-                return
-            _bg_intraday_active = True
-
-        def _bg_intraday_worker(to_fetch):
-            global _bg_intraday_active
-            total_new = 0
-            try:
-                with _intraday_batch_lock:
-                    priority = to_fetch[:50]
-                    rest = to_fetch[50:]
-
-                    new_p = _fetch_intraday_batch(priority, max_workers=max_workers)
-                    total_new += new_p
-                    if new_p > 0:
-                        clear_intraday_scan_caches()
-
-                    for i in range(0, len(rest), 100):
-                        chunk = rest[i:i + 100]
-                        new_chunk = _fetch_intraday_batch(chunk, max_workers=max_workers)
-                        total_new += new_chunk
-                        if new_chunk > 0:
-                            clear_intraday_scan_caches()
-
-                    if total_new > 0:
-                        clear_intraday_scan_caches()
-                        save_disk_cache()
-            finally:
-                with _bg_intraday_lock:
-                    _bg_intraday_active = False
-            if on_complete:
-                on_complete()
-
-        threading.Thread(target=_bg_intraday_worker, args=(symbols_to_fetch,), daemon=True).start()
-        return
-
-    with _intraday_batch_lock:
-        new_count = _fetch_intraday_batch(symbols_to_fetch, max_workers=max_workers)
-        if new_count > 0:
-            clear_intraday_scan_caches()
-            save_disk_cache()
-
-
-def _fetch_symbols_batch(symbols: List[str], max_workers: int = 16) -> int:
-    """Fetches daily and weekly candles for a batch of symbols concurrently."""
-    if not symbols:
-        return 0
-
-    def _fetch_one(s: str):
-        d, w = fetch_stock_candles_yf(s)
-        return s, d, w
-
-    new_count = 0
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        for fut in as_completed({executor.submit(_fetch_one, s): s for s in symbols}):
-            try:
-                s, d_candles, w_candles = fut.result()
+                s, d_candles, w_candles, err_kind = fut.result()
                 now_ts = time.time()
                 if d_candles and w_candles:
                     with _cache_lock:
                         _daily_cache[s] = d_candles
                         _weekly_cache[s] = w_candles
                         _daily_fetched_at[s] = now_ts
-                        _failed_symbols.discard(s)
+                        _perm_failed_symbols.discard(s)
                         _failed_at.pop(s, None)
+                        _transient_failed_at.pop(s, None)
                     new_count += 1
-                else:
-                    _failed_symbols.add(s)
+                elif err_kind == "perm":
+                    _perm_failed_symbols.add(s)
                     _failed_at[s] = now_ts
+                    _transient_failed_at.pop(s, None)
+                else:
+                    _transient_failed_at[s] = now_ts
             except Exception:
                 pass
     return new_count
@@ -718,20 +591,21 @@ def _fetch_symbols_batch(symbols: List[str], max_workers: int = 16) -> int:
 def ensure_universe_cached(
     universe: List[str],
     force_refresh: bool = False,
-    max_workers: int = 16,
+    max_workers: int = 6,
     on_complete: Optional[Any] = None,
 ) -> None:
     """
     Ensures the given universe is cached and up to date.
-    Non-blocking for normal scans: prioritizes the top 50 liquid stocks first
-    and refreshes missing or stale symbols in background chunks.
+    Non-blocking for normal scans: prioritizes top liquid symbols first and refreshes
+    missing/stale symbols in small polite chunks to stay well below Render 512MB RAM & Yahoo 429 limits.
     """
     global _bg_fetch_active
 
     if force_refresh:
         with _batch_lock:
-            _failed_symbols.clear()
+            _perm_failed_symbols.clear()
             _failed_at.clear()
+            _transient_failed_at.clear()
             symbols_to_fetch = list(universe)
     else:
         now_ts = time.time()
@@ -739,7 +613,9 @@ def ensure_universe_cached(
         with _cache_lock:
             symbols_to_fetch = []
             for s in universe:
-                if s in _failed_symbols and (now_ts - _failed_at.get(s, 0.0)) < _FAILED_RETRY_COOLDOWN:
+                if s in _perm_failed_symbols and (now_ts - _failed_at.get(s, 0.0)) < _PERM_RETRY_COOLDOWN:
+                    continue
+                if s in _transient_failed_at and (now_ts - _transient_failed_at.get(s, 0.0)) < _TRANSIENT_RETRY_COOLDOWN:
                     continue
                 if s not in _daily_cache or s not in _weekly_cache or _is_symbol_cache_stale(_daily_fetched_at.get(s, 0.0), now_ts, now_ist):
                     symbols_to_fetch.append(s)
@@ -749,7 +625,6 @@ def ensure_universe_cached(
             on_complete()
         return
 
-    # Non-blocking background fetch: at most one background batch at a time
     if not force_refresh:
         with _bg_fetch_lock:
             if _bg_fetch_active:
@@ -761,23 +636,24 @@ def ensure_universe_cached(
             total_new = 0
             try:
                 with _batch_lock:
-                    # Fetch first 50 liquid symbols first so UI paints quickly
-                    priority = to_fetch[:50]
-                    rest = to_fetch[50:]
+                    priority = to_fetch[:60]
+                    rest = to_fetch[60:]
 
                     new_p = _fetch_symbols_batch(priority, max_workers=max_workers)
                     total_new += new_p
                     if new_p > 0:
                         clear_scan_caches()
 
-                    for i in range(0, len(rest), 100):
-                        chunk = rest[i:i + 100]
+                    for i in range(0, len(rest), 80):
+                        chunk = rest[i:i + 80]
                         new_chunk = _fetch_symbols_batch(chunk, max_workers=max_workers)
                         total_new += new_chunk
+                        time.sleep(0.08)
 
                     if total_new > 0:
                         clear_scan_caches()
                         save_disk_cache()
+                    gc.collect()
             finally:
                 with _bg_fetch_lock:
                     _bg_fetch_active = False
@@ -787,7 +663,6 @@ def ensure_universe_cached(
         threading.Thread(target=_bg_fetch_worker, args=(symbols_to_fetch,), daemon=True).start()
         return
 
-    # Synchronous path only if force_refresh explicitly requested
     with _batch_lock:
         t0 = time.time()
         new_count = _fetch_symbols_batch(symbols_to_fetch, max_workers=max_workers)
@@ -796,46 +671,30 @@ def ensure_universe_cached(
         if new_count > 0:
             clear_scan_caches()
             save_disk_cache()
+        gc.collect()
 
 
 def background_cache_warmup():
     print("Background candle warmup starting...")
     with _cache_lock:
         cached_count = len(_daily_cache)
-    if cached_count >= len(UNIVERSE_NIFTY500) * 0.9:
+    if cached_count >= len(ALL_TRACKED_SYMBOLS) * 0.9:
         print(f"Candle cache ready ({cached_count} symbols in memory).")
         warm_all_scanners()
-        ensure_universe_cached(UNIVERSE_NIFTY500, force_refresh=False, on_complete=warm_all_scanners)
-        ensure_intraday_universe_cached(
-            UNIVERSE_NIFTY500,
-            force_refresh=False,
-            on_complete=lambda: run_scan_fib_pullback("nifty500"),
-        )
+        ensure_universe_cached(ALL_TRACKED_SYMBOLS, force_refresh=False, on_complete=warm_all_scanners)
         return
     ensure_universe_cached(
-        UNIVERSE_NIFTY500,
+        ALL_TRACKED_SYMBOLS,
         force_refresh=False,
-        on_complete=lambda: (
-            warm_all_scanners(),
-            ensure_intraday_universe_cached(
-                UNIVERSE_NIFTY500,
-                force_refresh=False,
-                on_complete=lambda: run_scan_fib_pullback("nifty500"),
-            ),
-        ),
+        on_complete=warm_all_scanners,
     )
 
 
 def _background_scan_loop():
     while True:
-        time.sleep(600)  # Check staleness & refresh scan cache every 10 minutes
+        time.sleep(600)  # Check staleness & refresh Daily+Weekly across Nifty 500/Midcap/Smallcap every 10 minutes
         try:
-            ensure_universe_cached(UNIVERSE_NIFTY500, force_refresh=False, on_complete=warm_all_scanners)
-            ensure_intraday_universe_cached(
-                UNIVERSE_NIFTY500,
-                force_refresh=False,
-                on_complete=lambda: run_scan_fib_pullback("nifty500"),
-            )
+            ensure_universe_cached(ALL_TRACKED_SYMBOLS, force_refresh=False, on_complete=warm_all_scanners)
         except Exception:
             pass
 
@@ -913,16 +772,13 @@ def api_cache_status():
     total = len(universe)
     with _cache_lock:
         cached = sum(1 for sym in universe if sym in _daily_cache)
-        intraday_cached = sum(1 for sym in universe if sym in _h1_cache)
     return jsonify({
         "index": index_param,
         "total": total,
         "cached": cached,
-        "intraday_cached": intraday_cached,
         "pct": round((cached / total) * 100, 1) if total > 0 else 100,
-        "intraday_pct": round((intraday_cached / total) * 100, 1) if total > 0 else 100,
         "ready": cached >= total * 0.9 if total > 0 else True,
-        "bg_active": _bg_fetch_active or _bg_intraday_active,
+        "bg_active": _bg_fetch_active,
     })
 
 
@@ -933,8 +789,6 @@ _SCAN_TRIANGLES_CACHE: Dict[str, dict] = {}
 _SCAN_FALLING_WEDGE_CACHE: Dict[str, dict] = {}
 _SCAN_DOWNWARD_CHANNEL_CACHE: Dict[str, dict] = {}
 _SCAN_POLEFLAG_CACHE: Dict[str, dict] = {}
-_SCAN_FIB_CACHE: Dict[str, dict] = {}
-_SCAN_CUP_CACHE: Dict[str, dict] = {}
 _LAST_SCAN_TIME: Dict[str, float] = {}
 _CHART_CACHE: Dict[str, dict] = {}
 _compute_locks: Dict[str, threading.Lock] = {}
@@ -960,13 +814,6 @@ def _get_compute_lock(key: str) -> threading.Lock:
         return lk
 
 
-def clear_intraday_scan_caches():
-    _SCAN_FIB_CACHE.clear()
-    for k in [k for k in _LAST_SCAN_TIME if k.startswith("fib_")]:
-        _LAST_SCAN_TIME.pop(k, None)
-    _CHART_CACHE.clear()
-
-
 def clear_scan_caches():
     _SCAN_44MA_CACHE.clear()
     _SCAN_ASCENDING_CACHE.clear()
@@ -974,8 +821,6 @@ def clear_scan_caches():
     _SCAN_FALLING_WEDGE_CACHE.clear()
     _SCAN_DOWNWARD_CHANNEL_CACHE.clear()
     _SCAN_POLEFLAG_CACHE.clear()
-    _SCAN_FIB_CACHE.clear()
-    _SCAN_CUP_CACHE.clear()
     _LAST_SCAN_TIME.clear()
     _CHART_CACHE.clear()
 
@@ -1139,6 +984,9 @@ def run_scan_triangles(
         # Pure in-memory tight loop (zero ThreadPool/GIL overhead, zero blocking network I/O)
         for sym in universe:
             d_candles, w_candles = get_cached_candles(sym, fetch_if_missing=False)
+            ok_pv, _ = passes_prev_day_volume(d_candles)
+            if not ok_pv:
+                continue
             candles = w_candles if is_weekly else d_candles
             if not candles or len(candles) < 25:
                 continue
@@ -1146,6 +994,7 @@ def run_scan_triangles(
             symm = strategies.detect_symmetrical_triangle(sym, comp_name, candles, timeframe=tf)
 
             if symm:
+                symm["prev_day_volume"] = get_prev_day_volume(d_candles)
                 symmetrical_triangles.append(symm)
                 if symm["status"] in ("Confirmed Breakout", "Retest Entry"):
                     symm_confirmed.append(symm)
@@ -1154,9 +1003,9 @@ def run_scan_triangles(
                     symm_pre.append(symm)
                     pre_breakouts.append(symm)
 
-        symmetrical_triangles.sort(key=lambda x: (0 if "Breakout" in x["status"] or "Retest" in x["status"] else 1, x["abs_distance"]))
-        confirmed_breakouts.sort(key=lambda x: x["abs_distance"])
-        pre_breakouts.sort(key=lambda x: x["abs_distance"])
+        symmetrical_triangles.sort(key=lambda x: (0 if "Breakout" in x["status"] or "Retest" in x["status"] else 1, -x["confidence"], x["abs_distance"]))
+        confirmed_breakouts.sort(key=lambda x: (-x["confidence"], x["abs_distance"]))
+        pre_breakouts.sort(key=lambda x: (-x["confidence"], x["abs_distance"]))
 
         now_ist = get_current_ist_time()
         payload = {
@@ -1217,11 +1066,15 @@ def _run_boundary_pattern_scan(
         is_weekly = (tf_norm == "weekly")
         for sym in universe:
             d_candles, w_candles = get_cached_candles(sym, fetch_if_missing=False)
+            ok_pv, _ = passes_prev_day_volume(d_candles)
+            if not ok_pv:
+                continue
             candles = w_candles if is_weekly else d_candles
             if not candles or len(candles) < min_bars_req:
                 continue
             res = detector_fn(sym, get_company_name(sym), candles, timeframe=tf_norm)
             if res:
+                res["prev_day_volume"] = get_prev_day_volume(d_candles)
                 all_patterns.append(res)
                 if res["status"] in ("Confirmed Breakout", "Retest Entry"):
                     confirmed.append(res)
@@ -1315,21 +1168,25 @@ def run_scan_pole_and_flag(
         # Pure in-memory tight loop (zero ThreadPool/GIL overhead, zero blocking network I/O)
         for sym in universe:
             d_candles, w_candles = get_cached_candles(sym, fetch_if_missing=False)
+            ok_pv, _ = passes_prev_day_volume(d_candles)
+            if not ok_pv:
+                continue
             candles = w_candles if is_weekly else d_candles
             if not candles or len(candles) < 30:
                 continue
             comp_name = get_company_name(sym)
             flag = strategies.detect_pole_and_flag(sym, comp_name, candles, timeframe=tf)
             if flag:
+                flag["prev_day_volume"] = get_prev_day_volume(d_candles)
                 all_flags.append(flag)
                 if flag["status"] in ("Pole & Flag Breakout", "Pole & Flag Retest"):
                     confirmed.append(flag)
                 elif flag["status"] == "Pole & Flag Forming":
                     pre_breakouts.append(flag)
 
-        all_flags.sort(key=lambda x: (0 if "Breakout" in x["status"] or "Retest" in x["status"] else 1, x["abs_distance"]))
-        confirmed.sort(key=lambda x: x["abs_distance"])
-        pre_breakouts.sort(key=lambda x: x["abs_distance"])
+        all_flags.sort(key=lambda x: (0 if "Breakout" in x["status"] or "Retest" in x["status"] else 1, -x["confidence"], x["abs_distance"]))
+        confirmed.sort(key=lambda x: (-x["confidence"], x["abs_distance"]))
+        pre_breakouts.sort(key=lambda x: (-x["confidence"], x["abs_distance"]))
 
         now_ist = get_current_ist_time()
         payload = {
@@ -1351,164 +1208,34 @@ def run_scan_pole_and_flag(
         return payload
 
 
-def run_scan_fib_pullback(
-    index_param: str = "nifty500",
-    min_price: float = FIB_MIN_PRICE,
-    min_avg_vol: int = FIB_MIN_AVG_VOL,
-    force_refresh: bool = False,
-) -> dict:
-    """
-    Scans for Daily Uptrend + Bullish Daily Candle (Engulfing / Harami / Strong Green)
-    whose next-day price retraces to the previous day green candle's Fib 50%–61.8% zone
-    and forms a closed 1H green candle in that area. Returns qualifying stocks only.
-    """
-    cache_key = f"{index_param}_1h_{min_price}_{min_avg_vol}"
-    if not force_refresh:
-        cached = _get_cached_scan(_SCAN_FIB_CACHE, cache_key, f"fib_{cache_key}")
-        if cached is not None:
-            return cached
-
-    with _get_compute_lock(f"fib_{cache_key}"):
-        if not force_refresh:
-            cached = _get_cached_scan(_SCAN_FIB_CACHE, cache_key, f"fib_{cache_key}")
-            if cached is not None:
-                return cached
-
-        universe = get_universe(index_param)
-        ensure_universe_cached(universe, force_refresh=False)
-        ensure_intraday_universe_cached(universe, force_refresh=force_refresh)
-
-        results = []
-        for sym in universe:
-            d_candles, _ = get_cached_candles(sym, fetch_if_missing=False)
-            h1_candles, _ = get_cached_intraday_candles(sym, fetch_if_missing=False)
-            if not d_candles or not h1_candles:
-                continue
-            setup = strategies.detect_fib_pullback(
-                symbol=sym,
-                company=get_company_name(sym),
-                daily_candles=d_candles,
-                hourly_candles=h1_candles,
-                min_price=min_price,
-                min_avg_vol=min_avg_vol,
-            )
-            if setup:
-                results.append(setup)
-
-        results.sort(key=lambda x: (-x["confidence"], -x["trend_gain_pct"], x["abs_distance"]))
-
-        now_ist = get_current_ist_time()
-        payload = {
-            "last_updated": now_ist.strftime("%d-%b-%Y %I:%M %p IST"),
-            "timeframe": "1H",
-            "total_scanned": len(universe),
-            "results": results,
-            "confirmed": results,
-            "forming": [],
-            "counts": {
-                "confirmed": len(results),
-                "forming": 0,
-                "total": len(results),
-            },
-        }
-
-        _SCAN_FIB_CACHE[cache_key] = payload
-        _LAST_SCAN_TIME[f"fib_{cache_key}"] = time.time()
-        return payload
-
-
-def run_scan_cup_and_handle(
-    index_param: str = "nifty500",
-    tf: str = "daily",
-    force_refresh: bool = False,
-) -> dict:
-    tf_norm = "weekly" if tf == "weekly" else "daily"
-    cache_key = f"{index_param}_{tf_norm}"
-    if not force_refresh:
-        cached = _get_cached_scan(_SCAN_CUP_CACHE, cache_key, f"cup_{cache_key}")
-        if cached is not None:
-            return cached
-
-    with _get_compute_lock(f"cup_{cache_key}"):
-        if not force_refresh:
-            cached = _get_cached_scan(_SCAN_CUP_CACHE, cache_key, f"cup_{cache_key}")
-            if cached is not None:
-                return cached
-
-        universe = get_universe(index_param)
-        ensure_universe_cached(universe, force_refresh=force_refresh)
-
-        confirmed = []
-        forming = []
-        is_weekly = (tf_norm == "weekly")
-
-        for sym in universe:
-            d_candles, w_candles = get_cached_candles(sym, fetch_if_missing=False)
-            candles = w_candles if is_weekly else d_candles
-            if not candles:
-                continue
-            res = strategies.detect_cup_and_handle(sym, get_company_name(sym), candles, timeframe=tf_norm)
-            if not res:
-                continue
-            if res.get("is_confirmed"):
-                confirmed.append(res)
-            else:
-                forming.append(res)
-
-        confirmed.sort(key=lambda x: (-x["confidence"], -x["vol_ratio"], x["abs_distance"]))
-        forming.sort(key=lambda x: (-x["confidence"], x["abs_distance"], x["handle_depth_pct"]))
-
-        now_ist = get_current_ist_time()
-        payload = {
-            "last_updated": now_ist.strftime("%d-%b-%Y %I:%M %p IST"),
-            "timeframe": tf_norm.capitalize(),
-            "total_scanned": len(universe),
-            "confirmed": confirmed,
-            "forming": forming,
-            "counts": {
-                "confirmed": len(confirmed),
-                "forming": len(forming),
-                "total": len(confirmed) + len(forming),
-            },
-        }
-        _SCAN_CUP_CACHE[cache_key] = payload
-        _LAST_SCAN_TIME[f"cup_{cache_key}"] = time.time()
-        return payload
-
-
 def warm_all_scanners():
     """
-    Pre-computes and caches all strategy scans in the background.
-    Starts with default landing view ('symmetrical' daily) so first paint is instant.
+    Pre-computes Daily strategy scans first (for instant first paint),
+    followed by Weekly scans with short yields to keep HTTP handlers responsive.
     """
     try:
         run_scan_triangles("nifty500", "daily")
-        time.sleep(0.03)
+        time.sleep(0.02)
         run_scan_ascending("nifty500", "daily")
-        time.sleep(0.03)
+        time.sleep(0.02)
         run_scan_falling_wedge("nifty500", "daily")
-        time.sleep(0.03)
+        time.sleep(0.02)
         run_scan_downward_channel("nifty500", "daily")
-        time.sleep(0.03)
+        time.sleep(0.02)
         run_scan_44ma("nifty500")
-        time.sleep(0.03)
+        time.sleep(0.02)
         run_scan_pole_and_flag("nifty500", "daily")
-        time.sleep(0.03)
-        run_scan_fib_pullback("nifty500")
-        time.sleep(0.03)
-        run_scan_cup_and_handle("nifty500", "daily")
-        time.sleep(0.03)
+        time.sleep(0.02)
         run_scan_triangles("nifty500", "weekly")
-        time.sleep(0.03)
+        time.sleep(0.02)
         run_scan_ascending("nifty500", "weekly")
-        time.sleep(0.03)
+        time.sleep(0.02)
         run_scan_falling_wedge("nifty500", "weekly")
-        time.sleep(0.03)
+        time.sleep(0.02)
         run_scan_downward_channel("nifty500", "weekly")
-        time.sleep(0.03)
+        time.sleep(0.02)
         run_scan_pole_and_flag("nifty500", "weekly")
-        time.sleep(0.03)
-        run_scan_cup_and_handle("nifty500", "weekly")
+        gc.collect()
         print("All strategy scans pre-computed and cached in memory!")
     except Exception as e:
         print(f"Background pre-scan error: {e}")
@@ -1620,51 +1347,15 @@ def api_scanner_pole_and_flag():
     return jsonify(res)
 
 
-@app.route("/api/scanner/fib_pullback")
-@app.route("/api/scanner/liquidity")
-def api_scanner_fib_pullback():
-    index_param = request.args.get("index", "nifty500").lower()
-    force_refresh = request.args.get("refresh") == "1"
-
-    if force_refresh:
-        clear_scan_caches()
-
-    res = run_scan_fib_pullback(index_param=index_param, force_refresh=force_refresh)
-    return jsonify(res)
-
-
-@app.route("/api/scanner/cup_and_handle")
-def api_scanner_cup_and_handle():
-    index_param = request.args.get("index", "nifty500").lower()
-    tf = request.args.get("timeframe", "daily").lower()
-    force_refresh = request.args.get("refresh") == "1"
-
-    if force_refresh:
-        clear_scan_caches()
-
-    res = run_scan_cup_and_handle(index_param=index_param, tf=tf, force_refresh=force_refresh)
-    return jsonify(res)
-
-
 @app.route("/api/debug/<symbol>")
 def api_debug_symbol(symbol: str):
     sym = symbol.upper()
     strategy = request.args.get("strategy", "symmetrical").lower()
     tf = request.args.get("timeframe", "daily").lower().strip()
-    is_fib_strat = strategy in ("fib_pullback", "fib", "fib50", "liquidity", "liq", "liquidity_scanner")
-    if is_fib_strat:
-        tf = "1h"
 
     d_candles, w_candles = get_cached_candles(sym)
-    htf_candles = None
-    if tf in ("1h", "4h"):
-        h1_c, h4_c = get_cached_intraday_candles(sym)
-        candles = h4_c if tf == "4h" else h1_c
-        htf_candles = d_candles if tf == "4h" else h4_c
-    else:
-        candles = w_candles if tf == "weekly" else d_candles
-
-    if not candles or (is_fib_strat and not d_candles):
+    candles = w_candles if tf == "weekly" else d_candles
+    if not candles:
         return jsonify({"error": f"Candle data not available for symbol {sym}"}), 404
 
     comp_name = get_company_name(sym)
@@ -1674,15 +1365,19 @@ def api_debug_symbol(symbol: str):
         candles,
         strategy=strategy,
         timeframe=tf,
-        daily_candles=d_candles,
-        weekly_candles=w_candles,
-        htf_candles=htf_candles,
     )
+    ok_pv, pv_err = passes_prev_day_volume(d_candles)
+    if not ok_pv and pv_err:
+        diag["qualified"] = False
+        reasons = list(diag.get("reject_reasons") or [])
+        if not any("previous day volume" in r.lower() for r in reasons):
+            reasons.insert(0, f"❌ {pv_err}")
+        diag["reject_reasons"] = reasons
     return jsonify({
         "symbol": sym,
         "company": comp_name,
         "strategy": strategy,
-        "timeframe": tf.upper() if tf in ("1h", "4h") else tf.capitalize(),
+        "timeframe": tf.capitalize(),
         "bars_analyzed": len(candles),
         **diag
     })
@@ -1719,69 +1414,18 @@ def _safe_detect_pattern(detector_fn: Any, sym: str, comp_name: str, *args, **kw
         return None
 
 
-def _to_daily_fib_overlay(fib_pat: Optional[dict], daily_candles: list) -> Optional[dict]:
-    """Converts 1H-timestamped Fib overlay lines/markers onto Daily chart dates."""
-    if not fib_pat or not daily_candles:
-        return fib_pat
-    out = dict(fib_pat)
-    end_d = str(daily_candles[-1][0])[:10]
-    start_d = str(fib_pat.get("prev_day_date") or end_d)[:10]
-    if start_d >= end_d and len(daily_candles) >= 2:
-        start_d = str(daily_candles[-2][0])[:10]
-    if start_d < end_d:
-        out["upper_line_points"] = [
-            {"time": start_d, "value": fib_pat["fib_50"]},
-            {"time": end_d, "value": fib_pat["fib_50"]},
-        ]
-        out["lower_line_points"] = [
-            {"time": start_d, "value": fib_pat["fib_618"]},
-            {"time": end_d, "value": fib_pat["fib_618"]},
-        ]
-    else:
-        out["upper_line_points"] = []
-        out["lower_line_points"] = []
-    markers = []
-    if fib_pat.get("prev_day_date"):
-        markers.append({
-            "time": str(fib_pat["prev_day_date"])[:10],
-            "position": "belowBar",
-            "color": "#2962ff",
-            "shape": "circle",
-            "text": fib_pat.get("daily_pattern", "BULLISH").upper(),
-        })
-    if fib_pat.get("pattern_end_date"):
-        markers.append({
-            "time": str(fib_pat["pattern_end_date"])[:10],
-            "position": "belowBar",
-            "color": "#089981",
-            "shape": "arrowUp",
-            "text": "1H GREEN FIB",
-        })
-    out["markers"] = markers
-    return out
-
-
 @app.route("/api/chart/<symbol>")
 def api_chart(symbol: str):
     """
     Interactive TradingView Lightweight Chart endpoint.
     Optimized for Render Free Tier (0.1 CPU, 512 MB RAM):
-      - LRU memory cache (< 1ms on cache hits)
+      - Bounded LRU cache (< 1ms on hits)
       - Reuses already-computed pattern from scan cache before running geometry
-      - Slices only recent bars needed for 120-bar display + 44 MA warmup
     """
     sym = symbol.upper()
     tf_in = request.args.get("tf", "daily").lower().strip()
     strategy = request.args.get("strategy", "").lower().strip()
-    is_fib_strat = strategy in ("fib_pullback", "fib", "fib50", "liquidity", "liq", "liquidity_scanner")
-    if tf_in in ("1h", "1hr", "60m", "hourly"):
-        tf = "1h"
-    elif tf_in in ("4h", "4hr", "240m"):
-        tf = "4h"
-    elif is_fib_strat and tf_in not in ("daily", "weekly"):
-        tf = "1h"
-    else:
-        tf = tf_in
+    tf = "weekly" if tf_in == "weekly" else "daily"
 
     cache_key = f"{sym}_{tf}_{strategy}"
     with _cache_lock:
@@ -1790,19 +1434,12 @@ def api_chart(symbol: str):
         return jsonify(cached_payload)
 
     d_candles, w_candles = get_cached_candles(sym)
-    h1_c, h4_c = (None, None)
-    if tf in ("1h", "4h") or is_fib_strat:
-        h1_c, h4_c = get_cached_intraday_candles(sym)
-    if tf in ("1h", "4h"):
-        candles = h4_c if tf == "4h" else h1_c
-    else:
-        candles = w_candles if tf == "weekly" else d_candles
+    candles = w_candles if tf == "weekly" else d_candles
     if not candles:
         return jsonify({"error": f"No candle data for {sym}"}), 404
 
-    # Slice 210 display bars on Weekly and 250 on Daily (~1Y, covers 6M–1Y Ascending/Symmetrical wedges), plus MA warmup
-    slice_cap = 260 if tf == "weekly" else 310
-    disp_cap = 210 if tf == "weekly" else 250
+    slice_cap = 260 if tf == "weekly" else 280
+    disp_cap = 210 if tf == "weekly" else 240
     ma_slice = candles[-slice_cap:] if len(candles) > slice_cap else candles
     closes = [c[4] for c in ma_slice]
     highs = [c[2] for c in ma_slice]
@@ -1845,14 +1482,11 @@ def api_chart(symbol: str):
 
     comp_name = get_company_name(sym)
 
-    # Check warm scan cache first (across all cached indices) before falling back to live geometry
     asc = None
     symm = None
     falling_wedge = None
     downward_channel = None
     poleflag = None
-    fib_pat = None
-    cup = None
     tf_suffix = f"_{tf}"
 
     if strategy in ("ascending", "asc", "ascending_triangle"):
@@ -1867,22 +1501,13 @@ def api_chart(symbol: str):
         falling_wedge = _find_cached_pattern_any(_SCAN_FALLING_WEDGE_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
             strategies.detect_falling_wedge, sym, comp_name, candles, timeframe=tf
         )
-    elif strategy in ("downward_channel", "falling_channel", "rising_channel", "channel", "dc"):
+    elif strategy in ("downward_channel", "falling_channel", "channel", "dc"):
         downward_channel = _find_cached_pattern_any(_SCAN_DOWNWARD_CHANNEL_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
             strategies.detect_downward_channel, sym, comp_name, candles, timeframe=tf
         )
     elif strategy in ("pole_and_flag", "flag"):
         poleflag = _find_cached_pattern_any(_SCAN_POLEFLAG_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
             strategies.detect_pole_and_flag, sym, comp_name, candles, timeframe=tf
-        )
-    elif is_fib_strat:
-        raw_fib = _find_cached_pattern_any(_SCAN_FIB_CACHE, "", ("results",), sym)
-        if raw_fib is None and d_candles and h1_c:
-            raw_fib = _safe_detect_pattern(strategies.detect_fib_pullback, sym, comp_name, d_candles, h1_c)
-        fib_pat = _to_daily_fib_overlay(raw_fib, d_candles) if (raw_fib and tf == "daily") else raw_fib
-    elif strategy in ("cup_and_handle", "cup", "cuphandle"):
-        cup = _find_cached_pattern_any(_SCAN_CUP_CACHE, tf_suffix, ("confirmed", "forming"), sym) or _safe_detect_pattern(
-            strategies.detect_cup_and_handle, sym, comp_name, candles, timeframe=tf
         )
     elif strategy in ("44ma", "ma44"):
         pass
@@ -1902,13 +1527,6 @@ def api_chart(symbol: str):
         poleflag = _find_cached_pattern_any(_SCAN_POLEFLAG_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
             strategies.detect_pole_and_flag, sym, comp_name, candles, timeframe=tf
         )
-        if tf == "1h" and d_candles and h1_c:
-            fib_pat = _find_cached_pattern_any(_SCAN_FIB_CACHE, "", ("results",), sym) or _safe_detect_pattern(
-                strategies.detect_fib_pullback, sym, comp_name, d_candles, h1_c
-            )
-        cup = _find_cached_pattern_any(_SCAN_CUP_CACHE, tf_suffix, ("confirmed", "forming"), sym) or _safe_detect_pattern(
-            strategies.detect_cup_and_handle, sym, comp_name, candles, timeframe=tf
-        )
 
     payload = {
         "symbol": sym,
@@ -1927,12 +1545,10 @@ def api_chart(symbol: str):
         "falling_wedge_pattern": falling_wedge,
         "downward_channel_pattern": downward_channel,
         "pole_and_flag_pattern": poleflag,
-        "fib_pullback_pattern": fib_pat,
-        "cup_and_handle_pattern": cup,
     }
 
     with _cache_lock:
-        if len(_CHART_CACHE) >= 150:
+        if len(_CHART_CACHE) >= 80:
             _CHART_CACHE.pop(next(iter(_CHART_CACHE)), None)
         _CHART_CACHE[cache_key] = payload
 
@@ -1954,13 +1570,9 @@ def _export_aggregate_rows(writer, index_param: str, is_formation: bool) -> None
         ("Falling Wedge", "Weekly", run_scan_falling_wedge(index_param, "weekly"), "forming" if is_formation else "confirmed", "resistance_level"),
         ("Downward Channel", "Daily", run_scan_downward_channel(index_param, "daily"), "forming" if is_formation else "confirmed", "resistance_level"),
         ("Downward Channel", "Weekly", run_scan_downward_channel(index_param, "weekly"), "forming" if is_formation else "confirmed", "resistance_level"),
-        ("Cup & Handle", "Daily", run_scan_cup_and_handle(index_param, "daily"), "forming" if is_formation else "confirmed", "rim_level"),
-        ("Cup & Handle", "Weekly", run_scan_cup_and_handle(index_param, "weekly"), "forming" if is_formation else "confirmed", "rim_level"),
         ("Pole & Flag", "Daily", run_scan_pole_and_flag(index_param, "daily"), "pre_breakouts" if is_formation else "confirmed_breakouts", "resistance_level"),
         ("Pole & Flag", "Weekly", run_scan_pole_and_flag(index_param, "weekly"), "pre_breakouts" if is_formation else "confirmed_breakouts", "resistance_level"),
     ]
-    if not is_formation:
-        strategy_jobs.append(("Bullish Fib (1H)", "1H", run_scan_fib_pullback(index_param), "results", "fib_50"))
 
     grouped: Dict[str, dict] = {}
 
@@ -2016,7 +1628,6 @@ def _export_aggregate_rows(writer, index_param: str, is_formation: bool) -> None
                 row.get("breakout_date") or row.get("pattern_end_date", ""),
             )
 
-    # Include rising & green 44 MA stocks split by status (Above = active bounce, Touching / Near Below = forming)
     res_ma = run_scan_44ma(index_param=index_param, rising_only=True, green_only=True).get("results", {})
     for tf_bucket in ("daily", "weekly"):
         items = list(res_ma.get(tf_bucket, []))
@@ -2060,13 +1671,22 @@ def _export_aggregate_rows(writer, index_param: str, is_formation: bool) -> None
 
 
 def _write_boundary_pattern_csv(writer: Any, rows: list) -> None:
-    """Shared CSV writer for Ascending Triangle, Falling Wedge, Downward Channel, and Symmetrical exports."""
-    writer.writerow(["Symbol", "Company", "Pattern", "Timeframe", "CMP", "Resistance", "Support", "Formation Bars", "Touches", "Status"])
+    """Shared CSV writer focused cleanly on Confirmed & Formation chart patterns."""
+    writer.writerow([
+        "Symbol", "Company", "Pattern", "Timeframe", "CMP", "BO Level", "Support",
+        "Distance %", "Vol Ratio", "Prev Day Vol", "Confidence %",
+        "Formation Bars", "Touches", "Status", "Signal Date",
+    ])
     for item in rows:
         writer.writerow([
             item["symbol"], item["company"], item["pattern"], item["timeframe"],
             item["cmp"], item["resistance_level"], item["support_level"],
+            f"{item.get('distance_pct', 0)}%",
+            f"{item.get('vol_ratio', '')}x" if item.get("vol_ratio") is not None else "",
+            item.get("prev_day_volume", ""),
+            f"{item.get('confidence', '')}%" if item.get("confidence") is not None else "",
             item.get("pattern_bars", ""), item.get("touches", 2), item["status"],
+            item.get("breakout_date") or item.get("pattern_end_date", ""),
         ])
 
 
@@ -2080,7 +1700,6 @@ def api_export_csv():
     output = io.StringIO()
     writer = csv.writer(output)
 
-    # Aggregated Breakout / Formation CSV across all strategies
     if "all_breakouts" in tab or "all_formations" in tab:
         is_form = "all_formations" in tab
         _export_aggregate_rows(writer, index_param, is_form)
@@ -2088,58 +1707,24 @@ def api_export_csv():
         filename = f"{prefix}_{index_param}_{dt.date.today().strftime('%Y%m%d')}.csv"
         return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename={filename}"})
 
-    # Cup & Handle export
-    if "cup" in tab:
-        is_weekly = "weekly" in tab
-        tf_str = "weekly" if is_weekly else "daily"
-        res_cup = run_scan_cup_and_handle(index_param=index_param, tf=tf_str)
-        writer.writerow([
-            "Symbol", "Company", "Timeframe", "CMP", "Rim Level", "Cup Bottom",
-            "Handle Low", "Cup Depth %", "Handle Depth %", "Cup Bars", "Handle Bars",
-            "Vol Ratio", "Confidence", "Status", "Signal Date",
-        ])
-        for row in res_cup.get("confirmed", []) + res_cup.get("forming", []):
-            writer.writerow([
-                row["symbol"], row["company"], row["timeframe"], row["cmp"],
-                row["rim_level"], row["cup_bottom"], row["handle_low"],
-                f"{row['cup_depth_pct']}%", f"{row['handle_depth_pct']}%",
-                row["cup_bars"], row["handle_bars"], f"{row.get('vol_ratio', 1.0)}x",
-                f"{row['confidence']}%", row["status"],
-                row.get("breakout_date") or row.get("pattern_end_date", ""),
-            ])
-        filename = f"Cup_Handle_{tab}_{index_param}_{dt.date.today().strftime('%Y%m%d')}.csv"
-        return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename={filename}"})
-
-    # Bullish Fib 50%–61.8% (1H) export
-    if "fib" in tab or "liquidity" in tab:
-        fib_res = run_scan_fib_pullback(index_param=index_param)
-        writer.writerow([
-            "Symbol", "Company", "Daily Pattern", "Timeframe", "CMP",
-            "Fib 50%", "Fib 61.8%", "Prev Day Low", "Prev Day High",
-            "1H Trigger Close", "Confidence", "Status", "1H Signal Time",
-        ])
-        for row in fib_res.get("results", []):
-            writer.writerow([
-                row["symbol"], row["company"], row.get("daily_pattern", ""), row["timeframe"],
-                row["cmp"], row.get("fib_50", ""), row.get("fib_618", ""),
-                row.get("prev_day_low", ""), row.get("prev_day_high", ""),
-                row.get("trigger_close", ""), f"{row.get('confidence', 0)}%",
-                row.get("status", ""), row.get("trigger_time") or row.get("breakout_date", ""),
-            ])
-        filename = f"Bullish_Fib_1H_{index_param}_{dt.date.today().strftime('%Y%m%d')}.csv"
-        return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename={filename}"})
-
-    # Pole and Flag export (cache-backed for Render speed)
     if "pole" in tab or "flag" in tab:
         is_weekly = "weekly" in tab
         tf_str = "weekly" if is_weekly else "daily"
         res_flag = run_scan_pole_and_flag(index_param=index_param, tf=tf_str)
-        writer.writerow(["Symbol", "Company", "Pattern", "Timeframe", "CMP", "Upper Level", "Lower Level", "Formation Bars", "Status", "Pole Rise %", "Pole Height"])
+        writer.writerow([
+            "Symbol", "Company", "Pattern", "Timeframe", "CMP", "Upper Level", "Lower Level",
+            "Distance %", "Vol Ratio", "Prev Day Vol", "Confidence %",
+            "Formation Bars", "Status", "Pole Rise %", "Pole Height",
+        ])
         for flag in res_flag.get("confirmed_breakouts", []) + res_flag.get("pre_breakouts", []):
             writer.writerow([
                 flag["symbol"], flag["company"], flag["pattern"], flag["timeframe"],
                 flag["cmp"], flag["resistance_level"], flag["support_level"],
-                flag.get("pattern_bars", ""), flag["status"], f"{flag['pole_rise_pct']}%", flag["pole_height"]
+                f"{flag.get('distance_pct', 0)}%",
+                f"{flag.get('vol_ratio', '')}x" if flag.get("vol_ratio") is not None else "",
+                flag.get("prev_day_volume", ""),
+                f"{flag.get('confidence', '')}%" if flag.get("confidence") is not None else "",
+                flag.get("pattern_bars", ""), flag["status"], f"{flag['pole_rise_pct']}%", flag["pole_height"],
             ])
         filename = f"PoleFlag_{tab}_{index_param}_{dt.date.today().strftime('%Y%m%d')}.csv"
         return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename={filename}"})
@@ -2174,7 +1759,7 @@ def api_export_csv():
         return Response(output.getvalue(), mimetype="text/csv", headers={"Content-Disposition": f"attachment;filename={filename}"})
 
     # 44 MA export (-1% to +3% band, cache-backed rising MA & green candle results)
-    writer.writerow(["Symbol", "Company", "CMP", "44 MA", "Distance %", "Status", "Day Change %", "Volume", "Timeframe", "Stop Loss", "Target", "R:R"])
+    writer.writerow(["Symbol", "Company", "CMP", "44 MA", "Distance %", "Status", "Day Change %", "Volume", "Prev Day Vol", "Vol Ratio", "Timeframe"])
     res_ma = run_scan_44ma(index_param=index_param, rising_only=True, green_only=True).get("results", {})
     both_list = res_ma.get("both", [])
     if tab == "daily":
@@ -2199,8 +1784,9 @@ def api_export_csv():
         writer.writerow([
             row["symbol"], row["company"], row["cmp"], row["ma44"],
             f"{row['distance_pct']}%", row["status"], f"{row['day_change_pct']}%",
-            row["volume"], row["timeframe"],
-            row.get("stop_loss", ""), row.get("target", ""), row.get("risk_reward", ""),
+            row["volume"], row.get("prev_day_volume", ""),
+            f"{row.get('vol_ratio', '')}x" if row.get("vol_ratio") is not None else "",
+            row["timeframe"],
         ])
 
     filename = f"44MA_Scanner_{index_param}_{tab}_{dt.date.today().strftime('%Y%m%d')}.csv"

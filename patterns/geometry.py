@@ -11,7 +11,7 @@ Reusable mathematical and geometric utilities for chart pattern analysis:
 """
 
 import datetime as dt
-from typing import List, Tuple, Optional, Union, Any
+from typing import List, Tuple, Optional, Union, Any, Dict
 from patterns.config import (
     DEFAULT_PIVOT_WINDOW,
     DEFAULT_MIN_SEPARATION,
@@ -19,6 +19,7 @@ from patterns.config import (
     TOLERANCE_PRICE_PCT,
     TOLERANCE_ATR_MULT,
     MIN_SCAN_PRICE,
+    MIN_PREV_DAY_VOLUME,
     MIN_AVG_DAILY_TURNOVER_INR,
     MIN_ACTIVE_VOL_BARS_RATIO,
 )
@@ -36,10 +37,12 @@ def adjusted_bar_volume(
     now_ist: Optional[dt.datetime] = None,
 ) -> float:
     """
-    Normalizes partial volume on a live unclosed NSE session (Daily during 09:15–15:30 IST,
-    or Weekly during an unfinished Mon–Fri week) so early-session / Mon–Wed breakouts
-    are compared fairly against full-bar averages without inflating opening-minute ticks.
-    Historical closed bars are always returned verbatim.
+    Conservative live-session volume normalization:
+      - Daily (09:15–15:30 IST): avoids extrapolating early-session noise (< 35% elapsed),
+        and caps mid/late-session projection at max 2.0x.
+      - Weekly (unfinished Mon–Fri week): avoids extrapolating Mon–Tue bars so early-week
+        volume cannot spoof a Weekly breakout, and caps Wed–Fri projection at ~1.8x.
+      - Historical closed bars are returned verbatim.
     """
     raw_vol = float(vol)
     if raw_vol <= 0 or not bar_date_str:
@@ -62,14 +65,17 @@ def adjusted_bar_volume(
     if tf_norm == "daily":
         if bar_d == ist.date() and open_mins <= now_mins < close_mins:
             elapsed_frac = (now_mins - open_mins) / 375.0
-            # Floor at 0.25 (max 4x projection) so opening-minute ticks cannot spoof a breakout
-            return raw_vol / max(elapsed_frac, 0.25)
+            if elapsed_frac < 0.35:
+                return raw_vol
+            return raw_vol / max(elapsed_frac, 0.50)
         return raw_vol
 
     if tf_norm == "weekly":
         if bar_d.isocalendar()[:2] == ist.date().isocalendar()[:2]:
             before_fri_close = (ist.weekday() < 4) or (ist.weekday() == 4 and now_mins < close_mins)
             if before_fri_close:
+                if ist.weekday() < 2:
+                    return raw_vol
                 if now_mins < open_mins:
                     day_frac = 0.0
                 elif now_mins < close_mins:
@@ -77,11 +83,38 @@ def adjusted_bar_volume(
                 else:
                     day_frac = 1.0
                 week_elapsed_days = ist.weekday() + day_frac
-                week_frac = max(week_elapsed_days / 5.0, 0.25)
+                week_frac = max(week_elapsed_days / 5.0, 0.55)
                 return raw_vol / week_frac
         return raw_vol
 
     return raw_vol
+
+
+def get_prev_day_volume(daily_candles: list) -> int:
+    """Returns the previous completed trading day's share volume (candles[-2])."""
+    if not daily_candles:
+        return 0
+    if len(daily_candles) >= 2:
+        return int(float(daily_candles[-2][5]))
+    return int(float(daily_candles[-1][5]))
+
+
+def passes_prev_day_volume(
+    daily_candles: list,
+    min_prev_vol: int = MIN_PREV_DAY_VOLUME,
+) -> Tuple[bool, Optional[str]]:
+    """Enforces previous trading day volume strictly > min_prev_vol (default > 1,00,000 / 1 Lakh)."""
+    if min_prev_vol <= 0:
+        return True, None
+    if not daily_candles or len(daily_candles) < 2:
+        return False, "Insufficient daily sessions to verify previous day volume."
+    prev_vol = float(daily_candles[-2][5])
+    if prev_vol <= min_prev_vol:
+        return (
+            False,
+            f"Low volume: previous day volume {int(prev_vol):,} <= {min_prev_vol:,} (1 Lakh) minimum.",
+        )
+    return True, None
 
 
 def passes_basic_liquidity(
@@ -89,33 +122,75 @@ def passes_basic_liquidity(
     timeframe: str = "daily",
     min_price: float = MIN_SCAN_PRICE,
     min_daily_turnover: float = MIN_AVG_DAILY_TURNOVER_INR,
+    min_prev_day_vol: int = MIN_PREV_DAY_VOLUME,
+    daily_candles: Optional[list] = None,
 ) -> Tuple[bool, Optional[str]]:
     """
-    Fast shared NSE liquidity & tradeability gate:
+    Zero-allocation NSE liquidity & tradeability gate:
       - Minimum CMP price (default ₹30)
-      - Non-zero latest volume and price range
+      - Previous trading day volume strictly > 1,00,000 (1 Lakh shares)
+      - Active non-zero latest volume (allowing brief 09:15–09:45 IST feed lag when 20D history is liquid)
       - 20-bar trailing average daily traded value >= min_daily_turnover (default ₹2 Cr/day)
       - Consistent non-zero volume & non-frozen sessions (excludes illiquid/circuit junk).
     """
     if not candles:
         return False, "No candle data available."
 
-    cmp_price = float(candles[-1][4])
+    last_bar = candles[-1]
+    cmp_price = float(last_bar[4])
     if min_price > 0 and cmp_price < min_price:
         return False, f"Filtered out: CMP ₹{cmp_price:.2f} below ₹{min_price:.0f} minimum."
 
-    cur_vol = float(candles[-1][5])
-    if cur_vol <= 0:
-        return False, "Filtered out: zero latest trading volume."
-
     n = len(candles)
-    # Use completed trailing bars when sufficient history exists so a live partial bar never skews averages
+    tf_norm = timeframe.lower().strip()
+    is_weekly = (tf_norm == "weekly")
+
+    # Enforce previous trading day volume > 1,00,000 (uses real daily bars whenever available)
+    if min_prev_day_vol > 0:
+        if daily_candles is not None and len(daily_candles) >= 2:
+            pv_ok, pv_err = passes_prev_day_volume(daily_candles, min_prev_day_vol)
+            if not pv_ok:
+                return False, pv_err
+        elif not is_weekly:
+            pv_ok, pv_err = passes_prev_day_volume(candles, min_prev_day_vol)
+            if not pv_ok:
+                return False, pv_err
+        elif n >= 2:
+            prev_w_daily_avg = float(candles[-2][5]) / 5.0
+            if prev_w_daily_avg <= min_prev_day_vol:
+                return (
+                    False,
+                    f"Low volume: prior week daily avg {int(prev_w_daily_avg):,} <= {min_prev_day_vol:,} (1 Lakh) minimum.",
+                )
+
+    cur_vol = float(last_bar[5])
+    if cur_vol <= 0:
+        ist = current_ist_dt()
+        now_mins = ist.hour * 60 + ist.minute
+        in_early_open = (
+            ist.weekday() < 5
+            and (9 * 60 + 15) <= now_mins < (9 * 60 + 45)
+            and str(last_bar[0])[:10] == ist.date().isoformat()
+            and n >= 21
+        )
+        if not in_early_open:
+            return False, "Filtered out: zero latest trading volume."
+
     hist = candles[-21:-1] if n >= 21 else candles
     win_len = len(hist)
-    is_weekly = (timeframe.lower().strip() == "weekly")
 
-    traded_vals = [float(c[4]) * float(c[5]) for c in hist]
-    avg_bar_tv = sum(traded_vals) / max(1, win_len)
+    tv_sum = 0.0
+    active_bars = 0
+    zero_rng_bars = 0
+    for c in hist:
+        v = float(c[5])
+        tv_sum += float(c[4]) * v
+        if v > 0:
+            active_bars += 1
+        if float(c[2]) <= float(c[3]):
+            zero_rng_bars += 1
+
+    avg_bar_tv = tv_sum / max(1, win_len)
     avg_daily_tv = (avg_bar_tv / 5.0) if is_weekly else avg_bar_tv
 
     if min_daily_turnover > 0 and avg_daily_tv < min_daily_turnover:
@@ -125,7 +200,6 @@ def passes_basic_liquidity(
             f"below ₹{min_daily_turnover / 1e7:.1f} Cr minimum.",
         )
 
-    active_bars = sum(1 for c in hist if float(c[5]) > 0)
     req_active = max(1, int(win_len * MIN_ACTIVE_VOL_BARS_RATIO))
     if active_bars < req_active:
         return (
@@ -133,7 +207,6 @@ def passes_basic_liquidity(
             f"Illiquid counter: only {active_bars}/{win_len} recent bars had active volume.",
         )
 
-    zero_rng_bars = sum(1 for c in hist if float(c[2]) <= float(c[3]))
     if zero_rng_bars > max(2, int(win_len * 0.20)):
         return False, f"Excluded frozen/circuit stock: {zero_rng_bars} zero-range sessions."
 
@@ -544,11 +617,43 @@ def select_boundary_pivots(
 def compute_tolerance(price: float, atr_val: float) -> float:
     """
     Calculates tolerance:
-      tolerance = max(0.4% of price, 0.35 * ATR)
+      tolerance = max(0.6% of price, 0.50 * ATR)
     """
     pct_based = float(price) * TOLERANCE_PRICE_PCT
     atr_based = float(atr_val) * TOLERANCE_ATR_MULT
     return pct_based if pct_based >= atr_based else atr_based
+
+
+def nearest_overhead_supply(
+    highs: List[float],
+    entry_price: float,
+    excl_tail: int = 3,
+    min_gap_pct: float = 0.02,
+) -> Optional[float]:
+    """
+    Finds the nearest major prior swing-high ceiling above entry_price * (1 + min_gap_pct)
+    outside the breakout tail, helping gauge overhead supply room before target.
+    """
+    limit = len(highs) - max(1, excl_tail)
+    if limit < 7 or entry_price <= 0:
+        return None
+    min_lvl = entry_price * (1.0 + min_gap_pct)
+    best: Optional[float] = None
+    for i in range(3, limit - 3):
+        hi = highs[i]
+        if hi <= min_lvl:
+            continue
+        if (
+            hi >= highs[i - 1]
+            and hi >= highs[i + 1]
+            and hi >= highs[i - 2]
+            and hi >= highs[i + 2]
+            and hi >= highs[i - 3]
+            and hi >= highs[i + 3]
+        ):
+            if best is None or hi < best:
+                best = hi
+    return float(best) if best is not None else None
 
 
 def resample_to_weekly(daily_candles: list) -> list:
@@ -629,162 +734,3 @@ def resample_to_weekly(daily_candles: list) -> list:
         ])
 
     return weekly_candles
-
-
-def resample_to_4h(hourly_candles: list) -> list:
-    """
-    Aggregates chronological 1H OHLCV candles into 4H session bars.
-    - For NSE IST hourly bars (starting :15 -> 09:15, 10:15, 11:15, 12:15 | 13:15, 14:15, 15:15):
-      groups [09:15..12:15] into the 09:15 morning 4H bar and [13:15..15:15] into the 13:15 afternoon 4H bar.
-    - For generic :00 / 24h intraday series, groups by 4-hour blocks (hh // 4).
-    Returns [[timestamp_str, open, high, low, close, volume], ...].
-    """
-    if not hourly_candles:
-        return []
-
-    n = len(hourly_candles)
-    sorted_candles = hourly_candles
-    for i in range(1, n):
-        if str(hourly_candles[i][0]) < str(hourly_candles[i - 1][0]):
-            sorted_candles = sorted(hourly_candles, key=lambda r: str(r[0]))
-            break
-
-    bars_4h = []
-    cur_bucket = None
-    b_time = ""
-    b_o = b_h = b_l = b_c = 0.0
-    b_v = 0
-
-    for row in sorted_candles:
-        t_str = str(row[0]).strip()
-        d_part = t_str[:10]
-        if len(t_str) >= 16 and ":" in t_str[11:16]:
-            try:
-                hh = int(t_str[11:13])
-                mm = int(t_str[14:16])
-            except ValueError:
-                hh, mm = 0, 0
-        else:
-            hh, mm = 0, 0
-
-        if mm == 15:
-            slot = 0 if (hh * 60 + mm) < (13 * 60 + 15) else 1
-        else:
-            slot = hh // 4
-        bucket = (d_part, slot)
-
-        o = float(row[1])
-        h = float(row[2])
-        l = float(row[3])
-        c = float(row[4])
-        v = int(row[5])
-
-        if bucket != cur_bucket:
-            if cur_bucket is not None:
-                bars_4h.append([
-                    b_time,
-                    round(b_o, 2),
-                    round(b_h, 2),
-                    round(b_l, 2),
-                    round(b_c, 2),
-                    b_v,
-                ])
-            cur_bucket = bucket
-            b_time = t_str
-            b_o = o
-            b_h = h
-            b_l = l
-            b_c = c
-            b_v = v
-        else:
-            if h > b_h:
-                b_h = h
-            if l < b_l:
-                b_l = l
-            b_c = c
-            b_v += v
-
-    if cur_bucket is not None:
-        bars_4h.append([
-            b_time,
-            round(b_o, 2),
-            round(b_h, 2),
-            round(b_l, 2),
-            round(b_c, 2),
-            b_v,
-        ])
-
-    return bars_4h
-
-
-def resample_to_monthly(candles: list) -> list:
-    """
-    Fast pure-Python monthly resampler aggregating daily or weekly candles by YYYY-MM.
-    Zero pandas dependency, preserving strict chronological order and no look-ahead.
-    Returns list of monthly candles: [[date_str, open, high, low, close, volume], ...]
-    """
-    if not candles or len(candles) < 10:
-        return []
-
-    n = len(candles)
-    sorted_candles = candles
-    for i in range(1, n):
-        if str(candles[i][0])[:10] < str(candles[i - 1][0])[:10]:
-            sorted_candles = sorted(candles, key=lambda r: str(r[0])[:10])
-            break
-
-    monthly_candles = []
-    cur_ym = ""
-    m_date = ""
-    m_o = 0.0
-    m_h = 0.0
-    m_l = 0.0
-    m_c = 0.0
-    m_v = 0
-
-    for row in sorted_candles:
-        d_str = str(row[0])[:10]
-        ym = d_str[:7]
-        o = float(row[1])
-        h = float(row[2])
-        l = float(row[3])
-        c = float(row[4])
-        v = int(row[5])
-
-        if ym != cur_ym:
-            if cur_ym:
-                monthly_candles.append([
-                    m_date,
-                    round(m_o, 2),
-                    round(m_h, 2),
-                    round(m_l, 2),
-                    round(m_c, 2),
-                    m_v,
-                ])
-            cur_ym = ym
-            m_date = d_str
-            m_o = o
-            m_h = h
-            m_l = l
-            m_c = c
-            m_v = v
-        else:
-            if h > m_h:
-                m_h = h
-            if l < m_l:
-                m_l = l
-            m_c = c
-            m_v += v
-            m_date = d_str
-
-    if cur_ym:
-        monthly_candles.append([
-            m_date,
-            round(m_o, 2),
-            round(m_h, 2),
-            round(m_l, 2),
-            round(m_c, 2),
-            m_v,
-        ])
-
-    return monthly_candles

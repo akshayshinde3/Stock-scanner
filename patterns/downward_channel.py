@@ -33,8 +33,6 @@ from patterns.config import (
     DC_RETEST_LOOKBACK_MAX,
     DC_FORMING_BAND_PCT,
     DC_FORMING_MIN_CONFIDENCE,
-    DC_STOP_ATR_MULT,
-    DC_MIN_RR,
 )
 from patterns._descending_pattern import (
     detect_descending_pattern,
@@ -68,8 +66,6 @@ _DOWNWARD_CHANNEL_CFG: Dict[str, Any] = {
     "forming_band_pct": DC_FORMING_BAND_PCT,
     "forming_min_conf": DC_FORMING_MIN_CONFIDENCE,
     "min_pos_in_box": 0.60,
-    "stop_atr_mult": DC_STOP_ATR_MULT,
-    "min_rr": DC_MIN_RR,
 }
 
 

@@ -472,10 +472,6 @@
           <span>Downward Channel</span>
           <span id="badge-main-dc" class="tv-nav-count">0</span>
         </button>
-        <button data-section="cup_and_handle" class="tv-nav-btn">
-          <span>Cup &amp; Handle</span>
-          <span id="badge-main-cup" class="tv-nav-count">0</span>
-        </button>
         <button data-section="pole_and_flag" class="tv-nav-btn">
           <span>Pole &amp; Flag</span>
           <span id="badge-main-flag" class="tv-nav-count">0</span>
@@ -483,10 +479,6 @@
         <button data-section="ma44" class="tv-nav-btn">
           <span>44 MA</span>
           <span id="badge-main-ma44" class="tv-nav-count">0</span>
-        </button>
-        <button data-section="fib_pullback" class="tv-nav-btn">
-          <span>Bullish Fib (1H)</span>
-          <span id="badge-main-fib" class="tv-nav-count">0</span>
         </button>
       </nav>
 
@@ -615,7 +607,6 @@
           <div class="tv-seg-control">
             <button id="btnModalTfDaily" class="tv-seg-btn active">Daily</button>
             <button id="btnModalTfWeekly" class="tv-seg-btn">Weekly</button>
-            <button id="btnModalTf1h" class="tv-seg-btn hidden">1H</button>
           </div>
           <button id="btnCloseModal" aria-label="Close chart modal" class="tv-btn tv-btn-ghost" style="font-size:1rem;padding:0.35rem 0.6rem;">
             &#x2715;
@@ -664,10 +655,8 @@
             <option value="symmetrical">Symmetrical Triangle</option>
             <option value="falling_wedge">Falling Wedge</option>
             <option value="downward_channel">Downward Channel</option>
-            <option value="cup_and_handle">Cup &amp; Handle</option>
             <option value="pole_and_flag">Pole &amp; Flag</option>
             <option value="44ma">44 MA Scanner</option>
-            <option value="fib_pullback">Bullish Fib 50%–61.8% (1H)</option>
           </select>
           <button id="btnRunDebug" class="tv-btn tv-btn-primary" style="padding:0.525rem 1rem;">
             Diagnose
@@ -702,14 +691,12 @@
         symmetrical: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         falling_wedge: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         downward_channel: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
-        cup_and_handle: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         pole_and_flag: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
-        ma44: { daily: [], weekly: [], totalUnique: 0 },
-        fib_pullback: { "1h": { results: [] } }
+        ma44: { daily: [], weekly: [], totalUnique: 0 }
       };
 
       let searchQuery = "";
-      let sortField = "distance_pct";
+      let sortField = "default";
       let sortAsc = true;
 
       const AVATAR_PALETTE = [
@@ -728,6 +715,14 @@
       }
 
       const fmt = (n) => (n == null || isNaN(n) ? "—" : Number(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+      const fmtVolIn = (v) => {
+        if (v == null || isNaN(v) || Number(v) <= 0) return "—";
+        const n = Number(v);
+        if (n >= 1e7) return `${(n / 1e7).toFixed(2)}Cr`;
+        if (n >= 1e5) return `${(n / 1e5).toFixed(2)}L`;
+        if (n >= 1e3) return `${(n / 1e3).toFixed(1)}K`;
+        return `${Math.round(n)}`;
+      };
 
       let svgGradSeq = 0;
 
@@ -792,7 +787,6 @@
           ["badge-main-symm", store.symmetrical],
           ["badge-main-fw", store.falling_wedge],
           ["badge-main-dc", store.downward_channel],
-          ["badge-main-cup", store.cup_and_handle],
           ["badge-main-flag", store.pole_and_flag],
         ];
         for (const [id, sec] of badgePairs) {
@@ -806,7 +800,6 @@
         if (ma44El) {
           ma44El.textContent = store.ma44.totalUnique || (store.ma44.daily.length + store.ma44.weekly.length);
         }
-        setNavBadge("badge-main-fib", store.fib_pullback["1h"].results.length, 0);
       }
 
       function hydrateMa44Results(results) {
@@ -828,6 +821,7 @@
                 status: sub.status,
                 day_change_pct: sub.day_change_pct,
                 volume: sub.volume,
+                vol_ratio: sub.vol_ratio,
                 sparkline: sub.sparkline || item.sparkline,
                 timeframe: "Both",
               });
@@ -896,7 +890,6 @@
       }
 
       function getSectionTimeframe() {
-        if (activeSection === "fib_pullback") return "1h";
         return activeTimeframe === "weekly" ? "weekly" : "daily";
       }
 
@@ -904,7 +897,6 @@
         ascending: "/api/scanner/ascending",
         falling_wedge: "/api/scanner/falling_wedge",
         downward_channel: "/api/scanner/downward_channel",
-        cup_and_handle: "/api/scanner/cup_and_handle",
       };
 
       const ALL_SCAN_JOBS = [
@@ -912,15 +904,12 @@
         { key: "falling_wedge_daily", section: "falling_wedge", type: "std", tf: "daily", url: (idx, rp) => `/api/scanner/falling_wedge?index=${idx}&timeframe=daily${rp}` },
         { key: "downward_channel_daily", section: "downward_channel", type: "std", tf: "daily", url: (idx, rp) => `/api/scanner/downward_channel?index=${idx}&timeframe=daily${rp}` },
         { key: "ascending_daily", section: "ascending", type: "std", tf: "daily", url: (idx, rp) => `/api/scanner/ascending?index=${idx}&timeframe=daily${rp}` },
-        { key: "cup_and_handle_daily", section: "cup_and_handle", type: "std", tf: "daily", url: (idx, rp) => `/api/scanner/cup_and_handle?index=${idx}&timeframe=daily${rp}` },
         { key: "ma44_daily", section: "ma44", type: "ma44", tf: "daily", url: (idx, rp) => `/api/scanner/44ma?index=${idx}&rising_only=1&green_only=1${rp}` },
         { key: "pole_and_flag_daily", section: "pole_and_flag", type: "flag", tf: "daily", url: (idx, rp) => `/api/scanner/pole_and_flag?index=${idx}&timeframe=daily${rp}` },
-        { key: "fib_pullback_1h", section: "fib_pullback", type: "fib", tf: "1h", url: (idx, rp) => `/api/scanner/fib_pullback?index=${idx}${rp}` },
         { key: "symmetrical_weekly", section: "symmetrical", type: "tri", tf: "weekly", url: (idx, rp) => `/api/scanner/triangles?index=${idx}&timeframe=weekly${rp}` },
         { key: "falling_wedge_weekly", section: "falling_wedge", type: "std", tf: "weekly", url: (idx, rp) => `/api/scanner/falling_wedge?index=${idx}&timeframe=weekly${rp}` },
         { key: "downward_channel_weekly", section: "downward_channel", type: "std", tf: "weekly", url: (idx, rp) => `/api/scanner/downward_channel?index=${idx}&timeframe=weekly${rp}` },
         { key: "ascending_weekly", section: "ascending", type: "std", tf: "weekly", url: (idx, rp) => `/api/scanner/ascending?index=${idx}&timeframe=weekly${rp}` },
-        { key: "cup_and_handle_weekly", section: "cup_and_handle", type: "std", tf: "weekly", url: (idx, rp) => `/api/scanner/cup_and_handle?index=${idx}&timeframe=weekly${rp}` },
         { key: "pole_and_flag_weekly", section: "pole_and_flag", type: "flag", tf: "weekly", url: (idx, rp) => `/api/scanner/pole_and_flag?index=${idx}&timeframe=weekly${rp}` }
       ];
 
@@ -942,9 +931,6 @@
           hydrateMa44Results(res.results);
           loadedKeys.add(`ma44_daily_${currentIndex}`);
           loadedKeys.add(`ma44_weekly_${currentIndex}`);
-        } else if (job.type === "fib") {
-          store.fib_pullback["1h"].results = res.results || [];
-          loadedKeys.add(`fib_pullback_1h_${currentIndex}`);
         }
       }
 
@@ -974,7 +960,7 @@
         const tbody = document.getElementById("tableBody");
         if (tbody && !loadedKeys.has(cacheKey)) {
           if (!tbody.firstElementChild || tbody.children.length <= 1) {
-            tbody.innerHTML = `<tr><td colspan="12" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Scanning NSE universe...</span></td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="11" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Scanning NSE universe...</span></td></tr>`;
           } else {
             tbody.style.opacity = "0.55";
           }
@@ -1020,13 +1006,6 @@
               loadedKeys.add(`ma44_weekly_${currentIndex}`);
               if (res.last_updated && updateText) updateText.textContent = res.last_updated;
             }
-          } else if (activeSection === "fib_pullback") {
-            const res = await fetch(`/api/scanner/fib_pullback?index=${currentIndex}${refreshParam}`).then(r => r.json());
-            if (res) {
-              store.fib_pullback["1h"].results = res.results || [];
-              loadedKeys.add(`fib_pullback_1h_${currentIndex}`);
-              if (res.last_updated && updateText) updateText.textContent = res.last_updated;
-            }
           }
 
           updateMainBadges();
@@ -1062,35 +1041,43 @@
         const pending = ALL_SCAN_JOBS.filter(job => !loadedKeys.has(`${job.key}_${currentIndex}`));
         if (pending.length === 0) return;
 
-        // Fetch gently in pairs with a small breather so active tab switches & chart clicks never queue behind preloads
-        const BATCH_SIZE = 2;
-        for (let i = 0; i < pending.length; i += BATCH_SIZE) {
-          if (ver !== preloadVersion) return;
-          const batch = pending.slice(i, i + BATCH_SIZE);
-          let batchUpdated = false;
-          let activeViewAffected = false;
+        // Prioritize active timeframe first so badges load briskly without queuing chart requests
+        const primaryJobs = pending.filter(j => j.tf === (activeTimeframe === "weekly" ? "weekly" : "daily"));
+        const secondaryJobs = pending.filter(j => j.tf !== (activeTimeframe === "weekly" ? "weekly" : "daily"));
 
-          await Promise.all(batch.map(async (job) => {
-            try {
-              const res = await fetch(job.url(currentIndex, "")).then(r => r.json());
-              if (!res || ver !== preloadVersion) return;
-              hydrateJobPayload(job, res);
-              batchUpdated = true;
-              if (
-                (activeSection === job.section && (job.section === "ma44" || job.section === "fib_pullback" || activeTimeframe === job.tf))
-              ) {
-                activeViewAffected = true;
-              }
-            } catch (e) {}
-          }));
+        const runQueue = async (jobs, batchSize, pauseMs) => {
+          for (let i = 0; i < jobs.length; i += batchSize) {
+            if (ver !== preloadVersion) return;
+            const batch = jobs.slice(i, i + batchSize);
+            let batchUpdated = false;
+            let activeViewAffected = false;
 
-          if (ver !== preloadVersion) return;
-          if (batchUpdated) updateMainBadges();
-          if (activeViewAffected) scheduleRenderView();
-          if (i + BATCH_SIZE < pending.length) {
-            await new Promise(r => setTimeout(r, 120));
+            await Promise.all(batch.map(async (job) => {
+              if (loadedKeys.has(`${job.key}_${currentIndex}`)) return;
+              try {
+                const res = await fetch(job.url(currentIndex, "")).then(r => r.json());
+                if (!res || ver !== preloadVersion) return;
+                hydrateJobPayload(job, res);
+                batchUpdated = true;
+                if (activeSection === job.section && (job.section === "ma44" || activeTimeframe === job.tf)) {
+                  activeViewAffected = true;
+                }
+              } catch (e) {}
+            }));
+
+            if (ver !== preloadVersion) return;
+            if (batchUpdated) updateMainBadges();
+            if (activeViewAffected) scheduleRenderView();
+            if (i + batchSize < jobs.length) {
+              await new Promise(r => setTimeout(r, pauseMs));
+            }
           }
-        }
+        };
+
+        await runQueue(primaryJobs, 2, 100);
+        if (ver !== preloadVersion || secondaryJobs.length === 0) return;
+        await new Promise(r => setTimeout(r, 450));
+        await runQueue(secondaryJobs, 1, 150);
       }
 
       function filterAndSort(list) {
@@ -1102,6 +1089,8 @@
             (it.company && it.company.toLowerCase().includes(q))
           );
         }
+
+        if (sortField === "default") return items;
 
         items.sort((a, b) => {
           let valA = a[sortField];
@@ -1169,19 +1158,6 @@
           return;
         }
 
-        if (activeSection === "fib_pullback") {
-          const fibCount = breakoutCountOverride != null
-            ? breakoutCountOverride
-            : store.fib_pullback["1h"].results.length;
-          container.innerHTML = `
-            <div class="tv-seg-control">
-              ${mkBtn('1H Only (' + store.fib_pullback["1h"].results.length + ')', '1h', true)}
-            </div>
-            ${mkChildModeBar(fibCount, 0)}
-          `;
-          return;
-        }
-
         const secData = store[activeSection];
         const dailyTotal = secData.daily.confirmed.length + secData.daily.forming.length;
         const weeklyTotal = secData.weekly.confirmed.length + secData.weekly.forming.length;
@@ -1198,11 +1174,7 @@
       }
 
       window.setTimeframe = function(tf) {
-        if (tf === "1h" || tf === "weekly" || tf === "daily") {
-          activeTimeframe = tf;
-        } else {
-          activeTimeframe = "daily";
-        }
+        activeTimeframe = (tf === "weekly") ? "weekly" : "daily";
         loadDataForCurrentView(false);
       };
 
@@ -1254,16 +1226,11 @@
       function formatFormationCell(item) {
         if (activeSection === "pole_and_flag") {
           const bars = item.pattern_bars || ((item.pole_bars || 0) + (item.flag_bars || 0));
-          return bars ? `${bars} bars • +${item.pole_rise_pct}% pole` : `+${item.pole_rise_pct}% pole`;
-        }
-        if (activeSection === "cup_and_handle") {
-          const cBars = item.cup_bars || 0;
-          const hBars = item.handle_bars || 0;
-          return `${cBars}B cup • ${hBars}B handle`;
+          return bars ? `${bars}B • +${item.pole_rise_pct}%` : `+${item.pole_rise_pct}%`;
         }
         const bars = item.pattern_bars || 0;
         const touches = item.touches || 0;
-        if (bars && touches) return `${bars} bars • ${touches} touches`;
+        if (bars && touches) return `${bars}B • ${touches}T`;
         if (touches) return `${touches} touches`;
         return "—";
       }
@@ -1293,20 +1260,8 @@
           const list = filterAndSort(maFiltered);
           renderChildBar(maFormCnt, maBreakoutCnt);
           countText.textContent = list.length;
-          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">44 MA (${tf.toUpperCase()})</b> &bull; Rising 44 SMA &bull; Green Candles &bull; Band -1.0% to +3.0%`;
+          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">44 MA (${tf.toUpperCase()})</b> &bull; Rising 44 SMA &bull; Pullback + Green Candle &bull; Prev Vol &gt; 1L`;
           render44MaTable(list, myToken);
-          return;
-        }
-
-        if (activeSection === "fib_pullback") {
-          if (mainResultsSec) mainResultsSec.classList.remove("hidden");
-          watchlistWrap.classList.add("hidden");
-          const allFib = filterAndSort(store.fib_pullback["1h"].results || []);
-          const list = (sectionMode === "formation") ? [] : allFib;
-          renderChildBar(0, allFib.length);
-          countText.textContent = list.length;
-          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">Bullish Fib 50%–61.8% (1H)</b> &bull; Daily Uptrend + Engulfing / Harami / Strong Green &rarr; Next-Day 50%–61.8% Fib + 1H Closing Green Candle Only`;
-          renderFibPullbackTable(list, myToken);
           return;
         }
 
@@ -1331,15 +1286,6 @@
         }
         if (wlBadge) wlBadge.textContent = `Formation Count: ${formingList.length}`;
 
-        if (activeSection === "cup_and_handle") {
-          if (wlTitle) wlTitle.textContent = "Cup & Handle Forming Watchlist";
-          if (wlSub) wlSub.textContent = "Rounded U-cup coiling in a shallow upper handle below the rim breakout level";
-          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">Cup &amp; Handle (${tf.toUpperCase()})</b> &bull; Textbook U-Bowl &amp; Shallow Handle &bull; Breakout: ${confirmedList.length} &bull; Formation: ${formingList.length}`;
-          renderCupHandleTable(confirmedList, "tableHead", "tableBody", false, myToken);
-          renderCupHandleTable(formingList, "watchTableHead", "watchTableBody", true, myToken);
-          return;
-        }
-
         const isStockEdgePoly = ["ascending", "symmetrical", "falling_wedge", "downward_channel"].includes(activeSection);
         if (wlTitle) wlTitle.textContent = isStockEdgePoly ? "Near to Breakout Watchlist" : "Forming Watchlist";
         if (wlSub) wlSub.textContent = isStockEdgePoly
@@ -1355,7 +1301,7 @@
         };
         const titleName = titleMap[activeSection] || "Pattern Scanner";
 
-        bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">${titleName} (${tf.toUpperCase()})</b> &bull; Breakout: ${confirmedList.length} &bull; Formation: ${formingList.length}`;
+        bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">${titleName} (${tf.toUpperCase()})</b> &bull; Confirmed: ${confirmedList.length} &bull; Formation: ${formingList.length} &bull; Prev Vol &gt; 1L`;
         renderPatternTable(confirmedList, "tableHead", "tableBody", false, myToken);
         renderPatternTable(formingList, "watchTableHead", "watchTableBody", true, myToken);
       }
@@ -1367,13 +1313,12 @@
         thead.innerHTML = `
           <tr>
             <th class="sortable" onclick="changeSort('symbol')">Symbol${sortArrow('symbol')}</th>
-            <th style="text-align:center;">Pattern</th>
             <th class="sortable" style="text-align:right;" onclick="changeSort('cmp')">CMP${sortArrow('cmp')}</th>
-            <th style="text-align:right;">Resistance</th>
-            <th style="text-align:right;">Support</th>
+            <th style="text-align:right;">BO Level</th>
             <th class="sortable" style="text-align:right;" onclick="changeSort('distance_pct')">Dist %${sortArrow('distance_pct')}</th>
-            <th class="sortable" style="text-align:center;" onclick="changeSort('pattern_bars')">Formation${sortArrow('pattern_bars')}</th>
-            <th class="sortable" style="text-align:center;" onclick="changeSort('confidence')">Confidence${sortArrow('confidence')}</th>
+            <th class="sortable" style="text-align:center;" onclick="changeSort('vol_ratio')">Vol / Prev${sortArrow('vol_ratio')}</th>
+            <th class="sortable" style="text-align:center;" onclick="changeSort('pattern_bars')">Shape${sortArrow('pattern_bars')}</th>
+            <th class="sortable" style="text-align:center;" onclick="changeSort('confidence')">Conf${sortArrow('confidence')}</th>
             <th style="text-align:center;">Status</th>
             <th style="text-align:center;">Signal Date</th>
             <th style="text-align:center;">Trend (12B)</th>
@@ -1394,7 +1339,7 @@
             }
           }
           if (isCacheWarming) emptyMsg = 'Downloading NSE market data in the background — setups will appear automatically.';
-          tbody.innerHTML = `<tr><td colspan="12" style="padding:2.5rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="11" style="padding:2.5rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
           return;
         }
 
@@ -1409,159 +1354,11 @@
             statusColor = '#6d28d9';
             statusBg = '#f3eefe';
           }
+          const volStr = (item.vol_ratio != null && !isNaN(item.vol_ratio)) ? `${Number(item.vol_ratio).toFixed(2)}x` : "—";
+          const prevStr = fmtVolIn(item.prev_day_volume);
 
           return `
             <tr class="cursor-pointer" onclick="openChartModal('${item.symbol}', '${tfArg}')">
-              <td>
-                <div class="flex items-center gap-2">
-                  <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${item.symbol.slice(0, 2)}</div>
-                  <div>
-                    <div style="font-weight:700;color:var(--tv-ink);">${item.symbol}</div>
-                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:165px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${item.company}</div>
-                  </div>
-                </div>
-              </td>
-              <td style="text-align:center;">
-                <span class="tv-ticker-pill">${item.pattern}</span>
-              </td>
-              <td class="font-mono" style="text-align:right;font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.cmp)}</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-blue);font-weight:600;">&#8377;${fmt(item.resistance_level)}</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-muted);font-weight:500;">&#8377;${fmt(item.support_level)}</td>
-              <td class="font-mono" style="text-align:right;font-weight:600;color:${(item.distance_pct || 0) >= 0 ? 'var(--tv-green)' : 'var(--tv-muted)'};">${item.distance_pct > 0 ? '+' : ''}${Number(item.distance_pct || 0).toFixed(2)}%</td>
-              <td class="font-mono" style="text-align:center;color:var(--tv-ink);font-size:0.75rem;">${formatFormationCell(item)}</td>
-              <td class="font-mono" style="text-align:center;">
-                <span style="padding:2px 8px;border-radius:9999px;font-size:0.6875rem;font-weight:700;${item.confidence >= 80 ? 'background:var(--tv-green-soft);color:var(--tv-green);' : 'background:var(--tv-pill);color:var(--tv-muted);'}">${item.confidence}%</span>
-              </td>
-              <td style="text-align:center;">
-                <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${statusBg};color:${statusColor};">${item.status}</span>
-              </td>
-              <td class="font-mono" style="text-align:center;color:var(--tv-muted);font-size:0.75rem;">${item.breakout_date || item.pattern_end_date || 'Recent'}</td>
-              <td style="text-align:center;">${generateAreaSparklineSvg(item.sparkline, isUp)}</td>
-              <td style="text-align:center;">
-                <button class="tv-btn-chart">Chart</button>
-              </td>
-            </tr>
-          `;
-        });
-        injectRowsSmoothly(tbody, rows, token);
-      }
-
-      function renderCupHandleTable(list, headId, bodyId, isWatchlist, token) {
-        const thead = document.getElementById(headId);
-        const tbody = document.getElementById(bodyId);
-
-        thead.innerHTML = `
-          <tr>
-            <th class="sortable" onclick="changeSort('symbol')">Symbol${sortArrow('symbol')}</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('cmp')">CMP${sortArrow('cmp')}</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('rim_level')">Rim Level${sortArrow('rim_level')}</th>
-            <th style="text-align:right;">Cup / Handle Low</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('cup_depth_pct')">Depth (C / H)${sortArrow('cup_depth_pct')}</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('distance_pct')">Dist %${sortArrow('distance_pct')}</th>
-            <th class="sortable" style="text-align:center;" onclick="changeSort('pattern_bars')">Formation${sortArrow('pattern_bars')}</th>
-            <th class="sortable" style="text-align:center;" onclick="changeSort('vol_ratio')">Vol Ratio${sortArrow('vol_ratio')}</th>
-            <th style="text-align:center;">Status</th>
-            <th style="text-align:center;">Date</th>
-            <th style="text-align:center;">Trend (12B)</th>
-            <th style="text-align:center;">Action</th>
-          </tr>
-        `;
-
-        if (list.length === 0) {
-          let emptyMsg = isWatchlist
-            ? 'No Cup &amp; Handle forming setups right now.'
-            : 'No confirmed Cup &amp; Handle breakouts matching criteria.';
-          if (!isWatchlist) {
-            const tfKey = activeTimeframe === 'weekly' ? 'weekly' : 'daily';
-            const fCount = store.cup_and_handle[tfKey] ? (store.cup_and_handle[tfKey].forming || []).length : 0;
-            if (fCount > 0) emptyMsg = `No Cup &amp; Handle breakout today — view ${fCount} forming handle setup${fCount > 1 ? 's' : ''} below.`;
-          }
-          if (isCacheWarming) emptyMsg = 'Downloading NSE market data in the background — setups will appear automatically.';
-          tbody.innerHTML = `<tr><td colspan="12" style="padding:2.5rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
-          return;
-        }
-
-        const tfArg = activeTimeframe === "weekly" ? "weekly" : "daily";
-        const rows = list.map(item => {
-          const isUp = (item.distance_pct || 0) >= 0;
-          const av = getAvatarStyle(item.symbol);
-          const statusColor = isWatchlist ? '#b45309' : 'var(--tv-green)';
-          const statusBg = isWatchlist ? 'var(--tv-orange-soft)' : 'var(--tv-green-soft)';
-
-          return `
-            <tr class="cursor-pointer" onclick="openChartModal('${item.symbol}', '${tfArg}')">
-              <td>
-                <div class="flex items-center gap-2">
-                  <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${item.symbol.slice(0, 2)}</div>
-                  <div>
-                    <div style="font-weight:700;color:var(--tv-ink);">${item.symbol}</div>
-                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:165px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${item.company}</div>
-                  </div>
-                </div>
-              </td>
-              <td class="font-mono" style="text-align:right;font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.cmp)}</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-blue);font-weight:600;">&#8377;${fmt(item.rim_level)}</td>
-              <td class="font-mono" style="text-align:right;">
-                <div style="color:var(--tv-ink);font-weight:500;">&#8377;${fmt(item.cup_bottom)}</div>
-                <div style="font-size:0.65rem;color:var(--tv-muted);">H: &#8377;${fmt(item.handle_low)}</div>
-              </td>
-              <td class="font-mono" style="text-align:right;">
-                <div style="color:var(--tv-ink);font-weight:600;">-${Number(item.cup_depth_pct || 0).toFixed(1)}%</div>
-                <div style="font-size:0.65rem;color:var(--tv-muted);">H: -${Number(item.handle_depth_pct || 0).toFixed(1)}%</div>
-              </td>
-              <td class="font-mono" style="text-align:right;font-weight:600;color:${(item.distance_pct || 0) >= 0 ? 'var(--tv-green)' : 'var(--tv-muted)'};">${item.distance_pct > 0 ? '+' : ''}${Number(item.distance_pct || 0).toFixed(2)}%</td>
-              <td class="font-mono" style="text-align:center;color:var(--tv-ink);font-size:0.75rem;">${formatFormationCell(item)}</td>
-              <td class="font-mono" style="text-align:center;font-weight:600;color:${(item.vol_ratio || 1) >= 1.5 ? 'var(--tv-blue)' : 'var(--tv-muted)'};">${Number(item.vol_ratio || 1).toFixed(2)}x</td>
-              <td style="text-align:center;">
-                <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${statusBg};color:${statusColor};">${item.status}</span>
-                <div style="font-size:0.64rem;color:var(--tv-muted);margin-top:2px;">Conf ${item.confidence || 0}%</div>
-              </td>
-              <td class="font-mono" style="text-align:center;color:var(--tv-muted);font-size:0.75rem;">${item.breakout_date || item.pattern_end_date || 'Recent'}</td>
-              <td style="text-align:center;">${generateAreaSparklineSvg(item.sparkline, isUp)}</td>
-              <td style="text-align:center;">
-                <button class="tv-btn-chart">Chart</button>
-              </td>
-            </tr>
-          `;
-        });
-        injectRowsSmoothly(tbody, rows, token);
-      }
-
-      function renderFibPullbackTable(list, token) {
-        const thead = document.getElementById("tableHead");
-        const tbody = document.getElementById("tableBody");
-
-        thead.innerHTML = `
-          <tr>
-            <th class="sortable" onclick="changeSort('symbol')">Symbol${sortArrow('symbol')}</th>
-            <th style="text-align:center;">Daily Candle (D-1)</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('cmp')">CMP${sortArrow('cmp')}</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('fib_50')">Fib 50%${sortArrow('fib_50')}</th>
-            <th class="sortable" style="text-align:right;" onclick="changeSort('fib_618')">Fib 61.8%${sortArrow('fib_618')}</th>
-            <th style="text-align:right;">1H Green Close</th>
-            <th class="sortable" style="text-align:center;" onclick="changeSort('confidence')">Conf${sortArrow('confidence')}</th>
-            <th style="text-align:center;">Status</th>
-            <th style="text-align:center;">1H Signal Time</th>
-            <th style="text-align:center;">Trend (12B)</th>
-            <th style="text-align:center;">Action</th>
-          </tr>
-        `;
-
-        if (list.length === 0) {
-          const emptyMsg = isCacheWarming
-            ? 'Downloading NSE Daily &amp; 1H intraday data — qualifying Bullish Fib 1H stocks will appear automatically.'
-            : (sectionMode === "formation"
-              ? 'Bullish Fib (1H) shows confirmed 1H green close signals — select Breakout or All above.'
-              : 'No stocks strictly matching Daily Uptrend + Bullish Candle (Engulfing / Harami / Strong Green) -> Next-Day Fib 50%–61.8% 1H closing green candle right now.');
-          tbody.innerHTML = `<tr><td colspan="11" style="padding:3rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
-          return;
-        }
-
-        const rows = list.map(item => {
-          const isUp = (item.cmp >= (item.fib_618 || 0));
-          const av = getAvatarStyle(item.symbol);
-          return `
-            <tr class="cursor-pointer" onclick="openChartModal('${item.symbol}', '1h', 'fib_pullback')">
               <td>
                 <div class="flex items-center gap-2">
                   <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${item.symbol.slice(0, 2)}</div>
@@ -1571,24 +1368,21 @@
                   </div>
                 </div>
               </td>
-              <td style="text-align:center;">
-                <span class="tv-ticker-pill" style="background:var(--tv-blue-soft);color:var(--tv-blue);">${item.daily_pattern || item.pattern}</span>
-                <div style="font-size:0.64rem;color:var(--tv-green);font-weight:600;margin-top:2px;">+${Number(item.prev_body_pct || 0).toFixed(2)}% (${item.prev_day_date || ''})</div>
-              </td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.cmp)}</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-blue);font-weight:600;">&#8377;${fmt(item.fib_50)}</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-blue);font-weight:600;">&#8377;${fmt(item.fib_618)}</td>
-              <td class="font-mono" style="text-align:right;">
-                <div style="color:var(--tv-green);font-weight:600;">&#8377;${fmt(item.trigger_close)}</div>
-                <div style="font-size:0.64rem;color:var(--tv-muted);">+${Number(item.trigger_body_pct || 0).toFixed(2)}% 1H bar</div>
+              <td class="font-mono" style="text-align:right;color:var(--tv-blue);font-weight:600;">&#8377;${fmt(item.resistance_level)}</td>
+              <td class="font-mono" style="text-align:right;font-weight:600;color:${(item.distance_pct || 0) >= 0 ? 'var(--tv-green)' : 'var(--tv-muted)'};">${item.distance_pct > 0 ? '+' : ''}${Number(item.distance_pct || 0).toFixed(2)}%</td>
+              <td class="font-mono" style="text-align:center;">
+                <div style="color:${(item.vol_ratio || 0) >= 1.3 ? 'var(--tv-blue)' : 'var(--tv-ink)'};font-weight:700;">${volStr}</div>
+                <div style="font-size:0.64rem;color:var(--tv-muted);">Prev: ${prevStr}</div>
               </td>
+              <td class="font-mono" style="text-align:center;color:var(--tv-ink);font-size:0.75rem;">${formatFormationCell(item)}</td>
               <td class="font-mono" style="text-align:center;">
                 <span style="padding:2px 8px;border-radius:9999px;font-size:0.6875rem;font-weight:700;${item.confidence >= 80 ? 'background:var(--tv-green-soft);color:var(--tv-green);' : 'background:var(--tv-pill);color:var(--tv-muted);'}">${item.confidence}%</span>
               </td>
               <td style="text-align:center;">
-                <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:var(--tv-green-soft);color:var(--tv-green);">${item.status}</span>
+                <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${statusBg};color:${statusColor};">${item.status}</span>
               </td>
-              <td class="font-mono" style="text-align:center;color:var(--tv-muted);font-size:0.75rem;">${item.trigger_time || item.breakout_date || 'Recent'}</td>
+              <td class="font-mono" style="text-align:center;color:var(--tv-muted);font-size:0.75rem;">${item.breakout_date || item.pattern_end_date || 'Recent'}</td>
               <td style="text-align:center;">${generateAreaSparklineSvg(item.sparkline, isUp)}</td>
               <td style="text-align:center;">
                 <button class="tv-btn-chart">Chart</button>
@@ -1611,6 +1405,7 @@
             <th class="sortable" style="text-align:right;" onclick="changeSort('distance_pct')">Distance %${sortArrow('distance_pct')}</th>
             <th style="text-align:center;">Status</th>
             <th class="sortable" style="text-align:right;" onclick="changeSort('day_change_pct')">Day Chg %${sortArrow('day_change_pct')}</th>
+            <th class="sortable" style="text-align:center;" onclick="changeSort('volume')">Vol / Prev${sortArrow('volume')}</th>
             <th style="text-align:center;">Timeframe</th>
             <th style="text-align:center;">Trend (12B)</th>
             <th style="text-align:center;">Action</th>
@@ -1620,8 +1415,8 @@
         if (list.length === 0) {
           const emptyMsg = isCacheWarming
             ? 'Downloading NSE market data in the background — qualifying stocks will appear automatically.'
-            : 'No stocks qualifying within the -1% to +3% 44 MA band.';
-          tbody.innerHTML = `<tr><td colspan="9" style="padding:3rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
+            : 'No stocks qualifying within the -1% to +3% 44 MA pullback band.';
+          tbody.innerHTML = `<tr><td colspan="10" style="padding:3rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
           return;
         }
 
@@ -1629,6 +1424,8 @@
         const rows = list.map(item => {
           const isUp = (item.day_change_pct || 0) >= 0;
           const av = getAvatarStyle(item.symbol);
+          const volStr = (item.vol_ratio != null && !isNaN(item.vol_ratio)) ? `${Number(item.vol_ratio).toFixed(2)}x` : "";
+          const prevStr = fmtVolIn(item.prev_day_volume);
 
           let badgeBg = 'var(--tv-pill)', badgeColor = 'var(--tv-muted)';
           if (item.status === "Touching" || (item.status && item.status.includes("Touching"))) {
@@ -1646,7 +1443,7 @@
                   <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${item.symbol.slice(0, 2)}</div>
                   <div>
                     <div style="font-weight:700;color:var(--tv-ink);">${item.symbol}</div>
-                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:165px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${item.company}</div>
+                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${item.company}</div>
                   </div>
                 </div>
               </td>
@@ -1657,6 +1454,10 @@
                 <span style="display:inline-flex;align-items:center;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${badgeBg};color:${badgeColor};">${item.status}</span>
               </td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:${isUp ? 'var(--tv-green)' : 'var(--tv-red)'};">${isUp ? '+' : ''}${item.day_change_pct}%</td>
+              <td class="font-mono" style="text-align:center;">
+                <div style="font-weight:700;color:var(--tv-ink);">${fmtVolIn(item.volume)}${volStr ? ' (' + volStr + ')' : ''}</div>
+                <div style="font-size:0.64rem;color:var(--tv-muted);">Prev: ${prevStr}</div>
+              </td>
               <td style="text-align:center;">
                 <span class="tv-ticker-pill" style="${item.timeframe === 'Both' ? 'background:#f3eefe;color:#6d28d9;' : ''}">${item.timeframe === 'Both' ? 'Daily + Weekly' : item.timeframe}</span>
               </td>
@@ -1693,28 +1494,17 @@
         currentStockForModal = symbol;
         const modalStrat = strategyOverride || activeSection;
         currentModalStrategy = modalStrat;
-        const isFib = (modalStrat === "fib_pullback");
-        let reqTf;
-        if (isFib) {
-          reqTf = (tf === "daily") ? "daily" : "1h";
-        } else {
-          reqTf = tf || (activeTimeframe === "weekly" ? "weekly" : "daily");
-        }
+        const reqTf = (tf === "weekly" || (!tf && activeTimeframe === "weekly")) ? "weekly" : "daily";
 
         const btnDaily = document.getElementById("btnModalTfDaily");
         const btnWeekly = document.getElementById("btnModalTfWeekly");
-        const btn1h = document.getElementById("btnModalTf1h");
         if (btnDaily) {
           btnDaily.classList.remove("hidden");
           btnDaily.classList.toggle("active", reqTf === "daily");
         }
         if (btnWeekly) {
-          btnWeekly.classList.toggle("hidden", isFib);
-          btnWeekly.classList.toggle("active", !isFib && reqTf === "weekly");
-        }
-        if (btn1h) {
-          btn1h.classList.toggle("hidden", !isFib);
-          btn1h.classList.toggle("active", isFib && reqTf === "1h");
+          btnWeekly.classList.remove("hidden");
+          btnWeekly.classList.toggle("active", reqTf === "weekly");
         }
 
         const modal = document.getElementById("chartModal");
@@ -1735,8 +1525,6 @@
         let found = null;
         if (lookupStrat === "ma44") {
           found = (store.ma44[reqTf] || []).find(x => x.symbol === symbol);
-        } else if (lookupStrat === "fib_pullback") {
-          found = (store.fib_pullback["1h"].results || []).find(x => x.symbol === symbol);
         } else if (secData && secData[reqTf]) {
           found = (secData[reqTf].confirmed || []).find(x => x.symbol === symbol)
                || (secData[reqTf].forming || []).find(x => x.symbol === symbol);
@@ -1748,10 +1536,10 @@
           document.getElementById("modalStatusBadge").textContent = found.status || "Active";
         }
 
-        renderChartCanvas(symbol, reqTf, modalStrat);
+        renderChartCanvas(symbol, reqTf, modalStrat, found);
       };
 
-      async function renderChartCanvas(symbol, tf, strategyOverride = null) {
+      async function renderChartCanvas(symbol, tf, strategyOverride = null, cachedItem = null) {
         const container = document.getElementById("chartContainer");
         const modal = document.getElementById("chartModal");
         const requestedSection = strategyOverride || currentModalStrategy || activeSection;
@@ -1883,17 +1671,15 @@
             color: (c.close >= c.open) ? "rgba(8, 153, 129, 0.35)" : "rgba(242, 54, 69, 0.32)",
           }))
         );
-        if (tf !== "1h" && tf !== "4h") {
-          if (data.ma44_line && data.ma44_line.length > 0) {
-            const rawMa = data.ma44_line.map(pt => ({ ...pt, time: toChartTime(pt.time) })).filter(pt => pt.time != null && pt.value != null);
-            rawMa.sort((a, b) => (a.time > b.time ? 1 : (a.time < b.time ? -1 : 0)));
-            const maPts = [];
-            for (const pt of rawMa) {
-              if (maPts.length > 0 && maPts[maPts.length - 1].time === pt.time) maPts[maPts.length - 1] = pt;
-              else maPts.push(pt);
-            }
-            if (maPts.length > 0) ma44Series.setData(maPts);
+        if (data.ma44_line && data.ma44_line.length > 0) {
+          const rawMa = data.ma44_line.map(pt => ({ ...pt, time: toChartTime(pt.time) })).filter(pt => pt.time != null && pt.value != null);
+          rawMa.sort((a, b) => (a.time > b.time ? 1 : (a.time < b.time ? -1 : 0)));
+          const maPts = [];
+          for (const pt of rawMa) {
+            if (maPts.length > 0 && maPts[maPts.length - 1].time === pt.time) maPts[maPts.length - 1] = pt;
+            else maPts.push(pt);
           }
+          if (maPts.length > 0) ma44Series.setData(maPts);
         }
 
         document.getElementById("modalCompany").textContent = data.company || "";
@@ -1904,11 +1690,9 @@
         else if (requestedSection === "symmetrical") pat = data.symmetrical_pattern;
         else if (requestedSection === "falling_wedge") pat = data.falling_wedge_pattern;
         else if (requestedSection === "downward_channel") pat = data.downward_channel_pattern;
-        else if (requestedSection === "cup_and_handle") pat = data.cup_and_handle_pattern;
         else if (requestedSection === "pole_and_flag") pat = data.pole_and_flag_pattern;
-        else if (requestedSection === "fib_pullback") pat = data.fib_pullback_pattern;
         if (!pat && requestedSection !== "ma44") {
-          pat = data.ascending_pattern || data.symmetrical_pattern || data.falling_wedge_pattern || data.downward_channel_pattern || data.cup_and_handle_pattern || data.pole_and_flag_pattern || data.fib_pullback_pattern;
+          pat = data.ascending_pattern || data.symmetrical_pattern || data.falling_wedge_pattern || data.downward_channel_pattern || data.pole_and_flag_pattern;
         }
 
         const statusLabel = pat ? `${pat.pattern} - ${pat.status}` : (data.status_44ma || "44 MA Active");
@@ -2154,7 +1938,7 @@
         document.getElementById("debugModal").classList.add("flex");
         const stratSelect = document.getElementById("debugStrategySelect");
         const targetStrat = stratOverride || currentModalStrategy || activeSection;
-        if (stratSelect && ["ascending", "symmetrical", "falling_wedge", "downward_channel", "cup_and_handle", "pole_and_flag", "ma44", "44ma", "fib_pullback"].includes(targetStrat)) {
+        if (stratSelect && ["ascending", "symmetrical", "falling_wedge", "downward_channel", "pole_and_flag", "ma44", "44ma"].includes(targetStrat)) {
           stratSelect.value = targetStrat === "ma44" ? "44ma" : targetStrat;
         }
         const input = document.getElementById("debugSymbolInput");
@@ -2174,7 +1958,7 @@
       async function runDiagnostics() {
         const sym = document.getElementById("debugSymbolInput").value.trim().toUpperCase();
         const strat = document.getElementById("debugStrategySelect").value;
-        const tf = (strat === "fib_pullback") ? "1h" : ((activeTimeframe === "weekly") ? "weekly" : "daily");
+        const tf = (activeTimeframe === "weekly") ? "weekly" : "daily";
         const resBox = document.getElementById("debugResultsContainer");
         if (!sym) {
           resBox.innerHTML = "<span style='color:var(--tv-red);font-weight:600;'>Please enter a valid stock symbol.</span>";
@@ -2227,9 +2011,7 @@
         if (!sec || sec === activeSection) return;
         activeSection = sec;
         sectionMode = "all";
-        if (activeSection === "fib_pullback") {
-          activeTimeframe = "1h";
-        } else if (activeTimeframe !== "daily" && activeTimeframe !== "weekly") {
+        if (activeTimeframe !== "daily" && activeTimeframe !== "weekly") {
           activeTimeframe = "daily";
         }
         loadDataForCurrentView(false);
@@ -2270,9 +2052,6 @@
       });
       document.getElementById("btnModalTfWeekly").addEventListener("click", () => {
         if (currentStockForModal) openChartModal(currentStockForModal, "weekly", currentModalStrategy);
-      });
-      document.getElementById("btnModalTf1h").addEventListener("click", () => {
-        if (currentStockForModal) openChartModal(currentStockForModal, "1h", currentModalStrategy);
       });
 
       document.getElementById("btnOpenDebugger").addEventListener("click", () => openDebugger());
