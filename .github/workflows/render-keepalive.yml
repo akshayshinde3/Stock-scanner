@@ -1,0 +1,57 @@
+name: Render Market-Hours Keep-Alive
+
+on:
+  schedule:
+    # Mon-Fri 09:04 to 16:16 IST (UTC = IST - 05:30), exact 12-minute spacing:
+    # 03:34, 03:46, 03:58 UTC = 09:04, 09:16, 09:28 IST
+    - cron: "34,46,58 3 * * 1-5"
+    # 04:10 .. 09:58 UTC = 09:40 .. 15:28 IST
+    - cron: "10,22,34,46,58 4-9 * * 1-5"
+    # 10:10, 10:22, 10:34, 10:46 UTC = 15:40, 15:52, 16:04, 16:16 IST
+    - cron: "10,22,34,46 10 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      url:
+        description: "Optional Render base URL override (e.g. https://your-app.onrender.com)"
+        required: false
+        type: string
+
+concurrency:
+  group: render-keepalive
+  cancel-in-progress: true
+
+jobs:
+  ping-health:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Ping Render /health endpoint
+        env:
+          VAR_URL: ${{ vars.RENDER_APP_URL }}
+          SECRET_URL: ${{ secrets.RENDER_APP_URL }}
+          INPUT_URL: ${{ github.event.inputs.url }}
+        run: |
+          BASE_URL="${INPUT_URL:-${VAR_URL:-${SECRET_URL:-}}}"
+          BASE_URL="${BASE_URL//[[:space:]]/}"
+          if [ -z "$BASE_URL" ]; then
+            echo "RENDER_APP_URL is not configured yet in GitHub Actions Variables/Secrets. Skipping ping."
+            exit 0
+          fi
+
+          BASE_URL="${BASE_URL%/}"
+          case "$BASE_URL" in
+            */health) HEALTH_URL="$BASE_URL" ;;
+            *) HEALTH_URL="${BASE_URL}/health" ;;
+          esac
+
+          IST_NOW="$(TZ='Asia/Kolkata' date '+%Y-%m-%d %H:%M:%S IST')"
+          echo "Pinging $HEALTH_URL at $IST_NOW ..."
+
+          HTTP_CODE="$(curl -sS -o /tmp/health.out -w '%{http_code}' --max-time 65 --retry 2 --retry-delay 5 "$HEALTH_URL" || echo '000')"
+          echo "HTTP status: $HTTP_CODE"
+          cat /tmp/health.out || true
+          echo ""
+
+          if [ "$HTTP_CODE" -lt 200 ] || [ "$HTTP_CODE" -ge 300 ]; then
+            echo "::warning::Keep-alive ping returned HTTP $HTTP_CODE (Render may still be waking from cold start)."
+          fi
