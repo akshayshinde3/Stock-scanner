@@ -503,10 +503,6 @@
           Why Rejected?
         </button>
 
-        <button id="btnExportCsv" class="tv-btn tv-btn-soft">
-          Export CSV
-        </button>
-
         <button id="btnRefresh" class="tv-btn tv-btn-primary">
           Refresh
         </button>
@@ -541,6 +537,8 @@
 
       <div class="flex flex-wrap items-center gap-3" style="font-size:0.75rem;color:var(--tv-muted);">
         <span id="strategyDescription">Loading strategy rules...</span>
+        <span style="color:var(--tv-border);">|</span>
+        <span id="cacheFunnelText" class="font-mono" style="color:var(--tv-muted);">Cache: —</span>
         <span style="color:var(--tv-border);">|</span>
         <span>Updated <b id="lastUpdatedText" class="font-mono" style="color:var(--tv-ink);">—</b></span>
         <span style="color:var(--tv-border);">|</span>
@@ -843,18 +841,45 @@
       let cacheCheckTimer = null;
       let lastObservedCached = -1;
 
-      async function checkCacheProgress() {
+      function syncCacheTelemetry(res) {
+        if (!res) return;
         const banner = document.getElementById("cacheBanner");
         const fill = document.getElementById("cacheBarFill");
         const pctText = document.getElementById("cachePctText");
+        const funnelEl = document.getElementById("cacheFunnelText");
+
+        isCacheWarming = !res.ready || res.bg_active;
+        if (!res.ready && banner && fill && pctText) {
+          banner.classList.remove("hidden");
+          fill.style.width = `${res.pct}%`;
+          pctText.textContent = `${res.cached}/${res.total} (${res.pct}%)`;
+        } else if (banner) {
+          banner.classList.add("hidden");
+        }
+
+        if (funnelEl) {
+          const failCnt = (res.perm_failed || 0) + (res.transient_failed || 0);
+          const parts = [`Loaded: ${res.cached}/${res.total}`];
+          if (res.liq_eligible != null) parts.push(`>1L Liq: ${res.liq_eligible}`);
+          if (failCnt > 0) parts.push(`Failed/Retry: ${failCnt}`);
+          funnelEl.textContent = parts.join(" • ");
+          if (res.perm_failed_sample && res.perm_failed_sample.length > 0) {
+            funnelEl.title = `Sample Yahoo 404/no-data tickers: ${res.perm_failed_sample.join(", ")}`;
+          } else {
+            funnelEl.title = "NSE stocks cached & eligible after >1L previous-day volume and ₹2Cr turnover filters";
+          }
+        }
+      }
+
+      async function checkCacheProgress() {
         try {
           const res = await fetch(`/api/cache-status?index=${currentIndex}`).then(r => r.json());
           if (!res) return;
 
+          const wasWarming = isCacheWarming;
+          syncCacheTelemetry(res);
+
           if (res.ready && !res.bg_active) {
-            const wasWarming = isCacheWarming;
-            isCacheWarming = false;
-            banner.classList.add("hidden");
             if (cacheCheckTimer) {
               clearInterval(cacheCheckTimer);
               cacheCheckTimer = null;
@@ -866,25 +891,16 @@
             return;
           }
 
-          isCacheWarming = !res.ready || res.bg_active;
-          if (!res.ready) {
-            banner.classList.remove("hidden");
-            fill.style.width = `${res.pct}%`;
-            pctText.textContent = `${res.cached}/${res.total} (${res.pct}%)`;
-          } else {
-            banner.classList.add("hidden");
-          }
-
           if (lastObservedCached < 0) {
             lastObservedCached = res.cached;
           } else if (res.cached - lastObservedCached >= 120) {
             lastObservedCached = res.cached;
             loadedKeys.clear();
-            loadDataForCurrentView(false);
+            loadAllData(false);
           }
 
           if (!cacheCheckTimer && (!res.ready || res.bg_active)) {
-            cacheCheckTimer = setInterval(checkCacheProgress, 2500);
+            cacheCheckTimer = setInterval(checkCacheProgress, 3000);
           }
         } catch (e) {}
       }
@@ -899,39 +915,34 @@
         downward_channel: "/api/scanner/downward_channel",
       };
 
-      const ALL_SCAN_JOBS = [
-        { key: "symmetrical_daily", section: "symmetrical", type: "tri", tf: "daily", url: (idx, rp) => `/api/scanner/triangles?index=${idx}&timeframe=daily${rp}` },
-        { key: "falling_wedge_daily", section: "falling_wedge", type: "std", tf: "daily", url: (idx, rp) => `/api/scanner/falling_wedge?index=${idx}&timeframe=daily${rp}` },
-        { key: "downward_channel_daily", section: "downward_channel", type: "std", tf: "daily", url: (idx, rp) => `/api/scanner/downward_channel?index=${idx}&timeframe=daily${rp}` },
-        { key: "ascending_daily", section: "ascending", type: "std", tf: "daily", url: (idx, rp) => `/api/scanner/ascending?index=${idx}&timeframe=daily${rp}` },
-        { key: "ma44_daily", section: "ma44", type: "ma44", tf: "daily", url: (idx, rp) => `/api/scanner/44ma?index=${idx}&rising_only=1&green_only=1${rp}` },
-        { key: "pole_and_flag_daily", section: "pole_and_flag", type: "flag", tf: "daily", url: (idx, rp) => `/api/scanner/pole_and_flag?index=${idx}&timeframe=daily${rp}` },
-        { key: "symmetrical_weekly", section: "symmetrical", type: "tri", tf: "weekly", url: (idx, rp) => `/api/scanner/triangles?index=${idx}&timeframe=weekly${rp}` },
-        { key: "falling_wedge_weekly", section: "falling_wedge", type: "std", tf: "weekly", url: (idx, rp) => `/api/scanner/falling_wedge?index=${idx}&timeframe=weekly${rp}` },
-        { key: "downward_channel_weekly", section: "downward_channel", type: "std", tf: "weekly", url: (idx, rp) => `/api/scanner/downward_channel?index=${idx}&timeframe=weekly${rp}` },
-        { key: "ascending_weekly", section: "ascending", type: "std", tf: "weekly", url: (idx, rp) => `/api/scanner/ascending?index=${idx}&timeframe=weekly${rp}` },
-        { key: "pole_and_flag_weekly", section: "pole_and_flag", type: "flag", tf: "weekly", url: (idx, rp) => `/api/scanner/pole_and_flag?index=${idx}&timeframe=weekly${rp}` }
-      ];
+      const PATTERN_KEYS = ["symmetrical", "ascending", "falling_wedge", "downward_channel", "pole_and_flag"];
 
-      function hydrateJobPayload(job, res) {
-        if (!res) return;
-        if (job.type === "std") {
-          store[job.section][job.tf].confirmed = res.confirmed || [];
-          store[job.section][job.tf].forming = res.forming || [];
-          loadedKeys.add(`${job.key}_${currentIndex}`);
-        } else if (job.type === "tri") {
-          store.symmetrical[job.tf].confirmed = res.symmetrical_confirmed || [];
-          store.symmetrical[job.tf].forming = res.symmetrical_pre || [];
-          loadedKeys.add(`symmetrical_${job.tf}_${currentIndex}`);
-        } else if (job.type === "flag") {
-          store.pole_and_flag[job.tf].confirmed = res.confirmed_breakouts || [];
-          store.pole_and_flag[job.tf].forming = res.pre_breakouts || [];
-          loadedKeys.add(`${job.key}_${currentIndex}`);
-        } else if (job.type === "ma44" && res.results) {
-          hydrateMa44Results(res.results);
-          loadedKeys.add(`ma44_daily_${currentIndex}`);
-          loadedKeys.add(`ma44_weekly_${currentIndex}`);
+      function applyBootstrapTf(tfKey, pack, idxKey) {
+        if (!pack) return;
+        for (const sec of PATTERN_KEYS) {
+          const entry = pack[sec];
+          if (entry && store[sec] && store[sec][tfKey]) {
+            store[sec][tfKey].confirmed = entry.confirmed || [];
+            store[sec][tfKey].forming = entry.forming || [];
+            loadedKeys.add(`${sec}_${tfKey}_${idxKey}`);
+          }
         }
+      }
+
+      function applyBootstrapPayload(res, idxKey) {
+        if (!res) return;
+        const updateText = document.getElementById("lastUpdatedText");
+        if (res.daily) applyBootstrapTf("daily", res.daily, idxKey);
+        if (res.weekly) applyBootstrapTf("weekly", res.weekly, idxKey);
+        if (res.ma44) {
+          hydrateMa44Results(res.ma44);
+          loadedKeys.add(`ma44_daily_${idxKey}`);
+          loadedKeys.add(`ma44_weekly_${idxKey}`);
+        }
+        if (res.cache_status) {
+          syncCacheTelemetry(res.cache_status);
+        }
+        if (res.last_updated && updateText) updateText.textContent = res.last_updated;
       }
 
       async function loadDataForCurrentView(forceRefresh = false) {
@@ -1028,56 +1039,68 @@
 
       async function loadAllData(forceRefresh = false) {
         const myPreloadVer = ++preloadVersion;
-        await loadDataForCurrentView(forceRefresh);
-        checkCacheProgress();
-        setTimeout(() => {
-          if (myPreloadVer === preloadVersion) {
-            preloadRemainingTabs(myPreloadVer);
+        const idxKey = currentIndex;
+        const firstScope = (activeTimeframe === "weekly") ? "all" : "daily";
+        const refreshParam = forceRefresh ? "&refresh=1" : "";
+
+        if (forceRefresh) {
+          loadedKeys.clear();
+          chartCache.clear();
+        }
+
+        const updateText = document.getElementById("lastUpdatedText");
+        const refreshBtn = document.getElementById("btnRefresh");
+        const topBar = document.getElementById("scanProgressBar");
+        const tbody = document.getElementById("tableBody");
+
+        if (topBar) {
+          topBar.classList.remove("opacity-0");
+          topBar.classList.add("opacity-100");
+        }
+        if (updateText) updateText.textContent = forceRefresh ? "Refreshing..." : "Loading...";
+        if (refreshBtn && forceRefresh) {
+          refreshBtn.classList.add("opacity-50", "pointer-events-none");
+          refreshBtn.textContent = "Refreshing...";
+        }
+        if (tbody && (!tbody.firstElementChild || tbody.children.length <= 1)) {
+          tbody.innerHTML = `<tr><td colspan="11" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Scanning NSE universe...</span></td></tr>`;
+        }
+
+        try {
+          const res = await fetch(`/api/bootstrap?index=${idxKey}&scope=${firstScope}${refreshParam}`).then(r => r.json());
+          if (myPreloadVer !== preloadVersion) return;
+          applyBootstrapPayload(res, idxKey);
+          updateMainBadges();
+          scheduleRenderView();
+          if (res && res.cache_status && (!res.cache_status.ready || res.cache_status.bg_active)) {
+            if (!cacheCheckTimer) cacheCheckTimer = setInterval(checkCacheProgress, 3000);
           }
-        }, 400);
-      }
 
-      async function preloadRemainingTabs(ver) {
-        const pending = ALL_SCAN_JOBS.filter(job => !loadedKeys.has(`${job.key}_${currentIndex}`));
-        if (pending.length === 0) return;
-
-        // Prioritize active timeframe first so badges load briskly without queuing chart requests
-        const primaryJobs = pending.filter(j => j.tf === (activeTimeframe === "weekly" ? "weekly" : "daily"));
-        const secondaryJobs = pending.filter(j => j.tf !== (activeTimeframe === "weekly" ? "weekly" : "daily"));
-
-        const runQueue = async (jobs, batchSize, pauseMs) => {
-          for (let i = 0; i < jobs.length; i += batchSize) {
-            if (ver !== preloadVersion) return;
-            const batch = jobs.slice(i, i + batchSize);
-            let batchUpdated = false;
-            let activeViewAffected = false;
-
-            await Promise.all(batch.map(async (job) => {
-              if (loadedKeys.has(`${job.key}_${currentIndex}`)) return;
+          if (firstScope === "daily") {
+            setTimeout(async () => {
+              if (myPreloadVer !== preloadVersion) return;
               try {
-                const res = await fetch(job.url(currentIndex, "")).then(r => r.json());
-                if (!res || ver !== preloadVersion) return;
-                hydrateJobPayload(job, res);
-                batchUpdated = true;
-                if (activeSection === job.section && (job.section === "ma44" || activeTimeframe === job.tf)) {
-                  activeViewAffected = true;
-                }
+                const wRes = await fetch(`/api/bootstrap?index=${idxKey}&scope=weekly`).then(r => r.json());
+                if (myPreloadVer !== preloadVersion) return;
+                applyBootstrapPayload(wRes, idxKey);
+                updateMainBadges();
+                if (activeTimeframe === "weekly") scheduleRenderView();
               } catch (e) {}
-            }));
-
-            if (ver !== preloadVersion) return;
-            if (batchUpdated) updateMainBadges();
-            if (activeViewAffected) scheduleRenderView();
-            if (i + batchSize < jobs.length) {
-              await new Promise(r => setTimeout(r, pauseMs));
-            }
+            }, 180);
           }
-        };
-
-        await runQueue(primaryJobs, 2, 100);
-        if (ver !== preloadVersion || secondaryJobs.length === 0) return;
-        await new Promise(r => setTimeout(r, 450));
-        await runQueue(secondaryJobs, 1, 150);
+        } catch (e) {
+          await loadDataForCurrentView(forceRefresh);
+          checkCacheProgress();
+        } finally {
+          if (topBar) {
+            topBar.classList.remove("opacity-100");
+            topBar.classList.add("opacity-0");
+          }
+          if (refreshBtn) {
+            refreshBtn.classList.remove("opacity-50", "pointer-events-none");
+            refreshBtn.textContent = "Refresh";
+          }
+        }
       }
 
       function filterAndSort(list) {
@@ -2034,12 +2057,6 @@
 
       document.getElementById("btnRefresh").addEventListener("click", () => {
         loadAllData(true);
-      });
-
-      document.getElementById("btnExportCsv").addEventListener("click", () => {
-        const tf = getSectionTimeframe();
-        const exportTab = (activeSection === "ma44") ? tf : `${activeSection}_${tf}`;
-        window.location.href = `/api/export/csv?tab=${exportTab}&index=${currentIndex}`;
       });
 
       document.getElementById("btnCloseModal").addEventListener("click", closeModal);

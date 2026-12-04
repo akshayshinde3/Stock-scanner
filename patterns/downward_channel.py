@@ -76,6 +76,7 @@ def detect_downward_channel(
     timeframe: str = "daily",
     pivot_window: int = DEFAULT_PIVOT_WINDOW,
     collect_diagnostics: bool = False,
+    skip_liquidity: bool = False,
 ) -> Any:
     """Detects high-conviction StockEdge Downward Channel Breakouts & Near-Breakout setups."""
     return detect_descending_pattern(
@@ -86,6 +87,7 @@ def detect_downward_channel(
         timeframe=timeframe,
         pivot_window=pivot_window,
         collect_diagnostics=collect_diagnostics,
+        skip_liquidity=skip_liquidity,
     )
 
 

@@ -288,6 +288,7 @@ def detect_pole_and_flag(
     candles: list,
     timeframe: str = "daily",
     collect_diagnostics: bool = False,
+    skip_liquidity: bool = False,
 ) -> Any:
     """
     High-performance Bull Pole & Flag detector.
@@ -312,9 +313,10 @@ def detect_pole_and_flag(
             return None, [reason]
         return None
 
-    liq_ok, liq_err = passes_basic_liquidity(candles, timeframe=timeframe)
-    if not liq_ok:
-        return (None, [liq_err or "Failed liquidity filter."]) if collect_diagnostics else None
+    if not skip_liquidity:
+        liq_ok, liq_err = passes_basic_liquidity(candles, timeframe=timeframe)
+        if not liq_ok:
+            return (None, [liq_err or "Failed liquidity filter."]) if collect_diagnostics else None
 
     eval_len = min(total_candles, pole_max_bars + flag_max_bars + 75)
     eval_candles = candles[-eval_len:]

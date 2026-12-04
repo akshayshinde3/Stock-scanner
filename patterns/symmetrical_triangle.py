@@ -193,6 +193,7 @@ def detect_symmetrical_triangle(
     timeframe: str = "daily",
     pivot_window: int = DEFAULT_PIVOT_WINDOW,
     collect_diagnostics: bool = False,
+    skip_liquidity: bool = False,
 ) -> Any:
     """
     Detects high-conviction Symmetrical Triangle Breakouts, Retests, and tight
@@ -210,9 +211,10 @@ def detect_symmetrical_triangle(
         reason = f"Insufficient history: {total_candles} bars, requires at least {min_bars + 5} bars."
         return (None, [reason]) if collect_diagnostics else None
 
-    liq_ok, liq_err = passes_basic_liquidity(candles, timeframe=tf_norm)
-    if not liq_ok:
-        return (None, [liq_err or "Failed liquidity filter."]) if collect_diagnostics else None
+    if not skip_liquidity:
+        liq_ok, liq_err = passes_basic_liquidity(candles, timeframe=tf_norm)
+        if not liq_ok:
+            return (None, [liq_err or "Failed liquidity filter."]) if collect_diagnostics else None
 
     cur_atr = atr(candles, period=14)
     cmp_price = float(candles[-1][4])

@@ -656,23 +656,16 @@ def nearest_overhead_supply(
     return float(best) if best is not None else None
 
 
-def resample_to_weekly(daily_candles: list) -> list:
-    """
-    Fast pure-Python weekly resampler matching pandas resample('W-FRI') Sat-Fri buckets.
-    Zero pandas dependency, ~150x faster, saves ~60 MB RAM.
-    Returns list of weekly candles: [[date_str, open, high, low, close, volume], ...]
-    """
-    if not daily_candles or len(daily_candles) < 5:
-        return []
+def _friday_ordinal(date_str: str) -> int:
+    """Returns ordinal of the W-FRI (Sat–Fri bucket) ending Friday for YYYY-MM-DD."""
+    d_str = str(date_str)[:10]
+    ord_val = dt.date(int(d_str[0:4]), int(d_str[5:7]), int(d_str[8:10])).toordinal()
+    wd = (ord_val - 1) % 7  # 0=Mon .. 6=Sun
+    return ord_val + ((4 - wd) % 7)
 
-    # Check chronological order in single fast pass
-    n = len(daily_candles)
-    sorted_candles = daily_candles
-    for i in range(1, n):
-        if str(daily_candles[i][0])[:10] < str(daily_candles[i - 1][0])[:10]:
-            sorted_candles = sorted(daily_candles, key=lambda r: str(r[0])[:10])
-            break
 
+def _resample_sorted_weekly(sorted_candles: list) -> list:
+    """Aggregates chronologically sorted daily candles into W-FRI OHLCV weekly bars."""
     weekly_candles = []
     cur_fri_ord = -1
     w_date = ""
@@ -684,13 +677,7 @@ def resample_to_weekly(daily_candles: list) -> list:
 
     for row in sorted_candles:
         d_str = str(row[0])[:10]
-        y = int(d_str[0:4])
-        m = int(d_str[5:7])
-        d_day = int(d_str[8:10])
-        ord_val = dt.date(y, m, d_day).toordinal()
-        wd = (ord_val - 1) % 7  # 0=Mon .. 6=Sun
-        fri_ord = ord_val + ((4 - wd) % 7)
-
+        fri_ord = _friday_ordinal(d_str)
         o = float(row[1])
         h = float(row[2])
         l = float(row[3])
@@ -734,3 +721,73 @@ def resample_to_weekly(daily_candles: list) -> list:
         ])
 
     return weekly_candles
+
+
+def resample_to_weekly(daily_candles: list) -> list:
+    """
+    Fast pure-Python weekly resampler matching pandas resample('W-FRI') Sat-Fri buckets.
+    Zero pandas dependency, ~150x faster, saves ~60 MB RAM.
+    Returns list of weekly candles: [[date_str, open, high, low, close, volume], ...]
+    """
+    if not daily_candles or len(daily_candles) < 5:
+        return []
+
+    n = len(daily_candles)
+    sorted_candles = daily_candles
+    for i in range(1, n):
+        if str(daily_candles[i][0])[:10] < str(daily_candles[i - 1][0])[:10]:
+            sorted_candles = sorted(daily_candles, key=lambda r: str(r[0])[:10])
+            break
+
+    return _resample_sorted_weekly(sorted_candles)
+
+
+def merge_daily_and_weekly_delta(
+    existing_daily: list,
+    existing_weekly: list,
+    delta_bars: list,
+    max_daily_bars: int = 300,
+    max_weekly_bars: int = 260,
+) -> Optional[Tuple[list, list]]:
+    """
+    Incrementally merges a tiny Yahoo range=5d delta onto cached daily & weekly bars.
+    Returns None if a split/bonus adjustment (>12% close jump on overlapping date) is detected
+    so callers cleanly fall back to full adjusted history fetch.
+    """
+    if not existing_daily or not existing_weekly or not delta_bars:
+        return None
+
+    delta_sorted = sorted(delta_bars, key=lambda r: str(r[0])[:10])
+    daily = [list(r) for r in existing_daily]
+    tail_map: Dict[str, int] = {
+        str(daily[idx][0])[:10]: idx
+        for idx in range(max(0, len(daily) - 25), len(daily))
+    }
+
+    needs_sort = False
+    for bar in delta_sorted:
+        d_str = str(bar[0])[:10]
+        if d_str in tail_map:
+            idx = tail_map[d_str]
+            old_c = float(daily[idx][4])
+            new_c = float(bar[4])
+            if old_c > 0 and abs(new_c - old_c) / old_c > 0.12:
+                return None
+            daily[idx] = bar
+        elif not daily or d_str > str(daily[-1][0])[:10]:
+            tail_map[d_str] = len(daily)
+            daily.append(bar)
+        else:
+            needs_sort = True
+            daily.append(bar)
+
+    if needs_sort:
+        daily.sort(key=lambda r: str(r[0])[:10])
+
+    merged_daily = daily[-max_daily_bars:]
+    min_delta_fri = _friday_ordinal(delta_sorted[0][0])
+    prefix_weekly = [w for w in existing_weekly if _friday_ordinal(w[0]) < min_delta_fri]
+    tail_daily = [d for d in merged_daily if _friday_ordinal(d[0]) >= min_delta_fri]
+    tail_weekly = _resample_sorted_weekly(tail_daily) if tail_daily else []
+    merged_weekly = (prefix_weekly + tail_weekly)[-max_weekly_bars:]
+    return merged_daily, merged_weekly
