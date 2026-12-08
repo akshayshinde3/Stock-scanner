@@ -641,6 +641,11 @@ def _fetch_symbols_batch(symbols: List[str], max_workers: int = 6) -> int:
     return new_count
 
 
+def _is_candle_cache_warm() -> bool:
+    with _cache_lock:
+        return len(_daily_cache) >= len(ALL_TRACKED_SYMBOLS) * 0.9
+
+
 def ensure_universe_cached(
     universe: List[str],
     force_refresh: bool = False,
@@ -679,12 +684,13 @@ def ensure_universe_cached(
         return
 
     if not force_refresh:
+        keep_existing_scans = _is_candle_cache_warm() and bool(_SCAN_TRIANGLES_CACHE)
         with _bg_fetch_lock:
             if _bg_fetch_active:
                 return
             _bg_fetch_active = True
 
-        def _bg_fetch_worker(to_fetch):
+        def _bg_fetch_worker(to_fetch, preserve_scans):
             global _bg_fetch_active
             total_new = 0
             try:
@@ -694,28 +700,32 @@ def ensure_universe_cached(
 
                     new_p = _fetch_symbols_batch(priority, max_workers=max_workers)
                     total_new += new_p
-                    if new_p > 0:
+                    if new_p > 0 and not preserve_scans:
                         clear_scan_caches()
 
                     for i in range(0, len(rest), 80):
                         chunk = rest[i:i + 80]
                         new_chunk = _fetch_symbols_batch(chunk, max_workers=max_workers)
                         total_new += new_chunk
-                        if new_chunk > 0 and (i + 80) % 240 == 0:
+                        if new_chunk > 0 and not preserve_scans and (i + 80) % 240 == 0:
                             clear_scan_caches()
                         time.sleep(0.08)
 
                     if total_new > 0:
-                        clear_scan_caches()
+                        if not preserve_scans:
+                            clear_scan_caches()
                         save_disk_cache()
                     gc.collect()
             finally:
                 with _bg_fetch_lock:
                     _bg_fetch_active = False
             if on_complete:
-                on_complete()
+                if preserve_scans and total_new > 0 and on_complete is warm_all_scanners:
+                    warm_all_scanners(bypass_scan_cache=True)
+                elif not preserve_scans or total_new > 0:
+                    on_complete()
 
-        threading.Thread(target=_bg_fetch_worker, args=(symbols_to_fetch,), daemon=True).start()
+        threading.Thread(target=_bg_fetch_worker, args=(symbols_to_fetch, keep_existing_scans), daemon=True).start()
         return
 
     with _batch_lock:
@@ -747,7 +757,7 @@ def background_cache_warmup():
 
 def _background_scan_loop():
     while True:
-        time.sleep(600)  # Check staleness & refresh Daily+Weekly across Nifty 500/Midcap/Smallcap every 10 minutes
+        time.sleep(480)  # Check staleness & refresh Daily+Weekly across Nifty 500/Midcap/Smallcap every 8 minutes
         try:
             ensure_universe_cached(ALL_TRACKED_SYMBOLS, force_refresh=False, on_complete=warm_all_scanners)
         except Exception:
@@ -870,10 +880,15 @@ _compute_locks_mutex = threading.Lock()
 
 
 def _get_cached_scan(cache_dict: dict, cache_key: str, time_key: str) -> Optional[dict]:
-    """Returns cached scan result if still valid (45s TTL during warmup, 15m when steady)."""
+    """
+    Returns cached scan result if still valid:
+      - During cold-start candle download (<90% cached): 45s TTL for incremental results.
+      - During steady-state operation (including background delta syncs): 30m TTL so
+        visitors get instant cached tables while background refreshes rebuild in place.
+    """
     if cache_key not in cache_dict:
         return None
-    ttl = 45 if _bg_fetch_active else 900
+    ttl = 45 if (_bg_fetch_active and not _is_candle_cache_warm()) else 1800
     if time.time() - _LAST_SCAN_TIME.get(time_key, 0) < ttl:
         return cache_dict[cache_key]
     return None
@@ -897,7 +912,8 @@ def clear_scan_caches():
     _SCAN_POLEFLAG_CACHE.clear()
     _SCAN_FUNNEL_CACHE.clear()
     _LAST_SCAN_TIME.clear()
-    _CHART_CACHE.clear()
+    with _cache_lock:
+        _CHART_CACHE.clear()
 
 
 @app.after_request
@@ -945,16 +961,17 @@ def run_scan_44ma(
     strict_chartink: bool = False,
     status_filter: str = "",
     force_refresh: bool = False,
+    bypass_scan_cache: bool = False,
 ) -> dict:
     allowed_statuses = [s.strip().lower() for s in status_filter.split(",") if s.strip()] if status_filter else []
     cache_key = f"{index_param}_{min_price}_{min_weekly_vol}_{min_daily_turnover}_{rising_only}_{green_only}_{strict_chartink}_{status_filter}"
-    if not force_refresh:
+    if not force_refresh and not bypass_scan_cache:
         cached = _get_cached_scan(_SCAN_44MA_CACHE, cache_key, f"44ma_{cache_key}")
         if cached is not None:
             return cached
 
     with _get_compute_lock(f"44ma_{cache_key}"):
-        if not force_refresh:
+        if not force_refresh and not bypass_scan_cache:
             cached = _get_cached_scan(_SCAN_44MA_CACHE, cache_key, f"44ma_{cache_key}")
             if cached is not None:
                 return cached
@@ -1039,6 +1056,7 @@ def _ensure_tf_scans_computed(
     index_param: str = "nifty500",
     tf: str = "daily",
     force_refresh: bool = False,
+    bypass_scan_cache: bool = False,
 ) -> None:
     """
     Single-pass unified scanner computing Symmetrical, Ascending, Falling Wedge,
@@ -1048,7 +1066,7 @@ def _ensure_tf_scans_computed(
     tf_norm = "weekly" if tf == "weekly" else "daily"
     cache_key = f"{index_param}_{tf_norm}"
 
-    if not force_refresh:
+    if not force_refresh and not bypass_scan_cache:
         all_cached = (
             _get_cached_scan(_SCAN_TRIANGLES_CACHE, cache_key, f"triangles_{cache_key}") is not None
             and _get_cached_scan(_SCAN_ASCENDING_CACHE, cache_key, f"ascending_{cache_key}") is not None
@@ -1060,7 +1078,7 @@ def _ensure_tf_scans_computed(
             return
 
     with _get_compute_lock(f"unified_{cache_key}"):
-        if not force_refresh:
+        if not force_refresh and not bypass_scan_cache:
             all_cached = (
                 _get_cached_scan(_SCAN_TRIANGLES_CACHE, cache_key, f"triangles_{cache_key}") is not None
                 and _get_cached_scan(_SCAN_ASCENDING_CACHE, cache_key, f"ascending_{cache_key}") is not None
@@ -1287,17 +1305,42 @@ def run_scan_pole_and_flag(
     return _SCAN_POLEFLAG_CACHE[f"{index_param}_{tf_norm}"]
 
 
-def warm_all_scanners():
+def warm_all_scanners(bypass_scan_cache: bool = False):
     """
     Pre-computes Daily pattern scans, 44 MA, and Weekly pattern scans in 2 single-pass
     sweeps + 1 fast 44 MA sweep (replacing 11 redundant full-universe loops).
+    When bypass_scan_cache=True, overwrites existing caches in place so users never see an empty state.
     """
     try:
-        _ensure_tf_scans_computed("nifty500", "daily")
+        _ensure_tf_scans_computed("nifty500", "daily", bypass_scan_cache=bypass_scan_cache)
         time.sleep(0.02)
-        run_scan_44ma("nifty500")
+        run_scan_44ma("nifty500", bypass_scan_cache=bypass_scan_cache)
         time.sleep(0.02)
-        _ensure_tf_scans_computed("nifty500", "weekly")
+        _ensure_tf_scans_computed("nifty500", "weekly", bypass_scan_cache=bypass_scan_cache)
+
+        if bypass_scan_cache:
+            for k in list(_SCAN_TRIANGLES_CACHE.keys()):
+                if "_" not in k:
+                    continue
+                idx, tf_key = k.rsplit("_", 1)
+                if idx != "nifty500" and tf_key in ("daily", "weekly"):
+                    _ensure_tf_scans_computed(idx, tf_key, bypass_scan_cache=True)
+                    time.sleep(0.02)
+
+            default_suffix = f"_{MIN_SCAN_PRICE}_0_{MIN_AVG_DAILY_TURNOVER_INR}_True_True_False_"
+            for k in list(_SCAN_44MA_CACHE.keys()):
+                idx = k.split("_", 1)[0]
+                if k == f"{idx}{default_suffix}":
+                    if idx != "nifty500":
+                        run_scan_44ma(idx, bypass_scan_cache=True)
+                        time.sleep(0.02)
+                else:
+                    _SCAN_44MA_CACHE.pop(k, None)
+                    _LAST_SCAN_TIME.pop(f"44ma_{k}", None)
+
+            with _cache_lock:
+                _CHART_CACHE.clear()
+
         gc.collect()
         print("All strategy scans pre-computed and cached in memory!")
     except Exception as e:
