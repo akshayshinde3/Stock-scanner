@@ -86,6 +86,7 @@ UNIVERSE_NIFTY50 = universe_manager.UNIVERSE_NIFTY50
 UNIVERSE_NIFTY100 = universe_manager.UNIVERSE_NIFTY100
 UNIVERSE_MIDCAP = universe_manager.get_universe("midcap")
 UNIVERSE_SMALLCAP = universe_manager.get_universe("smallcap")
+UNIVERSE_MIDSMALL400 = universe_manager.get_universe("midsmall400")
 ALL_TRACKED_SYMBOLS: List[str] = universe_manager.get_all_tracked_symbols()
 
 
@@ -434,7 +435,7 @@ def get_cached_candles(symbol: str, force_refresh: bool = False, fetch_if_missin
     return d_candles, w_candles
 
 
-def _fetch_symbols_batch_stats(symbols: List[str], max_workers: int = 12) -> Tuple[int, int, set]:
+def _fetch_symbols_batch_stats(symbols: List[str], max_workers: int = 16) -> Tuple[int, int, set]:
     """Fetches daily/weekly updates concurrently, returning (new_count, transient_hits, updated_sections)."""
     if not symbols:
         return 0, 0, set()
@@ -465,8 +466,10 @@ def _fetch_symbols_batch_stats(symbols: List[str], max_workers: int = 12) -> Tup
                         _transient_failed_at.pop(s, None)
                     new_count += 1
                     sec = universe_manager.get_symbol_section(s)
-                    if sec in ("nifty500", "midcap", "smallcap"):
+                    if sec in ("nifty500", "midcap", "smallcap", "midsmall400"):
                         touched_sections.add(sec)
+                    if sec in ("midcap", "smallcap"):
+                        touched_sections.add("midsmall400")
                 elif err_kind == "perm":
                     _perm_failed_symbols.add(s)
                     _failed_at[s] = now_ts
@@ -479,40 +482,41 @@ def _fetch_symbols_batch_stats(symbols: List[str], max_workers: int = 12) -> Tup
     return new_count, transient_hits, touched_sections
 
 
-def _fetch_symbols_batch(symbols: List[str], max_workers: int = 12) -> int:
+def _fetch_symbols_batch(symbols: List[str], max_workers: int = 16) -> int:
     """Fetches daily/weekly updates politely (prefers range=5d delta when history exists)."""
     new_count, _, _ = _fetch_symbols_batch_stats(symbols, max_workers=max_workers)
     return new_count
 
 
 def _sync_universe_globals() -> None:
-    """Refreshes module-level universe exports after metadata discovery/classification."""
-    global UNIVERSE_MIDCAP, UNIVERSE_SMALLCAP, ALL_TRACKED_SYMBOLS
+    """Refreshes module-level universe exports."""
+    global UNIVERSE_MIDCAP, UNIVERSE_SMALLCAP, UNIVERSE_MIDSMALL400, ALL_TRACKED_SYMBOLS
     UNIVERSE_MIDCAP = universe_manager.get_universe("midcap")
     UNIVERSE_SMALLCAP = universe_manager.get_universe("smallcap")
+    UNIVERSE_MIDSMALL400 = universe_manager.get_universe("midsmall400")
     ALL_TRACKED_SYMBOLS = universe_manager.get_all_tracked_symbols()
 
 
 def _on_metadata_ready() -> None:
-    _sync_universe_globals()
-    clear_scan_caches_for_sections(("midcap", "smallcap"))
-    tracked = universe_manager.get_all_tracked_symbols()
-    ensure_universe_cached(tracked, force_refresh=False, max_workers=12, on_complete=warm_all_scanners)
+    clear_scan_caches_for_sections(("nifty500", "midcap", "smallcap", "midsmall400"))
 
 
 def _is_candle_cache_warm() -> bool:
     tracked = universe_manager.get_all_tracked_symbols()
+    if not tracked:
+        return True
     with _cache_lock:
-        return len(_daily_cache) >= len(tracked) * 0.9
+        done = len(_daily_cache) + sum(1 for sym in tracked if sym in _perm_failed_symbols and sym not in _daily_cache)
+    return done >= len(tracked) * 0.9
 
 
 def _is_section_cache_warm(norm_idx: str) -> bool:
     u = get_universe(norm_idx)
     if not u:
-        return False
+        return True
     with _cache_lock:
-        cached = sum(1 for sym in u if sym in _daily_cache)
-    return cached >= len(u) * 0.9
+        done = sum(1 for sym in u if sym in _daily_cache or sym in _perm_failed_symbols)
+    return done >= len(u) * 0.9
 
 
 def _enqueue_priority_symbols(symbols: List[str]) -> None:
@@ -532,7 +536,7 @@ def _enqueue_priority_symbols(symbols: List[str]) -> None:
 def ensure_universe_cached(
     universe: List[str],
     force_refresh: bool = False,
-    max_workers: int = 12,
+    max_workers: int = 16,
     on_complete: Optional[Any] = None,
 ) -> None:
     """
@@ -637,7 +641,7 @@ def ensure_universe_cached(
                             unsaved_new = 0
 
                         if transient_hits > 0:
-                            time.sleep(0.15)
+                            time.sleep(0.12)
 
                     if total_new > 0:
                         if not preserve_scans or on_complete is None:
@@ -669,8 +673,9 @@ def ensure_universe_cached(
 
 def background_cache_warmup():
     print("Background candle warmup starting...")
-    # Kick off NSE + Yahoo metadata discovery concurrently while warming Nifty 500 scans
-    universe_manager.ensure_metadata_warm(blocking=False)
+    _sync_universe_globals()
+    # Non-blocking background enrichment for UI display MCap column (never blocks scanners)
+    universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
 
     with _cache_lock:
         cached_count = len(_daily_cache)
@@ -680,41 +685,31 @@ def background_cache_warmup():
         run_scan_44ma("nifty500")
         _ensure_tf_scans_computed("nifty500", "weekly")
 
-    # Wait briefly for metadata thread if still finishing, otherwise trigger fallback
-    wait_deadline = time.time() + 25.0
-    while universe_manager.get_metadata_summary().get("meta_bg_active") and time.time() < wait_deadline:
-        time.sleep(0.2)
-    if not universe_manager.get_metadata_summary().get("meta_ready"):
-        universe_manager.ensure_metadata_warm(blocking=True)
-
-    _sync_universe_globals()
     tracked = universe_manager.get_all_tracked_symbols()
-
-    with _cache_lock:
-        cached_count = len(_daily_cache)
-    if cached_count >= len(tracked) * 0.9:
-        print(f"Candle cache ready ({cached_count} symbols in memory).")
+    if _is_candle_cache_warm():
+        print(f"All curated universes ready ({len(_daily_cache)} symbols in memory).")
         warm_all_scanners()
-        ensure_universe_cached(tracked, force_refresh=False, max_workers=12, on_complete=warm_all_scanners)
+        ensure_universe_cached(tracked, force_refresh=False, max_workers=16, on_complete=warm_all_scanners)
         return
+
     ensure_universe_cached(
         tracked,
         force_refresh=False,
-        max_workers=12,
+        max_workers=16,
         on_complete=warm_all_scanners,
     )
 
 
 def _background_scan_loop():
     while True:
-        time.sleep(480)  # Check staleness & refresh Daily+Weekly across Nifty 500/Midcap/Smallcap every 8 minutes
+        time.sleep(480)  # Check staleness & refresh Daily+Weekly across curated universes every 8 minutes
         try:
             universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
             _sync_universe_globals()
             ensure_universe_cached(
                 universe_manager.get_all_tracked_symbols(),
                 force_refresh=False,
-                max_workers=12,
+                max_workers=16,
                 on_complete=warm_all_scanners,
             )
         except Exception:
@@ -803,28 +798,29 @@ def _build_cache_status_dict(index_param: str) -> dict:
                 transient_cnt += 1
     funnel = _SCAN_FUNNEL_CACHE.get(f"{norm_idx}_daily") or _SCAN_FUNNEL_CACHE.get(f"{norm_idx}_weekly") or {}
     meta_summary = universe_manager.get_metadata_summary()
-    meta_blocking = (norm_idx in ("midcap", "smallcap")) and (not meta_summary.get("meta_ready") or meta_summary.get("meta_bg_active"))
-    sec_ready = (not meta_blocking) and (cached >= total * 0.9 if total > 0 else True)
-    sec_bg_active = bool(meta_blocking) or (bool(_bg_fetch_active) and not sec_ready)
+    attempted_done = cached + len(perm_list)
+    sec_ready = (attempted_done >= total * 0.9) if total > 0 else True
+    sec_bg_active = bool(_bg_fetch_active) and not sec_ready
     return {
         "index": norm_idx,
         "total": total,
         "cached": cached,
-        "pct": round((cached / total) * 100, 1) if total > 0 else (0 if meta_blocking else 100),
+        "pct": round(min(100.0, (attempted_done / total) * 100), 1) if total > 0 else 100,
         "ready": sec_ready,
         "bg_active": sec_bg_active,
         "perm_failed": len(perm_list),
         "perm_failed_sample": perm_list[:10],
         "transient_failed": transient_cnt,
         "liq_eligible": funnel.get("liq_eligible"),
-        "meta_ready": meta_summary.get("meta_ready"),
-        "meta_bg_active": meta_summary.get("meta_bg_active"),
+        "meta_ready": True,
+        "meta_bg_active": False,
         "mcap_known_count": meta_summary.get("mcap_known_count"),
         "mcap_missing_count": meta_summary.get("mcap_missing_count"),
         "universe_counts": {
             "nifty500": meta_summary.get("nifty500_count", len(UNIVERSE_NIFTY500)),
             "midcap": meta_summary.get("midcap_count", 0),
             "smallcap": meta_summary.get("smallcap_count", 0),
+            "midsmall400": meta_summary.get("midsmall400_count", 0),
         },
     }
 
@@ -973,11 +969,8 @@ def run_scan_44ma(
             if cached is not None:
                 return cached
 
-        if norm_idx in ("midcap", "smallcap"):
-            universe_manager.ensure_metadata_warm(
-                blocking=bool(force_refresh and not universe_manager.get_metadata_summary().get("meta_ready")),
-                on_complete=_on_metadata_ready,
-            )
+        if norm_idx in ("midcap", "smallcap", "midsmall400"):
+            universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
             _sync_universe_globals()
 
         universe = get_universe(norm_idx)
@@ -993,7 +986,7 @@ def run_scan_44ma(
             d_candles, w_candles = get_cached_candles(sym, fetch_if_missing=False)
             if not d_candles:
                 continue
-            if norm_idx in ("midcap", "smallcap"):
+            if norm_idx in ("midcap", "smallcap", "midsmall400"):
                 elig_ok, _ = universe_manager.passes_section_eligibility(
                     sym, norm_idx, d_candles, seen_canon=seen_canon
                 )
@@ -1057,7 +1050,7 @@ def run_scan_44ma(
             }
         }
 
-        if universe or norm_idx not in ("midcap", "smallcap"):
+        if universe or norm_idx not in ("midcap", "smallcap", "midsmall400"):
             _SCAN_44MA_CACHE[cache_key] = payload
             _LAST_SCAN_TIME[f"44ma_{cache_key}"] = time.time()
         return payload
@@ -1107,11 +1100,8 @@ def _ensure_tf_scans_computed(
             if all_cached:
                 return
 
-        if norm_idx in ("midcap", "smallcap"):
-            universe_manager.ensure_metadata_warm(
-                blocking=bool(force_refresh and not universe_manager.get_metadata_summary().get("meta_ready")),
-                on_complete=_on_metadata_ready,
-            )
+        if norm_idx in ("midcap", "smallcap", "midsmall400"):
+            universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
             _sync_universe_globals()
 
         universe = get_universe(norm_idx)
@@ -1134,7 +1124,7 @@ def _ensure_tf_scans_computed(
                 continue
             cached_cnt += 1
 
-            if norm_idx in ("midcap", "smallcap"):
+            if norm_idx in ("midcap", "smallcap", "midsmall400"):
                 elig_ok, _ = universe_manager.passes_section_eligibility(
                     sym, norm_idx, d_candles, seen_canon=seen_canon
                 )
@@ -1286,7 +1276,7 @@ def _ensure_tf_scans_computed(
             "counts": {"total": len(flag_all), "confirmed": len(flag_conf), "pre_breakout": len(flag_form)},
         }
 
-        if universe or norm_idx not in ("midcap", "smallcap"):
+        if universe or norm_idx not in ("midcap", "smallcap", "midsmall400"):
             _LAST_SCAN_TIME[f"triangles_{cache_key}"] = now_ts
             _LAST_SCAN_TIME[f"ascending_{cache_key}"] = now_ts
             _LAST_SCAN_TIME[f"falling_wedge_{cache_key}"] = now_ts
@@ -1355,36 +1345,37 @@ def run_scan_pole_and_flag(
 def warm_all_scanners(bypass_scan_cache: bool = False):
     """
     Pre-computes Daily pattern scans, 44 MA, and Weekly pattern scans across
-    Nifty 500, All Mid-Cap Stocks, and All Small-Cap Stocks.
+    Nifty 500, Midcap 150, Smallcap 250, and MidSmallcap 400.
     When bypass_scan_cache=True, overwrites existing caches in place so users never see an empty state.
     """
     try:
-        for sec in ("nifty500", "midcap", "smallcap"):
+        curated_secs = ("nifty500", "midcap", "smallcap", "midsmall400")
+        for sec in curated_secs:
             if sec != "nifty500" and not get_universe(sec):
                 continue
             _ensure_tf_scans_computed(sec, "daily", bypass_scan_cache=bypass_scan_cache)
-            time.sleep(0.02)
+            time.sleep(0.01)
             run_scan_44ma(sec, bypass_scan_cache=bypass_scan_cache)
-            time.sleep(0.02)
+            time.sleep(0.01)
             _ensure_tf_scans_computed(sec, "weekly", bypass_scan_cache=bypass_scan_cache)
-            time.sleep(0.02)
+            time.sleep(0.01)
 
         if bypass_scan_cache:
             for k in list(_SCAN_TRIANGLES_CACHE.keys()):
                 if "_" not in k:
                     continue
                 idx, tf_key = k.rsplit("_", 1)
-                if idx not in ("nifty500", "midcap", "smallcap") and tf_key in ("daily", "weekly"):
+                if idx not in curated_secs and tf_key in ("daily", "weekly"):
                     _ensure_tf_scans_computed(idx, tf_key, bypass_scan_cache=True)
-                    time.sleep(0.02)
+                    time.sleep(0.01)
 
             default_suffix = f"_{MIN_SCAN_PRICE}_0_{MIN_AVG_DAILY_TURNOVER_INR}_True_True_False_"
             for k in list(_SCAN_44MA_CACHE.keys()):
                 idx = k.split("_", 1)[0]
                 if k == f"{idx}{default_suffix}":
-                    if idx not in ("nifty500", "midcap", "smallcap"):
+                    if idx not in curated_secs:
                         run_scan_44ma(idx, bypass_scan_cache=True)
-                        time.sleep(0.02)
+                        time.sleep(0.01)
                 else:
                     _SCAN_44MA_CACHE.pop(k, None)
                     _LAST_SCAN_TIME.pop(f"44ma_{k}", None)
@@ -1600,8 +1591,7 @@ def api_debug_symbol(symbol: str):
         "bars_analyzed": len(candles),
         "market_cap_cr": meta.get("market_cap_cr"),
         "avg_daily_volume": avg_vol,
-        "sebi_rank": meta.get("sebi_rank"),
-        "cap_tier": meta.get("cap_tier"),
+        "universe_section": universe_manager.get_symbol_section(sym),
         **diag
     })
 

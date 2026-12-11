@@ -1,24 +1,23 @@
 """
-universe_manager.py — NSE Universe, Market-Cap, SEBI Rank & Deduplication Manager
-=================================================================================
-Discovers the full NSE equity universe, fetches & caches market capitalization
-(in INR Crore) via Yahoo Finance v7 bulk quotes (with NSE fallback), classifies
-stocks by SEBI/AMFI full market-cap rank:
-  - Rank 1–100   : Large-Cap
-  - Rank 101–250 : Mid-Cap
-  - Rank 251+    : Small-Cap
+universe_manager.py — Fast Curated Index, Deduplication & Display Metadata Manager
+===================================================================================
+Manages the four scanner universes strictly from the curated local NSE index files:
+  1. Nifty 500        (nifty500.txt — Priority 1, preserved completely untouched)
+  2. Midcap 150       (niftymidcap.txt — Priority 2, excludes Nifty 500)
+  3. Smallcap 250     (niftysmallcap.txt — Priority 3, excludes Nifty 500 & Midcap 150)
+  4. MidSmallcap 400  (niftymidsmall400.txt — Non-Nifty 500 union of Midcap 150 + Smallcap 250)
 
-Enforces strict section priority & NSE canonical-symbol deduplication:
-  1. Nifty 500   (preserved unchanged from nifty500.txt)
-  2. Mid-Cap     (non-Nifty 500, SEBI rank 101–250, MCap > ₹1,000 Cr, Avg Vol > 1,00,000)
-  3. Small-Cap   (non-Nifty 500 & non-Mid-Cap, SEBI rank 251+, MCap > ₹1,000 Cr, Avg Vol > 1,00,000)
+Notes:
+  - Uses ONLY local constituent lists (zero 2,200-stock NSE EQUITY_L.csv download).
+  - Applies NO extra Market Cap or minimum share-volume rejection filters in Midcap/Smallcap/400;
+    all existing scanner liquidity & strategy rules run unchanged.
+  - Background Yahoo Finance v7 quote lookup populates display Market Cap (INR Cr) for UI columns
+    for tracked tickers only, without ever blocking scanner startup or readiness.
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import csv
 import gc
 import gzip
-import io
 import json
 import os
 import random
@@ -28,27 +27,13 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 
 import requests
 
-from patterns.config import (
-    MIN_ELIGIBLE_AVG_DAILY_VOL,
-    MIN_ELIGIBLE_MARKET_CAP_CR,
-    SEBI_LARGECAP_MAX_RANK,
-    SEBI_MIDCAP_MAX_RANK,
-)
-from patterns.geometry import compute_avg_daily_volume
-
 DATA_DIR = os.path.dirname(os.path.abspath(__file__))
 PERSISTENT_DIR = "/data" if os.path.isdir("/data") else DATA_DIR
 META_CACHE_GZ_FILE = os.path.join(PERSISTENT_DIR, "universe_meta_cache.json.gz")
 META_FALLBACK_GZ_FILE = os.path.join(DATA_DIR, "universe_meta_cache.json.gz")
 
-META_REFRESH_TTL_SEC = 12 * 3600.0  # Refresh NSE master + market caps every 12h
-META_RETRY_COOLDOWN_SEC = 300.0     # Retry failed metadata fetch after 5m
-
-# Safe mathematical pre-screen for background OHLCV download queue:
-# With ~63 trading days in 3M, sum_20D <= sum_3M ~= 63 * avg_3M, so if avg_3M < 25k
-# (and 10D < 40k), 20D avg cannot reach 1,00,000 shares/day. Unknown (None) always passes.
-_PREFILTER_MIN_3M_VOL = 25_000.0
-_PREFILTER_MIN_10D_VOL = 40_000.0
+META_REFRESH_TTL_SEC = 12 * 3600.0
+META_RETRY_COOLDOWN_SEC = 300.0
 
 # Canonical NSE ticker renames / Yahoo Finance ticker aliases
 SYMBOL_MAP: Dict[str, str] = {
@@ -76,7 +61,412 @@ SYMBOL_MAP: Dict[str, str] = {
     "EIHHOTEL": "EIHOTEL",
 }
 
+# Official company names from NSE Midcap 150 + Smallcap 250 / MidSmallcap 400 CSVs
+_INDEX_CSV_COMPANIES: Dict[str, str] = {
+    "360ONE": "360 ONE WAM Ltd.",
+    "ACC": "ACC Ltd.",
+    "ACMESOLAR": "ACME Solar Holdings Ltd.",
+    "AIAENG": "AIA Engineering Ltd.",
+    "APLAPOLLO": "APL Apollo Tubes Ltd.",
+    "AUBANK": "AU Small Finance Bank Ltd.",
+    "AWL": "AWL Agri Business Ltd.",
+    "AADHARHFC": "Aadhar Housing Finance Ltd.",
+    "AARTIIND": "Aarti Industries Ltd.",
+    "AAVAS": "Aavas Financiers Ltd.",
+    "ABBOTINDIA": "Abbott India Ltd.",
+    "ACE": "Action Construction Equipment Ltd.",
+    "ACUTAAS": "Acutaas Chemicals Ltd.",
+    "ATGL": "Adani Total Gas Ltd.",
+    "ABCAPITAL": "Aditya Birla Capital Ltd.",
+    "ABREL": "Aditya Birla Real Estate Ltd.",
+    "ABSLAMC": "Aditya Birla Sun Life AMC Ltd.",
+    "CPPLUS": "Aditya Infotech Ltd.",
+    "AEGISLOG": "Aegis Logistics Ltd.",
+    "AEGISVOPAK": "Aegis Vopak Terminals Ltd.",
+    "AETHER": "Aether Industries Ltd.",
+    "AFCONS": "Afcons Infrastructure Ltd.",
+    "AFFLE": "Affle 3i Ltd.",
+    "AJANTPHARM": "Ajanta Pharmaceuticals Ltd.",
+    "ALKEM": "Alkem Laboratories Ltd.",
+    "ABDL": "Allied Blenders and Distillers Ltd.",
+    "ARE&M": "Amara Raja Energy & Mobility Ltd.",
+    "AMBER": "Amber Enterprises India Ltd.",
+    "ANANDRATHI": "Anand Rathi Wealth Ltd.",
+    "ANANTRAJ": "Anant Raj Ltd.",
+    "ANGELONE": "Angel One Ltd.",
+    "ANTHEM": "Anthem Biosciences Ltd.",
+    "ANURAS": "Anupam Rasayan India Ltd.",
+    "APARINDS": "Apar Industries Ltd.",
+    "APOLLOTYRE": "Apollo Tyres Ltd.",
+    "APTUS": "Aptus Value Housing Finance India Ltd.",
+    "ASAHIINDIA": "Asahi India Glass Ltd.",
+    "ASHOKLEY": "Ashok Leyland Ltd.",
+    "ASTERDM": "Aster DM Quality Care Ltd.",
+    "ASTRAL": "Astral Ltd.",
+    "ATHERENERG": "Ather Energy Ltd.",
+    "ATUL": "Atul Ltd.",
+    "AUROPHARMA": "Aurobindo Pharma Ltd.",
+    "AIIL": "Authum Investment & Infrastructure Ltd.",
+    "AVANTIFEED": "Avanti Feeds Ltd.",
+    "AZAD": "Azad Engineering Ltd.",
+    "BEML": "BEML Ltd.",
+    "BLS": "BLS International Services Ltd.",
+    "BAGMANE": "Bagmane Prime Office REIT",
+    "BAJAJHFL": "Bajaj Housing Finance Ltd.",
+    "BALKRISIND": "Balkrishna Industries Ltd.",
+    "BALRAMCHIN": "Balrampur Chini Mills Ltd.",
+    "BANDHANBNK": "Bandhan Bank Ltd.",
+    "BANKINDIA": "Bank of India",
+    "MAHABANK": "Bank of Maharashtra",
+    "BATAINDIA": "Bata India Ltd.",
+    "BELRISE": "Belrise Industries Ltd.",
+    "BERGEPAINT": "Berger Paints India Ltd.",
+    "BHARATCOAL": "Bharat Coking Coal Ltd.",
+    "BDL": "Bharat Dynamics Ltd.",
+    "BHARATFORG": "Bharat Forge Ltd.",
+    "BHEL": "Bharat Heavy Electricals Ltd.",
+    "BHARTIHEXA": "Bharti Hexacom Ltd.",
+    "GROWW": "Billionbrains Garage Ventures Ltd.",
+    "BIOCON": "Biocon Ltd.",
+    "BSOFT": "Birlasoft Ltd.",
+    "BBOX": "Black Box Ltd.",
+    "BLUESTARCO": "Blue Star Ltd.",
+    "FIRSTCRY": "Brainbees Solutions Ltd.",
+    "BRIGADE": "Brigade Enterprises Ltd.",
+    "BIRET": "Brookfield India Real Estate Trust",
+    "CCL": "CCL Products (I) Ltd.",
+    "CESC": "CESC Ltd.",
+    "CIEINDIA": "CIE Automotive India Ltd.",
+    "CRISIL": "CRISIL Ltd.",
+    "CANFINHOME": "Can Fin Homes Ltd.",
+    "CANHLIFE": "Canara HSBC Life Insurance Company Ltd.",
+    "CAPLIPOINT": "Caplin Point Laboratories Ltd.",
+    "CGCL": "Capri Global Capital Ltd.",
+    "CARBORUNIV": "Carborundum Universal Ltd.",
+    "CARTRADE": "Cartrade Tech Ltd.",
+    "CASTROLIND": "Castrol India Ltd.",
+    "CEATLTD": "Ceat Ltd.",
+    "CEMPRO": "Cemindia Projects Ltd.",
+    "CENTRALBK": "Central Bank of India",
+    "CDSL": "Central Depository Services (India) Ltd.",
+    "CMPDI": "Central Mine Planning & Design Institute Ltd.",
+    "CHAMBLFERT": "Chambal Fertilizers & Chemicals Ltd.",
+    "CHENNPETRO": "Chennai Petroleum Corporation Ltd.",
+    "CHOICEIN": "Choice International Ltd.",
+    "CHOLAHLDNG": "Cholamandalam Financial Holdings Ltd.",
+    "CUB": "City Union Bank Ltd.",
+    "CLEANMAX": "Clean Max Enviro Energy Solutions Ltd.",
+    "CLEAN": "Clean Science and Technology Ltd.",
+    "COCHINSHIP": "Cochin Shipyard Ltd.",
+    "COFORGE": "Coforge Ltd.",
+    "COHANCE": "Cohance Lifesciences Ltd.",
+    "COLPAL": "Colgate Palmolive (India) Ltd.",
+    "CAMS": "Computer Age Management Services Ltd.",
+    "CONCORDBIO": "Concord Biotech Ltd.",
+    "CONCOR": "Container Corporation of India Ltd.",
+    "COROMANDEL": "Coromandel International Ltd.",
+    "CRAFTSMAN": "Craftsman Automation Ltd.",
+    "CREDITACC": "CreditAccess Grameen Ltd.",
+    "CROMPTON": "Crompton Greaves Consumer Electricals Ltd.",
+    "CUPID": "Cupid Ltd.",
+    "CYIENT": "Cyient Ltd.",
+    "DOMS": "DOMS Industries Ltd.",
+    "DABUR": "Dabur India Ltd.",
+    "DALBHARAT": "Dalmia Bharat Ltd.",
+    "DATAPATTNS": "Data Patterns (India) Ltd.",
+    "DEEPAKFERT": "Deepak Fertilisers & Petrochemicals Corp. Ltd.",
+    "DEEPAKNTR": "Deepak Nitrite Ltd.",
+    "DELHIVERY": "Delhivery Ltd.",
+    "DEVYANI": "Devyani International Ltd.",
+    "DIXON": "Dixon Technologies (India) Ltd.",
+    "LALPATHLAB": "Dr. Lal Path Labs Ltd.",
+    "EIDPARRY": "E.I.D. Parry (India) Ltd.",
+    "EIHOTEL": "EIH Ltd.",
+    "EMBASSY": "EMBASSY OFFICE PARKS REIT",
+    "ELECON": "Elecon Engineering Co. Ltd.",
+    "ELGIEQUIP": "Elgi Equipments Ltd.",
+    "EMAMILTD": "Emami Ltd.",
+    "EMCURE": "Emcure Pharmaceuticals Ltd.",
+    "EMMVEE": "Emmvee Photovoltaic Power Ltd.",
+    "ENDURANCE": "Endurance Technologies Ltd.",
+    "ENGINERSIN": "Engineers India Ltd.",
+    "ESCORTS": "Escorts Kubota Ltd.",
+    "EXIDEIND": "Exide Industries Ltd.",
+    "NYKAA": "FSN E-Commerce Ventures Ltd.",
+    "FEDERALBNK": "Federal Bank Ltd.",
+    "FACT": "Fertilisers and Chemicals Travancore Ltd.",
+    "FINCABLES": "Finolex Cables Ltd.",
+    "FSL": "Firstsource Solutions Ltd.",
+    "FIVESTAR": "Five-Star Business Finance Ltd.",
+    "FORCEMOT": "Force Motors Ltd.",
+    "FORTIS": "Fortis Healthcare Ltd.",
+    "FRACTAL": "Fractal Analytics Ltd.",
+    "GVT&D": "GE Vernova T&D India Ltd.",
+    "GMRAIRPORT": "GMR Airports Ltd.",
+    "GABRIEL": "Gabriel India Ltd.",
+    "GALLANTT": "Gallantt Ispat Ltd.",
+    "GRSE": "Garden Reach Shipbuilders & Engineers Ltd.",
+    "GICRE": "General Insurance Corporation of India",
+    "GILLETTE": "Gillette India Ltd.",
+    "GLAND": "Gland Pharma Ltd.",
+    "GLAXO": "Glaxosmithkline Pharmaceuticals Ltd.",
+    "GLENMARK": "Glenmark Pharmaceuticals Ltd.",
+    "MEDANTA": "Global Health Ltd.",
+    "GPIL": "Godawari Power & Ispat Ltd.",
+    "GODFRYPHLP": "Godfrey Phillips India Ltd.",
+    "GODREJIND": "Godrej Industries Ltd.",
+    "GODREJPROP": "Godrej Properties Ltd.",
+    "GRANULES": "Granules India Ltd.",
+    "GRAPHITE": "Graphite India Ltd.",
+    "GRAVITA": "Gravita India Ltd.",
+    "GESHIP": "Great Eastern Shipping Co. Ltd.",
+    "FLUOROCHEM": "Gujarat Fluorochemicals Ltd.",
+    "GMDCLTD": "Gujarat Mineral Development Corporation Ltd.",
+    "HBLENGINE": "HBL Engineering Ltd.",
+    "HDBFS": "HDB Financial Services Ltd.",
+    "HEGAM": "HEG Advanced Materials Ltd.",
+    "HFCL": "HFCL Ltd.",
+    "HAVELLS": "Havells India Ltd.",
+    "HEROMOTOCO": "Hero MotoCorp Ltd.",
+    "HEXT": "Hexaware Technologies Ltd.",
+    "HSCL": "Himadri Speciality Chemical Ltd.",
+    "HINDCOPPER": "Hindustan Copper Ltd.",
+    "HINDPETRO": "Hindustan Petroleum Corporation Ltd.",
+    "HOMEFIRST": "Home First Finance Company India Ltd.",
+    "HONASA": "Honasa Consumer Ltd.",
+    "HONAUT": "Honeywell Automation India Ltd.",
+    "HUDCO": "Housing & Urban Development Corporation Ltd.",
+    "ICICILIFE": "ICICI Life Insurance Ltd.",
+    "ICICIGI": "ICICI Lombard General Insurance Company Ltd.",
+    "ICICIAMC": "ICICI Prudential Asset Management Company Ltd.",
+    "IDBI": "IDBI Bank Ltd.",
+    "IDFCFIRSTB": "IDFC First Bank Ltd.",
+    "IFCI": "IFCI Ltd.",
+    "IIFL": "IIFL Finance Ltd.",
+    "INOXINDIA": "INOX India Ltd.",
+    "IRB": "IRB Infrastructure Developers Ltd.",
+    "IRCON": "IRCON International Ltd.",
+    "ITCHOTELS": "ITC Hotels Ltd.",
+    "ITI": "ITI Ltd.",
+    "INDIACEM": "India Cements Ltd.",
+    "INDIAMART": "Indiamart Intermesh Ltd.",
+    "INDIANB": "Indian Bank",
+    "IEX": "Indian Energy Exchange Ltd.",
+    "INDHOTEL": "Indian Hotels Co. Ltd.",
+    "IOB": "Indian Overseas Bank",
+    "IRCTC": "Indian Railway Catering And Tourism Corporation Ltd.",
+    "IREDA": "Indian Renewable Energy Development Agency Ltd.",
+    "IGL": "Indraprastha Gas Ltd.",
+    "INDUSTOWER": "Indus Towers Ltd.",
+    "INDUSINDBK": "IndusInd Bank Ltd.",
+    "NAUKRI": "Info Edge (India) Ltd.",
+    "INOXWIND": "Inox Wind Ltd.",
+    "INTELLECT": "Intellect Design Arena Ltd.",
+    "IGIL": "International Gemological Institute Ltd.",
+    "IKS": "Inventurus Knowledge Solutions Ltd.",
+    "IPCALAB": "Ipca Laboratories Ltd.",
+    "JKCEMENT": "J.K. Cement Ltd.",
+    "JBMA": "JBM Auto Ltd.",
+    "JKTYRE": "JK Tyre & Industries Ltd.",
+    "JMFINANCIL": "JM Financial Ltd.",
+    "JSWCEMENT": "JSW Cement Ltd.",
+    "JSWENERGY": "JSW Energy Ltd.",
+    "JSWINFRA": "JSW Infrastructure Ltd.",
+    "JAINREC": "Jain Resource Recycling Ltd.",
+    "JPPOWER": "Jaiprakash Power Ventures Ltd.",
+    "J&KBANK": "Jammu & Kashmir Bank Ltd.",
+    "JINDALSAW": "Jindal Saw Ltd.",
+    "JSL": "Jindal Stainless Ltd.",
+    "JUBLFOOD": "Jubilant Foodworks Ltd.",
+    "JUBLINGREA": "Jubilant Ingrevia Ltd.",
+    "JWL": "Jupiter Wagons Ltd.",
+    "JYOTICNC": "Jyoti CNC Automation Ltd.",
+    "KPRMILL": "K.P.R. Mill Ltd.",
+    "KEI": "KEI Industries Ltd.",
+    "KPITTECH": "KPIT Technologies Ltd.",
+    "KSB": "KSB Ltd.",
+    "KAJARIACER": "Kajaria Ceramics Ltd.",
+    "KPIL": "Kalpataru Projects International Ltd.",
+    "KALYANKJIL": "Kalyan Jewellers India Ltd.",
+    "KARURVYSYA": "Karur Vysya Bank Ltd.",
+    "KAYNES": "Kaynes Technology India Ltd.",
+    "KEC": "Kec International Ltd.",
+    "KFINTECH": "Kfin Technologies Ltd.",
+    "KIRLOSBROS": "Kirloskar Brothers Ltd.",
+    "KIRLOSENG": "Kirloskar Oil Eng Ltd.",
+    "KIMS": "Krishna Institute of Medical Sciences Ltd.",
+    "LTF": "L&T Finance Ltd.",
+    "LTTS": "L&T Technology Services Ltd.",
+    "LGEINDIA": "LG Electronics India Ltd.",
+    "LICHSGFIN": "LIC Housing Finance Ltd.",
+    "LTFOODS": "LT Foods Ltd.",
+    "LAURUSLABS": "Laurus Labs Ltd.",
+    "LEMONTREE": "Lemon Tree Hotels Ltd.",
+    "LENSKART": "Lenskart Solutions Ltd.",
+    "LICI": "Life Insurance Corporation of India",
+    "LINDEINDIA": "Linde India Ltd.",
+    "LLOYDSME": "Lloyds Metals And Energy Ltd.",
+    "LODHA": "Lodha Developers Ltd.",
+    "LUPIN": "Lupin Ltd.",
+    "MMTC": "MMTC Ltd.",
+    "MRF": "MRF Ltd.",
+    "MTARTECH": "MTAR Technologies Ltd.",
+    "MGL": "Mahanagar Gas Ltd.",
+    "M&MFIN": "Mahindra & Mahindra Financial Services Ltd.",
+    "MANAPPURAM": "Manappuram Finance Ltd.",
+    "MRPL": "Mangalore Refinery & Petrochemicals Ltd.",
+    "MANKIND": "Mankind Pharma Ltd.",
+    "MARICO": "Marico Ltd.",
+    "MFSL": "Max Financial Services Ltd.",
+    "MEESHO": "Meesho Ltd.",
+    "MINDACORP": "Minda Corporation Ltd.",
+    "MSUMI": "Motherson Sumi Wiring India Ltd.",
+    "MOTILALOFS": "Motilal Oswal Financial Services Ltd.",
+    "MPHASIS": "MphasiS Ltd.",
+    "MCX": "Multi Commodity Exchange of India Ltd.",
+    "NATCOPHARM": "NATCO Pharma Ltd.",
+    "NBCC": "NBCC (India) Ltd.",
+    "NCC": "NCC Ltd.",
+    "NHPC": "NHPC Ltd.",
+    "NLCINDIA": "NLC India Ltd.",
+    "NMDC": "NMDC Ltd.",
+    "NSLNISP": "NMDC Steel Ltd.",
+    "NTPCGREEN": "NTPC Green Energy Ltd.",
+    "NH": "Narayana Hrudayalaya Ltd.",
+    "NATIONALUM": "National Aluminium Co. Ltd.",
+    "NAVA": "Nava Ltd.",
+    "NAVINFLUOR": "Navin Fluorine International Ltd.",
+    "NETWEB": "Netweb Technologies India Ltd.",
+    "NEULANDLAB": "Neuland Laboratories Ltd.",
+    "NAM-INDIA": "Nippon Life India Asset Management Ltd.",
+    "NUVAMA": "Nuvama Wealth Management Ltd.",
+    "NUVOCO": "Nuvoco Vistas Corporation Ltd.",
+    "OBEROIRLTY": "Oberoi Realty Ltd.",
+    "OIL": "Oil India Ltd.",
+    "OLAELEC": "Ola Electric Mobility Ltd.",
+    "OLECTRA": "Olectra Greentech Ltd.",
+    "PAYTM": "One 97 Communications Ltd.",
+    "ONESOURCE": "Onesource Specialty Pharma Ltd.",
+    "OFSS": "Oracle Financial Services Software Ltd.",
+    "POLICYBZR": "PB Fintech Ltd.",
+    "PCBL": "PCBL Chemical Ltd.",
+    "PGEL": "PG Electroplast Ltd.",
+    "PIIND": "PI Industries Ltd.",
+    "PNBHOUSING": "PNB Housing Finance Ltd.",
+    "PTCIL": "PTC Industries Ltd.",
+    "PVRINOX": "PVR INOX Ltd.",
+    "PAGEIND": "Page Industries Ltd.",
+    "PARADEEP": "Paradeep Phosphates Ltd.",
+    "PATANJALI": "Patanjali Foods Ltd.",
+    "PERSISTENT": "Persistent Systems Ltd.",
+    "PETRONET": "Petronet LNG Ltd.",
+    "PHOENIXLTD": "Phoenix Mills Ltd.",
+    "PWL": "Physicswallah Ltd.",
+    "PINELABS": "Pine Labs Ltd.",
+    "PIRAMALFIN": "Piramal Finance Ltd.",
+    "PPLPHARMA": "Piramal Pharma Ltd.",
+    "POLYMED": "Poly Medicure Ltd.",
+    "POONAWALLA": "Poonawalla Fincorp Ltd.",
+    "PREMIERENE": "Premier Energies Ltd.",
+    "PRESTIGE": "Prestige Estates Projects Ltd.",
+    "PFOCUS": "Prime Focus Ltd.",
+    "PRIVISCL": "Privi Speciality Chemicals Ltd.",
+    "RRKABEL": "R R Kabel Ltd.",
+    "RBLBANK": "RBL Bank Ltd.",
+    "RECLTD": "REC Ltd.",
+    "RHIM": "RHI MAGNESITA INDIA LTD.",
+    "RITES": "RITES Ltd.",
+    "RADICO": "Radico Khaitan Ltd",
+    "RVNL": "Rail Vikas Nigam Ltd.",
+    "RAILTEL": "Railtel Corporation Of India Ltd.",
+    "RAINBOW": "Rainbow Childrens Medicare Ltd.",
+    "RKFORGE": "Ramkrishna Forgings Ltd.",
+    "REDINGTON": "Redington Ltd.",
+    "RPOWER": "Reliance Power Ltd.",
+    "RUBICON": "Rubicon Research Ltd.",
+    "SBICARD": "SBI Cards and Payment Services Ltd.",
+    "SJVN": "SJVN Ltd.",
+    "SHRIPISTON": "SPR Auto Technologies Ltd.",
+    "SRF": "SRF Ltd.",
+    "SAGILITY": "Sagility Ltd.",
+    "SAILIFE": "Sai Life Sciences Ltd.",
+    "SAMMAANCAP": "Sammaan Capital Ltd.",
+    "SANSERA": "Sansera Engineering Ltd.",
+    "SARDAEN": "Sarda Energy and Minerals Ltd.",
+    "SCHAEFFLER": "Schaeffler India Ltd.",
+    "SCHNEIDER": "Schneider Electric Infrastructure Ltd.",
+    "SCI": "Shipping Corporation of India Ltd.",
+    "SHREECEM": "Shree Cement Ltd.",
+    "SHYAMMETL": "Shyam Metalics and Energy Ltd.",
+    "SIGNATURE": "Signatureglobal (India) Ltd.",
+    "SOBHA": "Sobha Ltd.",
+    "SONACOMS": "Sona BLW Precision Forgings Ltd.",
+    "STARHEALTH": "Star Health and Allied Insurance Company Ltd.",
+    "SAIL": "Steel Authority of India Ltd.",
+    "STLTECH": "Sterlite Technologies Ltd.",
+    "SUMICHEM": "Sumitomo Chemical India Ltd.",
+    "SUNTV": "Sun TV Network Ltd.",
+    "SUNDARMFIN": "Sundaram Finance Ltd.",
+    "SUPREMEIND": "Supreme Industries Ltd.",
+    "SUZLON": "Suzlon Energy Ltd.",
+    "SWANCORP": "Swan Corp Ltd.",
+    "SWIGGY": "Swiggy Ltd.",
+    "SYNGENE": "Syngene International Ltd.",
+    "SYRMA": "Syrma SGS Technology Ltd.",
+    "TBOTEK": "TBO Tek Ltd.",
+    "TDPOWERSYS": "TD Power Systems Ltd.",
+    "TATACHEM": "Tata Chemicals Ltd.",
+    "TATACOMM": "Tata Communications Ltd.",
+    "TATAELXSI": "Tata Elxsi Ltd.",
+    "TATAINVEST": "Tata Investment Corporation Ltd.",
+    "TATATECH": "Tata Technologies Ltd.",
+    "TTML": "Tata Teleservices (Maharashtra) Ltd.",
+    "TECHNOE": "Techno Electric & Engineering Company Ltd.",
+    "TEGA": "Tega Industries Ltd.",
+    "TEJASNET": "Tejas Networks Ltd.",
+    "TENNIND": "Tenneco Clean Air India Ltd.",
+    "THANGAMAYL": "Thangamayil Jewellery Ltd.",
+    "NIACL": "The New India Assurance Company Ltd.",
+    "RAMCOCEM": "The Ramco Cements Ltd.",
+    "THERMAX": "Thermax Ltd.",
+    "TIMKEN": "Timken India Ltd.",
+    "TITAGARH": "Titagarh Rail Systems Ltd.",
+    "TORNTPOWER": "Torrent Power Ltd.",
+    "TARIL": "Transformers And Rectifiers (India) Ltd.",
+    "TRIDENT": "Trident Ltd.",
+    "TRITURBINE": "Triveni Turbine Ltd.",
+    "TIINDIA": "Tube Investments of India Ltd.",
+    "UCOBANK": "UCO Bank",
+    "UNOMINDA": "UNO Minda Ltd.",
+    "UPL": "UPL Ltd.",
+    "UTIAMC": "UTI Asset Management Company Ltd.",
+    "UBL": "United Breweries Ltd.",
+    "UNITDSPR": "United Spirits Ltd.",
+    "URBANCO": "Urban Company Ltd.",
+    "USHAMART": "Usha Martin Ltd.",
+    "VTL": "Vardhman Textiles Ltd.",
+    "VISL": "Vedanta Iron and Steel Ltd.",
+    "VOGL": "Vedanta Oil and Gas Ltd.",
+    "VEDPOWER": "Vedanta Power Ltd.",
+    "VIJAYA": "Vijaya Diagnostic Centre Ltd.",
+    "VMM": "Vishal Mega Mart Ltd.",
+    "VOLTAS": "Voltas Ltd.",
+    "WAAREEENER": "Waaree Energies Ltd.",
+    "WELCORP": "Welspun Corp Ltd.",
+    "WELSPUNLIV": "Welspun Living Ltd.",
+    "WHIRLPOOL": "Whirlpool of India Ltd.",
+    "WOCKPHARMA": "Wockhardt Ltd.",
+    "YESBANK": "Yes Bank Ltd.",
+    "ZFCVINDIA": "ZF Commercial Vehicle Control Systems India Ltd.",
+    "ZEEL": "Zee Entertainment Enterprises Ltd.",
+    "ZENTEC": "Zen Technologies Ltd.",
+    "ZENSARTECH": "Zensar Technolgies Ltd.",
+    "ZYDUSWELL": "Zydus Wellness Ltd.",
+    "ECLERX": "eClerx Services Ltd.",
+}
+
 BASE_COMPANY_NAMES: Dict[str, str] = {
+    **_INDEX_CSV_COMPANIES,
     "RELIANCE": "Reliance Industries Ltd.",
     "TCS": "Tata Consultancy Services Ltd.",
     "HDFCBANK": "HDFC Bank Ltd.",
@@ -121,7 +511,6 @@ BASE_COMPANY_NAMES: Dict[str, str] = {
     "DLF": "DLF Ltd.",
     "SIEMENS": "Siemens Ltd.",
     "PFC": "Power Finance Corporation Ltd.",
-    "RECLTD": "REC Ltd.",
     "INDUSINDBK": "IndusInd Bank Ltd.",
     "TATACONSUM": "Tata Consumer Products Ltd.",
     "DRREDDY": "Dr. Reddy's Laboratories Ltd.",
@@ -137,36 +526,12 @@ BASE_COMPANY_NAMES: Dict[str, str] = {
     "BAJAJ-AUTO": "Bajaj Auto Ltd.",
     "LTIM": "LTIMindtree Ltd.",
     "TECHM": "Tech Mahindra Ltd.",
-    "PERSISTENT": "Persistent Systems Ltd.",
-    "COFORGE": "Coforge Ltd.",
-    "POLYCAB": "Polycab India Ltd.",
-    "DIXON": "Dixon Technologies Ltd.",
     "CHOLAFIN": "Cholamandalam Inv & Fin Co",
     "TORNTPHARM": "Torrent Pharmaceuticals Ltd.",
     "MAXHEALTH": "Max Healthcare Institute Ltd.",
-    "INDIANB": "Indian Bank",
-    "INDHOTEL": "The Indian Hotels Co Ltd.",
-    "SHREECEM": "Shree Cement Ltd.",
-    "BALKRISIND": "Balkrishna Industries Ltd.",
-    "GLAND": "Gland Pharma Ltd.",
-    "HONASA": "Honasa Consumer Ltd.",
-    "SANSERA": "Sansera Engineering Ltd.",
     "ASTRAZEN": "AstraZeneca Pharma India",
-    "GICRE": "General Insurance Corp of India",
-    "MCX": "Multi Commodity Exchange of India Ltd.",
-    "CHOICEIN": "Choice International Ltd.",
-    "GVT&D": "GE Vernova T&D India Ltd.",
     "POWERINDIA": "Hitachi Energy India Ltd.",
-    "NETWEB": "Netweb Technologies India Ltd.",
-    "EMAMILTD": "Emami Ltd.",
-    "NUVOCO": "Nuvoco Vistas Corporation Ltd.",
-    "BLS": "BLS International Services Ltd.",
-    "CENTRALBK": "Central Bank of India",
     "ENRIN": "Siemens Energy India Ltd.",
-    "EIHOTEL": "EIH Ltd.",
-    "HBLENGINE": "HBL Engineering Ltd.",
-    "SWANCORP": "Swan Corp Ltd.",
-    "PIRAMALFIN": "Piramal Finance Ltd.",
 }
 
 _NIFTY50_SYMBOLS = [
@@ -221,18 +586,29 @@ def canonical_symbol(symbol: str) -> str:
 
 
 def normalize_index_param(index_param: str) -> str:
-    """Normalizes UI/API universe names to internal keys ('nifty500', 'midcap', 'smallcap', etc.)."""
+    """Normalizes UI/API universe names to 'nifty500', 'midcap', 'smallcap', or 'midsmall400'."""
     val = (index_param or "nifty500").strip().lower()
-    if val in ("midcap", "all_midcap", "all-midcap", "all mid-cap", "all mid-cap stocks"):
+    if val in (
+        "midcap", "all_midcap", "all-midcap", "all mid-cap", "all mid-cap stocks",
+        "midcap150", "midcap 150", "midcap_150", "nifty midcap 150",
+    ):
         return "midcap"
-    if val in ("smallcap", "all_smallcap", "all-smallcap", "all small-cap", "all small-cap stocks"):
+    if val in (
+        "smallcap", "all_smallcap", "all-smallcap", "all small-cap", "all small-cap stocks",
+        "smallcap250", "smallcap 250", "smallcap_250", "nifty smallcap 250",
+    ):
         return "smallcap"
+    if val in (
+        "midsmall400", "midsmallcap400", "mid_small_400", "midsmall 400", "mid-small 400",
+        "nifty midsmallcap 400", "microcap400", "microcap", "microcap 400",
+    ):
+        return "midsmall400"
     if val in ("nifty50", "nifty100", "nifty500"):
         return val
     return "nifty500"
 
 
-# Preserved Nifty 500 / 100 / 50 constituent lists (never altered by Mid/Small-Cap enhancements)
+# Preserved Nifty 500 / 100 / 50 constituent lists (100% untouched)
 UNIVERSE_NIFTY500: List[str] = load_symbol_file("nifty500.txt") or list(BASE_COMPANY_NAMES.keys())
 _NIFTY500_RAW_SET: Set[str] = set(UNIVERSE_NIFTY500)
 _NIFTY500_CANON_SET: Set[str] = {canonical_symbol(s) for s in UNIVERSE_NIFTY500} | _NIFTY500_RAW_SET
@@ -250,11 +626,15 @@ if len(UNIVERSE_NIFTY100) < 100:
         if len(UNIVERSE_NIFTY100) >= 100:
             break
 
-_SEED_MIDCAP_SYMBOLS: List[str] = load_symbol_file("niftymidcap.txt")
-_SEED_SMALLCAP_SYMBOLS: List[str] = load_symbol_file("niftysmallcap.txt")
+# Exact user-specified Midcap 150, Smallcap 250, and MidSmallcap 400 lists
+_MIDCAP_150_SYMBOLS: List[str] = load_symbol_file("niftymidcap.txt")
+_SMALLCAP_250_SYMBOLS: List[str] = load_symbol_file("niftysmallcap.txt")
+_MIDSMALL_400_SYMBOLS: List[str] = load_symbol_file("niftymidsmall400.txt") or (
+    _MIDCAP_150_SYMBOLS + _SMALLCAP_250_SYMBOLS
+)
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Shared In-Memory Metadata, Classification & Disk Cache State
+# Shared In-Memory Metadata, Deduplicated Sections & Optional Display Cache
 # ═══════════════════════════════════════════════════════════════════════════
 _meta_lock = threading.RLock()
 _meta_refresh_lock = threading.Lock()
@@ -265,23 +645,23 @@ _meta_last_error: Optional[str] = None
 
 # Keyed by canonical symbol:
 #   {"symbol": str, "company": str, "market_cap_cr": float|None,
-#    "yf_avg_vol": float|None, "sebi_rank": int|None, "cap_tier": str|None, "source": str}
+#    "yf_avg_vol": float|None, "yf_avg_vol_10d": float|None, "source": str}
 _symbol_meta: Dict[str, Dict[str, Any]] = {}
-_nse_master_symbols: List[str] = []
 
-# Classified & deduplicated section lists (rebuilt whenever metadata changes)
+# Deduplicated section lists
 _classified_midcap: List[str] = []
 _classified_smallcap: List[str] = []
+_classified_midsmall400: List[str] = []
 _midcap_canon_set: Set[str] = set()
 _smallcap_canon_set: Set[str] = set()
-_largecap_canon_set: Set[str] = set()
+_midsmall400_canon_set: Set[str] = set()
 _all_tracked_symbols: List[str] = []
 
 
 def _seed_initial_symbols() -> None:
-    """Seeds symbol metadata with local files so lookups work prior to remote fetch."""
+    """Seeds symbol metadata with local constituent files so everything is ready on boot."""
     with _meta_lock:
-        for sym in UNIVERSE_NIFTY500 + _SEED_MIDCAP_SYMBOLS + _SEED_SMALLCAP_SYMBOLS:
+        for sym in UNIVERSE_NIFTY500 + _MIDCAP_150_SYMBOLS + _SMALLCAP_250_SYMBOLS + _MIDSMALL_400_SYMBOLS:
             canon = canonical_symbol(sym)
             if canon not in _symbol_meta:
                 _symbol_meta[canon] = {
@@ -290,130 +670,71 @@ def _seed_initial_symbols() -> None:
                     "market_cap_cr": None,
                     "yf_avg_vol": None,
                     "yf_avg_vol_10d": None,
-                    "sebi_rank": None,
-                    "cap_tier": None,
-                    "source": "seed",
+                    "source": "curated_csv",
                 }
         rebuild_classifications()
 
 
-def _passes_download_vol_prefilter(rec: Dict[str, Any]) -> bool:
-    """
-    Fast pre-filter avoiding 2-year OHLCV downloads for clearly illiquid micro-volume stocks
-    whose Yahoo 3M (<25k) and 10D (<40k) volumes make 20D avg > 1,00,000 mathematically unreachable.
-    Returns True whenever volume metadata is missing (tests / NSE-only fallback).
-    """
-    v3m = rec.get("yf_avg_vol")
-    v10d = rec.get("yf_avg_vol_10d")
-    if v3m is not None and float(v3m) < _PREFILTER_MIN_3M_VOL:
-        if v10d is None or float(v10d) < _PREFILTER_MIN_10D_VOL:
-            return False
-    return True
-
-
-def _vol_priority_key(rec: Dict[str, Any]) -> Tuple[int, float]:
-    """Sort key putting >=1L liquid candidates & unknown test symbols before lower-volume ones."""
-    v3m = rec.get("yf_avg_vol")
-    v10d = rec.get("yf_avg_vol_10d")
-    if v3m is None and v10d is None:
-        return (0, 0.0)
-    best = max(float(v3m or 0.0), float(v10d or 0.0))
-    return (0 if best >= MIN_ELIGIBLE_AVG_DAILY_VOL else 1, -best)
-
-
 def rebuild_classifications() -> None:
     """
-    Ranks all known NSE symbols with valid market_cap_cr descending and partitions them
-    by SEBI/AMFI rank rules, enforcing strict priority & canonical deduplication:
-      1. Nifty 500  (exact UNIVERSE_NIFTY500)
-      2. Mid-Cap    (SEBI rank 101–250, non-Nifty 500, MCap > ₹1,000 Cr)
-      3. Small-Cap  (SEBI rank 251+, non-Nifty 500 & non-Mid-Cap, MCap > ₹1,000 Cr)
-    Note: Full SEBI ranking runs across ALL known market-cap stocks first so ranks stay exact,
-    then dead micro-volume stocks (<25k shares) are skipped before heavy OHLCV downloads.
+    Partitions the curated NSE lists strictly by priority & canonical deduplication:
+      - Priority 1: Nifty 500        (nifty500.txt — completely untouched)
+      - Priority 2: Midcap 150       (niftymidcap.txt minus Nifty 500)
+      - Priority 3: Smallcap 250     (niftysmallcap.txt minus Nifty 500 & Midcap 150)
+      - Section 4:  MidSmallcap 400  (niftymidsmall400.txt minus Nifty 500)
+
+    No Market Cap or Avg Volume rejection filters are applied to Midcap/Smallcap/400.
     """
-    global _classified_midcap, _classified_smallcap
-    global _midcap_canon_set, _smallcap_canon_set, _largecap_canon_set, _all_tracked_symbols
+    global _classified_midcap, _classified_smallcap, _classified_midsmall400
+    global _midcap_canon_set, _smallcap_canon_set, _midsmall400_canon_set, _all_tracked_symbols
 
     with _meta_lock:
-        ranked_entries: List[Tuple[float, str]] = []
-        for canon, rec in _symbol_meta.items():
-            mcap = rec.get("market_cap_cr")
-            if mcap is not None and mcap > 0:
-                ranked_entries.append((float(mcap), canon))
-            else:
-                rec["sebi_rank"] = None
-                rec["cap_tier"] = None
-
-        ranked_entries.sort(key=lambda item: (-item[0], item[1]))
-
-        largecap_canon: Set[str] = set()
-        midcap_candidates: List[Tuple[float, str]] = []
-        smallcap_candidates: List[Tuple[float, str]] = []
-
-        for idx, (mcap_cr, canon) in enumerate(ranked_entries, start=1):
-            rec = _symbol_meta[canon]
-            rec["sebi_rank"] = idx
-            if idx <= SEBI_LARGECAP_MAX_RANK:
-                rec["cap_tier"] = "largecap"
-                largecap_canon.add(canon)
-            elif idx <= SEBI_MIDCAP_MAX_RANK:
-                rec["cap_tier"] = "midcap"
-                midcap_candidates.append((mcap_cr, canon))
-            else:
-                rec["cap_tier"] = "smallcap"
-                smallcap_candidates.append((mcap_cr, canon))
-
-        # Priority 1: Nifty 500 (exclusive ownership of all its symbols & canonical aliases)
+        # Priority 1: Nifty 500 owns all of its tickers and canonical aliases
         assigned_canon: Set[str] = set(_NIFTY500_CANON_SET)
 
-        # Priority 2: All Mid-Cap Stocks (SEBI rank 101–250, MCap > ₹1,000 Cr, not in Nifty 500)
-        midcap_ranked: List[Tuple[Tuple[int, float], str, str]] = []
+        # Priority 2: Midcap 150 (excluding Nifty 500)
+        midcap_list: List[str] = []
         midcap_set: Set[str] = set()
-        for mcap_cr, canon in midcap_candidates:
-            rec = _symbol_meta[canon]
-            if canon in assigned_canon or mcap_cr <= MIN_ELIGIBLE_MARKET_CAP_CR:
-                continue
-            disp_sym = rec.get("symbol") or canon
-            if disp_sym in _NIFTY500_RAW_SET or canonical_symbol(disp_sym) in assigned_canon:
+        for sym in _MIDCAP_150_SYMBOLS:
+            canon = canonical_symbol(sym)
+            if not canon or sym in _NIFTY500_RAW_SET or canon in assigned_canon:
                 continue
             assigned_canon.add(canon)
-            if not _passes_download_vol_prefilter(rec):
-                continue
             midcap_set.add(canon)
-            midcap_ranked.append((_vol_priority_key(rec), disp_sym, canon))
+            midcap_list.append(sym)
 
-        midcap_ranked.sort(key=lambda x: x[0])
-        midcap_list = [x[1] for x in midcap_ranked]
-
-        # Priority 3: All Small-Cap Stocks (SEBI rank 251+, MCap > ₹1,000 Cr, not in Nifty 500 or Mid-Cap)
-        smallcap_ranked: List[Tuple[Tuple[int, float], str, str]] = []
+        # Priority 3: Smallcap 250 (excluding Nifty 500 and Midcap 150)
+        smallcap_list: List[str] = []
         smallcap_set: Set[str] = set()
-        for mcap_cr, canon in smallcap_candidates:
-            rec = _symbol_meta[canon]
-            if canon in assigned_canon or mcap_cr <= MIN_ELIGIBLE_MARKET_CAP_CR:
-                continue
-            disp_sym = rec.get("symbol") or canon
-            if disp_sym in _NIFTY500_RAW_SET or canonical_symbol(disp_sym) in assigned_canon:
+        for sym in _SMALLCAP_250_SYMBOLS:
+            canon = canonical_symbol(sym)
+            if not canon or sym in _NIFTY500_RAW_SET or canon in assigned_canon:
                 continue
             assigned_canon.add(canon)
-            if not _passes_download_vol_prefilter(rec):
-                continue
             smallcap_set.add(canon)
-            smallcap_ranked.append((_vol_priority_key(rec), disp_sym, canon))
+            smallcap_list.append(sym)
 
-        smallcap_ranked.sort(key=lambda x: x[0])
-        smallcap_list = [x[1] for x in smallcap_ranked]
+        # Section 4: MidSmallcap 400 (all non-Nifty-500 symbols from the curated 400 list)
+        midsmall400_list: List[str] = []
+        midsmall400_set: Set[str] = set()
+        for sym in _MIDSMALL_400_SYMBOLS:
+            canon = canonical_symbol(sym)
+            if not canon or sym in _NIFTY500_RAW_SET or canon in _NIFTY500_CANON_SET or canon in midsmall400_set:
+                continue
+            midsmall400_set.add(canon)
+            midsmall400_list.append(sym)
 
-        _largecap_canon_set = largecap_canon
         _classified_midcap = midcap_list
         _classified_smallcap = smallcap_list
+        _classified_midsmall400 = midsmall400_list
         _midcap_canon_set = midcap_set
         _smallcap_canon_set = smallcap_set
+        _midsmall400_canon_set = midsmall400_set
 
-        # Combined tracked universe for candle caching: Nifty 500 + eligible Mid-Cap + eligible Small-Cap
+        # Combined tracked universe for candle caching (only ~575-590 total unique tickers!)
         tracked: List[str] = []
         seen_tracked: Set[str] = set()
-        for sym in UNIVERSE_NIFTY500 + midcap_list + smallcap_list:
+        for sym in UNIVERSE_NIFTY500 + midcap_list + smallcap_list + midsmall400_list:
             if sym not in seen_tracked:
                 seen_tracked.add(sym)
                 tracked.append(sym)
@@ -421,7 +742,7 @@ def rebuild_classifications() -> None:
 
 
 def load_metadata_cache() -> bool:
-    """Loads persisted NSE metadata & market-cap cache from disk if available."""
+    """Loads persisted Yahoo display Market Cap metadata cache from disk if available."""
     global _meta_last_updated_epoch
     target = None
     if os.path.exists(META_CACHE_GZ_FILE):
@@ -437,29 +758,29 @@ def load_metadata_cache() -> bool:
             payload = json.load(f)
         records = payload.get("symbols", {})
         saved_epoch = float(payload.get("saved_at_epoch") or 0.0)
-        master_list = payload.get("nse_master", [])
         with _meta_lock:
             for canon, rec in records.items():
                 if not isinstance(rec, dict):
                     continue
                 c_key = canonical_symbol(canon)
+                if c_key not in _symbol_meta:
+                    continue
+                existing = _symbol_meta[c_key]
+                comp = BASE_COMPANY_NAMES.get(c_key) or rec.get("company") or existing.get("company") or f"{c_key} Ltd."
                 _symbol_meta[c_key] = {
-                    "symbol": str(rec.get("symbol") or c_key).upper(),
-                    "company": str(rec.get("company") or f"{c_key} Ltd."),
+                    "symbol": str(existing.get("symbol") or rec.get("symbol") or c_key).upper(),
+                    "company": str(comp),
                     "market_cap_cr": float(rec["market_cap_cr"]) if rec.get("market_cap_cr") is not None else None,
                     "yf_avg_vol": float(rec["yf_avg_vol"]) if rec.get("yf_avg_vol") is not None else None,
                     "yf_avg_vol_10d": float(rec["yf_avg_vol_10d"]) if rec.get("yf_avg_vol_10d") is not None else None,
-                    "sebi_rank": int(rec["sebi_rank"]) if rec.get("sebi_rank") is not None else None,
-                    "cap_tier": rec.get("cap_tier"),
                     "source": rec.get("source", "cache"),
                 }
-            if master_list:
-                _nse_master_symbols[:] = [str(s).upper() for s in master_list if s]
             _meta_last_updated_epoch = saved_epoch
             rebuild_classifications()
         print(
-            f"Loaded NSE metadata cache ({len(_symbol_meta)} symbols; "
-            f"Mid-Cap={len(_classified_midcap)}, Small-Cap={len(_classified_smallcap)}) from {target}."
+            f"Loaded index metadata cache ({len(_symbol_meta)} symbols; "
+            f"Midcap150_excl={len(_classified_midcap)}, Smallcap250_excl={len(_classified_smallcap)}, "
+            f"MidSmall400_excl={len(_classified_midsmall400)})."
         )
         return True
     except Exception as exc:
@@ -468,16 +789,14 @@ def load_metadata_cache() -> bool:
 
 
 def save_metadata_cache() -> None:
-    """Atomically saves universe metadata & market-cap cache to disk."""
+    """Atomically saves universe display metadata cache to disk."""
     with _meta_lock:
         snapshot = {k: dict(v) for k, v in _symbol_meta.items()}
-        master_snap = list(_nse_master_symbols)
         saved_epoch = _meta_last_updated_epoch or time.time()
 
     payload = {
-        "schema_v": 1,
+        "schema_v": 2,
         "saved_at_epoch": saved_epoch,
-        "nse_master": master_snap,
         "symbols": snapshot,
     }
     target_path = META_CACHE_GZ_FILE if os.path.isdir(PERSISTENT_DIR) else META_FALLBACK_GZ_FILE
@@ -500,93 +819,10 @@ def save_metadata_cache() -> None:
         gc.collect()
 
 
-def _new_nse_session() -> requests.Session:
-    s = requests.Session()
-    s.headers.update({
-        "User-Agent": _BROWSER_UA,
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,application/json,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-        "Referer": "https://www.nseindia.com/",
-    })
-    return s
-
-
-def _fetch_nse_equity_list(session: requests.Session) -> Tuple[List[str], Dict[str, str]]:
-    """
-    Fetches all active regular NSE equity symbols & company names from official NSE EQUITY_L.csv,
-    supplemented with NSE broad index endpoints if available.
-    """
-    discovered: List[str] = []
-    seen: Set[str] = set()
-    companies: Dict[str, str] = {}
-
-    csv_urls = (
-        "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv",
-        "https://www.nseindia.com/content/equities/EQUITY_L.csv",
-    )
-    cookies_warmed = False
-
-    for url in csv_urls:
-        try:
-            resp = session.get(url, timeout=12)
-            if resp.status_code in (401, 403) and not cookies_warmed:
-                session.get("https://www.nseindia.com", timeout=8)
-                cookies_warmed = True
-                resp = session.get(url, timeout=12)
-            if resp.status_code == 200 and "SYMBOL" in resp.text[:300].upper():
-                reader = csv.DictReader(io.StringIO(resp.text))
-                for raw_row in reader:
-                    row = {(k or "").strip().upper(): (v or "").strip() for k, v in raw_row.items()}
-                    sym = row.get("SYMBOL", "").upper()
-                    series = row.get("SERIES", "EQ").upper()
-                    comp = row.get("NAME OF COMPANY", "")
-                    if not sym or series not in ("EQ", "BE"):
-                        continue
-                    if sym not in seen:
-                        seen.add(sym)
-                        discovered.append(sym)
-                    if comp and sym not in companies:
-                        companies[sym] = comp
-                if discovered:
-                    break
-        except Exception:
-            continue
-
-    # Supplemental NSE broad index discovery if CSV failed or missed latest constituent additions
-    if len(discovered) < 400:
-        try:
-            if not cookies_warmed:
-                session.get("https://www.nseindia.com", timeout=8)
-                cookies_warmed = True
-            for idx_name in ("NIFTY TOTAL MARKET", "NIFTY MIDCAP 150", "NIFTY SMALLCAP 250", "NIFTY MICROCAP 250"):
-                r = session.get(
-                    "https://www.nseindia.com/api/equity-stockIndices",
-                    params={"index": idx_name},
-                    timeout=10,
-                )
-                if r.status_code == 200:
-                    data = r.json()
-                    for item in data.get("data", []):
-                        sym = str(item.get("symbol") or "").strip().upper()
-                        if not sym or sym.startswith("NIFTY"):
-                            continue
-                        if sym not in seen:
-                            seen.add(sym)
-                            discovered.append(sym)
-                        meta = item.get("meta") or {}
-                        comp = str(meta.get("companyName") or "").strip()
-                        if comp and sym not in companies:
-                            companies[sym] = comp
-        except Exception:
-            pass
-
-    return discovered, companies
-
-
 def _init_yahoo_crumb_session() -> Tuple[Optional[requests.Session], Optional[str]]:
     """Initializes a pooled Yahoo Finance session with valid cookies and crumb token."""
     s = requests.Session()
-    adapter = requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=1)
+    adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=1)
     s.mount("https://", adapter)
     s.mount("http://", adapter)
     s.headers.update({
@@ -616,11 +852,11 @@ def _init_yahoo_crumb_session() -> Tuple[Optional[requests.Session], Optional[st
 def _fetch_yahoo_market_caps(
     symbols: List[str],
     batch_size: int = 100,
-    max_workers: int = 5,
+    max_workers: int = 4,
 ) -> Dict[str, Dict[str, Any]]:
     """
-    Concurrently fetches marketCap (INR Crore), 3M/10D averageDailyVolume, and company names
-    in batches of 100 using Yahoo Finance v7 quote endpoint with cookie+crumb auth and host failover.
+    Concurrently fetches display Market Cap (INR Cr) & Yahoo volume in batches of 100
+    strictly for the curated tracked tickers (typically ~5–6 fast batches total).
     """
     results: Dict[str, Dict[str, Any]] = {}
     if not symbols:
@@ -630,7 +866,6 @@ def _fetch_yahoo_market_caps(
     if yf_session is None or not crumb:
         return results
 
-    # Build unique .NS ticker list keyed by canonical symbol
     canon_list: List[str] = []
     seen_c: Set[str] = set()
     for sym in symbols:
@@ -672,10 +907,10 @@ def _fetch_yahoo_market_caps(
                                 state["crumb"] = new_crumb
                         continue
                 if resp.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(0.25 + random.uniform(0.05, 0.25))
+                    time.sleep(0.2 + random.uniform(0.05, 0.2))
                     continue
             except Exception:
-                time.sleep(0.15)
+                time.sleep(0.1)
 
         if not payload:
             return chunk_out
@@ -729,62 +964,11 @@ def _fetch_yahoo_market_caps(
     return results
 
 
-def _fetch_nse_quote_mcap_fallback(
-    session: requests.Session,
-    missing_symbols: List[str],
-    max_requests: int = 24,
-) -> Dict[str, float]:
-    """
-    Bounded concurrent fallback using NSE /api/quote-equity for high-priority non-Nifty-500
-    symbols missing Yahoo marketCap, computing Market Cap (Cr) = lastPrice * issuedSize / 1e7.
-    """
-    out: Dict[str, float] = {}
-    targets = [s for s in missing_symbols if s][:max_requests]
-    if not targets:
-        return out
-    try:
-        session.get("https://www.nseindia.com", timeout=5)
-    except Exception:
-        return out
-
-    cookie_snap = session.cookies.get_dict()
-    hdrs_snap = dict(session.headers)
-
-    def _fetch_one(sym: str) -> Tuple[str, Optional[float]]:
-        try:
-            r = requests.get(
-                "https://www.nseindia.com/api/quote-equity",
-                params={"symbol": sym},
-                headers=hdrs_snap,
-                cookies=cookie_snap,
-                timeout=4,
-            )
-            if r.status_code != 200:
-                return sym, None
-            data = r.json()
-            issued = (data.get("securityInfo") or {}).get("issuedSize")
-            price_info = data.get("priceInfo") or {}
-            px = price_info.get("lastPrice") or price_info.get("previousClose")
-            if issued and px:
-                mcap_cr = round((float(issued) * float(px)) / 1e7, 2)
-                if mcap_cr > 0:
-                    return sym, mcap_cr
-        except Exception:
-            pass
-        return sym, None
-
-    with ThreadPoolExecutor(max_workers=4) as executor:
-        for sym, mcap_cr in executor.map(_fetch_one, targets):
-            if mcap_cr is not None:
-                out[canonical_symbol(sym)] = mcap_cr
-    return out
-
-
 def refresh_universe_metadata(force: bool = False) -> bool:
     """
-    Fetches NSE equity master + bulk Yahoo market capitalizations (with NSE quote fallback),
-    recomputes SEBI rank classifications & section deduplication, and persists cache.
-    Returns True if metadata was updated.
+    Lightweight non-blocking display enrichment: fetches Yahoo Market Cap (INR Cr) ONLY for
+    tracked Nifty 500 / Midcap 150 / Smallcap 250 / MidSmallcap 400 tickers (~6 batches total).
+    Never downloads NSE EQUITY_L.csv and never alters index constituent membership.
     """
     global _meta_last_updated_epoch, _meta_last_attempt_epoch, _meta_last_error
 
@@ -800,59 +984,27 @@ def refresh_universe_metadata(force: bool = False) -> bool:
                 return False
 
         _meta_last_attempt_epoch = now_ts
-        nse_sess = _new_nse_session()
-        nse_syms, nse_companies = _fetch_nse_equity_list(nse_sess)
-
-        # Merge full candidate symbol pool: Nifty 500 first (preserves canonical display names), then NSE master & seed files
-        with _meta_lock:
-            pool_raw = list(UNIVERSE_NIFTY500) + list(nse_syms) + list(_SEED_MIDCAP_SYMBOLS) + list(_SEED_SMALLCAP_SYMBOLS)
-            for k, rec in _symbol_meta.items():
-                pool_raw.append(rec.get("symbol") or k)
-
-        dedup_pool: List[str] = []
-        seen_c: Set[str] = set()
-        for s in pool_raw:
-            c = canonical_symbol(s)
-            if c and c not in seen_c:
-                seen_c.add(c)
-                dedup_pool.append(s if s in _NIFTY500_RAW_SET else c)
-
-        yf_quotes = _fetch_yahoo_market_caps(dedup_pool)
-        if not yf_quotes and not nse_syms:
-            _meta_last_error = "Remote market-cap and NSE equity list fetch unavailable."
+        tracked = get_all_tracked_symbols()
+        yf_quotes = _fetch_yahoo_market_caps(tracked)
+        if not yf_quotes:
+            _meta_last_error = "Yahoo Finance quote metadata temporarily unavailable."
             return False
 
-        # Fallback only for non-Nifty-500 priority seed symbols missing Yahoo marketCap (when Yahoo worked partially)
-        missing_priority = [
-            s for s in (_SEED_MIDCAP_SYMBOLS + _SEED_SMALLCAP_SYMBOLS)
-            if canonical_symbol(s) not in _NIFTY500_CANON_SET
-            and (canonical_symbol(s) not in yf_quotes or yf_quotes[canonical_symbol(s)].get("market_cap_cr") is None)
-        ] if yf_quotes else []
-        nse_mcap_fallback = _fetch_nse_quote_mcap_fallback(nse_sess, missing_priority) if missing_priority else {}
-
         with _meta_lock:
-            if nse_syms:
-                _nse_master_symbols[:] = nse_syms
-
-            for s in dedup_pool:
+            for s in tracked:
                 canon = canonical_symbol(s)
                 existing = _symbol_meta.get(canon, {})
                 yf_rec = yf_quotes.get(canon, {})
                 comp = (
                     BASE_COMPANY_NAMES.get(s)
                     or BASE_COMPANY_NAMES.get(canon)
-                    or nse_companies.get(s)
-                    or nse_companies.get(canon)
-                    or yf_rec.get("company")
                     or existing.get("company")
+                    or yf_rec.get("company")
                     or f"{canon} Ltd."
                 )
                 mcap_cr = yf_rec.get("market_cap_cr")
                 if mcap_cr is None:
-                    mcap_cr = nse_mcap_fallback.get(canon)
-                if mcap_cr is None:
                     mcap_cr = existing.get("market_cap_cr")
-
                 yf_avg_vol = yf_rec.get("yf_avg_vol")
                 if yf_avg_vol is None:
                     yf_avg_vol = existing.get("yf_avg_vol")
@@ -860,50 +1012,34 @@ def refresh_universe_metadata(force: bool = False) -> bool:
                 if yf_avg_vol_10d is None:
                     yf_avg_vol_10d = existing.get("yf_avg_vol_10d")
 
-                disp_sym = s if s in _NIFTY500_RAW_SET else (canon if canon in nse_companies else existing.get("symbol") or s)
                 _symbol_meta[canon] = {
-                    "symbol": disp_sym,
+                    "symbol": existing.get("symbol") or s,
                     "company": comp,
                     "market_cap_cr": mcap_cr,
                     "yf_avg_vol": yf_avg_vol,
                     "yf_avg_vol_10d": yf_avg_vol_10d,
-                    "sebi_rank": existing.get("sebi_rank"),
-                    "cap_tier": existing.get("cap_tier"),
-                    "source": "yahoo+nse" if yf_rec.get("market_cap_cr") is not None else (
-                        "nse_quote" if canon in nse_mcap_fallback else existing.get("source", "seed")
-                    ),
+                    "source": "yahoo_quote" if yf_rec.get("market_cap_cr") is not None else existing.get("source", "curated_csv"),
                 }
 
-            if yf_quotes or nse_mcap_fallback:
-                _meta_last_updated_epoch = time.time()
-                _meta_last_error = None
-            else:
-                _meta_last_error = "Market-cap quotes unavailable from Yahoo Finance."
-            rebuild_classifications()
+            _meta_last_updated_epoch = time.time()
+            _meta_last_error = None
 
-        if yf_quotes or nse_mcap_fallback:
-            save_metadata_cache()
-        print(
-            f"NSE metadata refreshed ({len(_symbol_meta)} symbols; "
-            f"Mid-Cap={len(_classified_midcap)}, Small-Cap={len(_classified_smallcap)})."
-        )
-        return bool(yf_quotes or nse_mcap_fallback)
+        save_metadata_cache()
+        return True
     except Exception as exc:
         _meta_last_error = str(exc)
-        print(f"Warning: Metadata refresh error: {exc}")
         return False
     finally:
         _meta_refresh_lock.release()
 
 
 def ensure_metadata_warm(blocking: bool = False, on_complete: Optional[Any] = None) -> None:
-    """Ensures NSE universe & market-cap metadata are populated (non-blocking by default)."""
+    """Refreshes optional display Market Cap metadata in the background (non-blocking)."""
     global _meta_bg_active
     now_ts = time.time()
     is_stale = (
         _meta_last_updated_epoch <= 0
         or (now_ts - _meta_last_updated_epoch) >= META_REFRESH_TTL_SEC
-        or (len(_classified_midcap) == 0 and len(_classified_smallcap) == 0)
     )
     if not is_stale:
         return
@@ -936,7 +1072,7 @@ def ensure_metadata_warm(blocking: bool = False, on_complete: Optional[Any] = No
 
 
 def get_universe(index_param: str) -> List[str]:
-    """Returns the active symbol list for the requested scanner section/index."""
+    """Returns the active symbol list for the requested scanner section."""
     norm = normalize_index_param(index_param)
     with _meta_lock:
         if norm == "nifty50":
@@ -947,17 +1083,19 @@ def get_universe(index_param: str) -> List[str]:
             return list(_classified_midcap)
         if norm == "smallcap":
             return list(_classified_smallcap)
+        if norm == "midsmall400":
+            return list(_classified_midsmall400)
         return list(UNIVERSE_NIFTY500)
 
 
 def get_all_tracked_symbols() -> List[str]:
-    """Returns deduplicated union of Nifty 500 + eligible Mid-Cap + eligible Small-Cap symbols."""
+    """Returns deduplicated union of Nifty 500 + curated Midcap 150 / Smallcap 250 / MidSmallcap 400."""
     with _meta_lock:
         return list(_all_tracked_symbols)
 
 
 def get_symbol_section(symbol: str) -> str:
-    """Returns canonical priority section ('nifty500', 'midcap', 'smallcap', or 'other')."""
+    """Returns canonical priority section ('nifty500', 'midcap', 'smallcap', 'midsmall400', or 'other')."""
     sym_u = (symbol or "").strip().upper()
     canon = canonical_symbol(sym_u)
     if sym_u in _NIFTY500_RAW_SET or canon in _NIFTY500_CANON_SET:
@@ -967,31 +1105,28 @@ def get_symbol_section(symbol: str) -> str:
             return "midcap"
         if canon in _smallcap_canon_set:
             return "smallcap"
+        if canon in _midsmall400_canon_set:
+            return "midsmall400"
     return "other"
 
 
 def get_download_priority_key(symbol: str) -> Tuple[int, float]:
     """
-    Orders background candle downloads so small high-impact universes complete first:
-      0: Mid-Cap (smallest set, finishes in seconds)
-      1: Nifty 500
-      2: Small-Cap with >=1L avg volume (or unknown)
-      3: Lower-volume Small-Cap candidates
+    Downloads uncached Midcap 150 & Smallcap 250 tickers (~75-85 symbols total) before Nifty 500 deltas,
+    so new index sections become ready within seconds.
     """
-    canon = canonical_symbol(symbol)
     sec = get_symbol_section(symbol)
     if sec == "midcap":
         return (0, 0.0)
-    if sec == "nifty500":
+    if sec in ("smallcap", "midsmall400"):
         return (1, 0.0)
-    with _meta_lock:
-        rec = _symbol_meta.get(canon) or {}
-        v_tier, neg_v = _vol_priority_key(rec)
-    return (2 + v_tier, neg_v)
+    if sec == "nifty500":
+        return (2, 0.0)
+    return (3, 0.0)
 
 
 def get_company_name(symbol: str) -> str:
-    """Resolves human-readable company name from base map or cached NSE/Yahoo metadata."""
+    """Resolves human-readable company name from curated CSV map or cached Yahoo metadata."""
     sym = (symbol or "").strip().upper()
     if sym in BASE_COMPANY_NAMES:
         return BASE_COMPANY_NAMES[sym]
@@ -1006,7 +1141,7 @@ def get_company_name(symbol: str) -> str:
 
 
 def get_symbol_metadata(symbol: str) -> Dict[str, Any]:
-    """Returns metadata dict (market_cap_cr, sebi_rank, cap_tier, company, yf_avg_vol) for a symbol."""
+    """Returns display metadata dict (market_cap_cr, company, yf_avg_vol) for a symbol."""
     canon = canonical_symbol(symbol)
     with _meta_lock:
         rec = _symbol_meta.get(canon)
@@ -1031,49 +1166,43 @@ def passes_section_eligibility(
     seen_canon: Optional[Set[str]] = None,
 ) -> Tuple[bool, Optional[str]]:
     """
-    Enforces section priority, canonical-symbol deduplication, Market Cap > ₹1,000 Cr,
-    and 20-day Average Daily Volume > 1,00,000 shares for Mid-Cap and Small-Cap sections.
+    Enforces strict section priority & canonical NSE-symbol deduplication across sections:
+      - Nifty 500 ('nifty500', 'nifty100', 'nifty50'): completely preserved untouched.
+      - Midcap 150 ('midcap'): excludes Nifty 500 & canonical aliases.
+      - Smallcap 250 ('smallcap'): excludes Nifty 500 & Midcap 150 & canonical aliases.
+      - MidSmallcap 400 ('midsmall400'): non-Nifty-500 subset of curated 400 list, canonically deduplicated.
 
-    Nifty 500 ('nifty500', 'nifty100', 'nifty50') is preserved completely unchanged.
+    Does NOT reject stocks based on Market Capitalization or extra share-volume cutoffs.
     """
     norm = normalize_index_param(index_param)
     sym_upper = (symbol or "").strip().upper()
     canon = canonical_symbol(sym_upper)
 
-    if norm not in ("midcap", "smallcap"):
+    if norm not in ("midcap", "smallcap", "midsmall400"):
         if seen_canon is not None:
             if canon in seen_canon:
                 return False, "Duplicate symbol."
             seen_canon.add(canon)
         return True, None
 
-    # 1. Strict Priority Deduplication: Nifty 500 > Mid-Cap > Small-Cap
+    # 1. Strict Priority 1 Guard: Nifty 500 stocks NEVER appear in Midcap/Smallcap/400
     if sym_upper in _NIFTY500_RAW_SET or canon in _NIFTY500_CANON_SET:
         return False, "Excluded: belongs to Nifty 500 (Priority 1)."
 
     with _meta_lock:
         if norm == "smallcap" and canon in _midcap_canon_set:
-            return False, "Excluded: belongs to Mid-Cap (Priority 2)."
-        rec = _symbol_meta.get(canon) or {}
-        cap_tier = rec.get("cap_tier")
-        mcap_cr = rec.get("market_cap_cr")
+            return False, "Excluded: belongs to Midcap 150 (Priority 2)."
+        allowed_set = (
+            _midcap_canon_set if norm == "midcap"
+            else (_smallcap_canon_set if norm == "smallcap" else _midsmall400_canon_set)
+        )
 
-    if seen_canon is not None and canon in seen_canon:
-        return False, "Excluded: duplicate canonical NSE symbol."
-
-    if cap_tier != norm:
-        return False, f"Excluded: SEBI classification '{cap_tier}' != '{norm}'."
-
-    # 2. Strict Market Capitalization > ₹1,000 Crore
-    if mcap_cr is None or float(mcap_cr) <= MIN_ELIGIBLE_MARKET_CAP_CR:
-        return False, f"Excluded: Market Cap {mcap_cr} Cr <= ₹{MIN_ELIGIBLE_MARKET_CAP_CR:.0f} Cr minimum."
-
-    # 3. Strict 20-day Average Daily Trading Volume > 1,00,000 shares
-    avg_vol = compute_avg_daily_volume(daily_candles)
-    if avg_vol <= MIN_ELIGIBLE_AVG_DAILY_VOL:
-        return False, f"Excluded: Avg Daily Volume {avg_vol:.0f} <= {MIN_ELIGIBLE_AVG_DAILY_VOL:,} shares."
+    if canon not in allowed_set:
+        return False, f"Excluded: symbol not in curated {norm} universe."
 
     if seen_canon is not None:
+        if canon in seen_canon:
+            return False, "Excluded: duplicate canonical NSE symbol."
         seen_canon.add(canon)
     return True, None
 
@@ -1087,17 +1216,19 @@ def get_metadata_summary() -> Dict[str, Any]:
             "nifty500_count": len(UNIVERSE_NIFTY500),
             "midcap_count": len(_classified_midcap),
             "smallcap_count": len(_classified_smallcap),
+            "midsmall400_count": len(_classified_midsmall400),
+            "total_tracked_symbols": len(_all_tracked_symbols),
             "total_nse_symbols": total_known,
             "mcap_known_count": mcap_known,
             "mcap_missing_count": total_known - mcap_known,
-            "meta_ready": mcap_known > 0,
+            "meta_ready": True,
             "meta_bg_active": _meta_bg_active,
             "meta_last_error": _meta_last_error,
         }
 
 
 def set_symbol_metadata_for_test(records: Dict[str, Dict[str, Any]], replace: bool = True) -> None:
-    """Test helper to deterministically populate symbol market-cap metadata and rebuild ranks."""
+    """Test helper to populate optional market-cap/company display metadata deterministically."""
     global _meta_last_updated_epoch
     with _meta_lock:
         if replace:
@@ -1112,14 +1243,12 @@ def set_symbol_metadata_for_test(records: Dict[str, Dict[str, Any]], replace: bo
                 "market_cap_cr": float(mcap) if mcap is not None else None,
                 "yf_avg_vol": float(rec["yf_avg_vol"]) if rec.get("yf_avg_vol") is not None else None,
                 "yf_avg_vol_10d": float(rec["yf_avg_vol_10d"]) if rec.get("yf_avg_vol_10d") is not None else None,
-                "sebi_rank": None,
-                "cap_tier": None,
                 "source": "test",
             }
         _meta_last_updated_epoch = time.time()
         rebuild_classifications()
 
 
-# Initialize from seed files + persisted disk cache on import
+# Initialize all curated sections immediately from local files, then restore optional MCap display cache
 _seed_initial_symbols()
 load_metadata_cache()

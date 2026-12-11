@@ -495,8 +495,9 @@
           </svg>
           <select id="indexSelector" aria-label="Select stock universe">
             <option value="nifty500">Nifty 500</option>
-            <option value="midcap">All Mid-Cap Stocks</option>
-            <option value="smallcap">All Small-Cap Stocks</option>
+            <option value="midcap">Midcap 150</option>
+            <option value="smallcap">Smallcap 250</option>
+            <option value="midsmall400">MidSmallcap 400</option>
           </select>
         </label>
 
@@ -532,17 +533,20 @@
       <span id="cachePctText" class="font-mono" style="font-weight:700;font-size:0.75rem;">0%</span>
     </div>
 
-    <!-- Universe Sections: Nifty 500 | All Mid-Cap Stocks | All Small-Cap Stocks -->
+    <!-- Universe Sections: Nifty 500 | Midcap 150 | Smallcap 250 | MidSmallcap 400 -->
     <div class="flex flex-wrap items-center justify-between gap-2" aria-label="Stock universe sections">
       <div class="tv-seg-control" id="universeSectionTabs">
         <button type="button" class="tv-seg-btn active" data-universe="nifty500" onclick="selectUniverse('nifty500')">
           Nifty 500 <span id="u-cnt-nifty500" class="font-mono" style="opacity:0.75;">(—)</span>
         </button>
-        <button type="button" class="tv-seg-btn" data-universe="midcap" onclick="selectUniverse('midcap')" title="SEBI Rank 101–250 • MCap > ₹1,000 Cr • Avg Vol > 1,00,000 • Excludes Nifty 500">
-          All Mid-Cap Stocks <span id="u-cnt-midcap" class="font-mono" style="opacity:0.75;">(—)</span>
+        <button type="button" class="tv-seg-btn" data-universe="midcap" onclick="selectUniverse('midcap')" title="Priority 2: Midcap 150 constituents excluding Nifty 500">
+          Midcap 150 <span id="u-cnt-midcap" class="font-mono" style="opacity:0.75;">(—)</span>
         </button>
-        <button type="button" class="tv-seg-btn" data-universe="smallcap" onclick="selectUniverse('smallcap')" title="SEBI Rank 251+ • MCap > ₹1,000 Cr • Avg Vol > 1,00,000 • Excludes Nifty 500 & Mid-Cap">
-          All Small-Cap Stocks <span id="u-cnt-smallcap" class="font-mono" style="opacity:0.75;">(—)</span>
+        <button type="button" class="tv-seg-btn" data-universe="smallcap" onclick="selectUniverse('smallcap')" title="Priority 3: Smallcap 250 constituents excluding Nifty 500 & Midcap 150">
+          Smallcap 250 <span id="u-cnt-smallcap" class="font-mono" style="opacity:0.75;">(—)</span>
+        </button>
+        <button type="button" class="tv-seg-btn" data-universe="midsmall400" onclick="selectUniverse('midsmall400')" title="Combined non-Nifty 500 stocks from Midcap 150 & Smallcap 250">
+          MidSmallcap 400 <span id="u-cnt-midsmall400" class="font-mono" style="opacity:0.75;">(—)</span>
         </button>
       </div>
       <span id="universeEligibilityNote" style="font-size:0.75rem;color:var(--tv-muted);">
@@ -880,9 +884,11 @@
         const noteEl = document.getElementById("universeEligibilityNote");
         if (noteEl) {
           if (currentIndex === "midcap") {
-            noteEl.textContent = "Priority 2: All Mid-Cap Stocks • MCap > ₹1,000 Cr • Avg Vol > 1,00,000 • Excludes Nifty 500";
+            noteEl.textContent = "Priority 2: Midcap 150 • Excludes Nifty 500";
           } else if (currentIndex === "smallcap") {
-            noteEl.textContent = "Priority 3: All Small-Cap Stocks • MCap > ₹1,000 Cr • Avg Vol > 1,00,000 • Excludes Nifty 500 & Mid-Cap";
+            noteEl.textContent = "Priority 3: Smallcap 250 • Excludes Nifty 500 & Midcap 150";
+          } else if (currentIndex === "midsmall400") {
+            noteEl.textContent = "Combined Non-Nifty 500 • Midcap 150 + Smallcap 250";
           } else {
             noteEl.textContent = "Priority 1: Nifty 500 Constituents";
           }
@@ -938,18 +944,18 @@
           const elN = document.getElementById("u-cnt-nifty500");
           const elM = document.getElementById("u-cnt-midcap");
           const elS = document.getElementById("u-cnt-smallcap");
+          const el4 = document.getElementById("u-cnt-midsmall400");
           if (elN && uc.nifty500 != null) elN.textContent = `(${uc.nifty500})`;
           if (elM && uc.midcap != null) elM.textContent = `(${uc.midcap})`;
           if (elS && uc.smallcap != null) elS.textContent = `(${uc.smallcap})`;
+          if (el4 && uc.midsmall400 != null) el4.textContent = `(${uc.midsmall400})`;
         }
 
         isCacheWarming = !res.ready || res.bg_active;
         if (!res.ready && banner && fill && pctText) {
           banner.classList.remove("hidden");
           if (bannerLbl) {
-            bannerLbl.textContent = (res.meta_bg_active || !res.meta_ready)
-              ? "Fetching NSE equity list & market-cap classification..."
-              : "Downloading NSE market data...";
+            bannerLbl.textContent = `Downloading ${getSectionTitle(currentIndex)} OHLCV data...`;
           }
           fill.style.width = `${res.pct}%`;
           pctText.textContent = `${res.cached}/${res.total} (${res.pct}%)`;
@@ -965,10 +971,8 @@
           funnelEl.textContent = parts.join(" • ");
           if (res.perm_failed_sample && res.perm_failed_sample.length > 0) {
             funnelEl.title = `Sample Yahoo 404/no-data tickers: ${res.perm_failed_sample.join(", ")}`;
-          } else if (currentIndex === "midcap" || currentIndex === "smallcap") {
-            funnelEl.title = "Eligible stocks with MCap > ₹1,000 Cr, 20D Avg Vol > 1,00,000 shares, and active liquidity filters";
           } else {
-            funnelEl.title = "NSE stocks cached & eligible after liquidity filters (CMP ≥ ₹30 and 20D avg turnover ≥ ₹2 Cr)";
+            funnelEl.title = "NSE stocks cached & eligible after scanner strategy & liquidity rules (CMP ≥ ₹30 and 20D avg turnover ≥ ₹2 Cr)";
           }
         }
       }
@@ -1396,8 +1400,9 @@
       }
 
       function getSectionTitle(idx) {
-        if (idx === "midcap") return "All Mid-Cap Stocks";
-        if (idx === "smallcap") return "All Small-Cap Stocks";
+        if (idx === "midcap") return "Midcap 150";
+        if (idx === "smallcap") return "Smallcap 250";
+        if (idx === "midsmall400") return "MidSmallcap 400";
         return "Nifty 500";
       }
 
