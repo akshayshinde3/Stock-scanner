@@ -206,3 +206,11 @@ DC_RETEST_LOOKBACK_MIN = 2
 DC_RETEST_LOOKBACK_MAX = 10
 DC_FORMING_BAND_PCT = 0.024                 # Near to Breakout within -2.4% below upper channel
 DC_FORMING_MIN_CONFIDENCE = 79              # Strictly limited high-conviction forming list
+
+# ═══════════════════════════════════════════════════════════════════════════
+# 8. MID-CAP & SMALL-CAP UNIVERSE ELIGIBILITY CONSTANTS
+# ═══════════════════════════════════════════════════════════════════════════
+MIN_ELIGIBLE_MARKET_CAP_CR = 1000.0         # Strictly > ₹1,000 Crore
+MIN_ELIGIBLE_AVG_DAILY_VOL = 100_000        # Strictly > 1,00,000 shares (20D avg)
+SEBI_LARGECAP_MAX_RANK = 100                # SEBI Rank 1–100: Large-Cap
+SEBI_MIDCAP_MAX_RANK = 250                  # SEBI Rank 101–250: Mid-Cap; 251+: Small-Cap

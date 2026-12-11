@@ -495,10 +495,8 @@
           </svg>
           <select id="indexSelector" aria-label="Select stock universe">
             <option value="nifty500">Nifty 500</option>
-            <option value="nifty100">Nifty 100</option>
-            <option value="nifty50">Nifty 50</option>
-            <option value="midcap">Midcap</option>
-            <option value="smallcap">Smallcap</option>
+            <option value="midcap">All Mid-Cap Stocks</option>
+            <option value="smallcap">All Small-Cap Stocks</option>
           </select>
         </label>
 
@@ -527,11 +525,29 @@
 
     <!-- Cold-Start Cache Download Banner -->
     <div id="cacheBanner" class="cache-banner hidden">
-      <span style="font-weight:600;">Downloading NSE market data...</span>
+      <span id="cacheBannerLabel" style="font-weight:600;">Downloading NSE market data...</span>
       <div class="cache-bar-track">
         <div id="cacheBarFill" class="cache-bar-fill" style="width:0%"></div>
       </div>
       <span id="cachePctText" class="font-mono" style="font-weight:700;font-size:0.75rem;">0%</span>
+    </div>
+
+    <!-- Universe Sections: Nifty 500 | All Mid-Cap Stocks | All Small-Cap Stocks -->
+    <div class="flex flex-wrap items-center justify-between gap-2" aria-label="Stock universe sections">
+      <div class="tv-seg-control" id="universeSectionTabs">
+        <button type="button" class="tv-seg-btn active" data-universe="nifty500" onclick="selectUniverse('nifty500')">
+          Nifty 500 <span id="u-cnt-nifty500" class="font-mono" style="opacity:0.75;">(—)</span>
+        </button>
+        <button type="button" class="tv-seg-btn" data-universe="midcap" onclick="selectUniverse('midcap')" title="SEBI Rank 101–250 • MCap > ₹1,000 Cr • Avg Vol > 1,00,000 • Excludes Nifty 500">
+          All Mid-Cap Stocks <span id="u-cnt-midcap" class="font-mono" style="opacity:0.75;">(—)</span>
+        </button>
+        <button type="button" class="tv-seg-btn" data-universe="smallcap" onclick="selectUniverse('smallcap')" title="SEBI Rank 251+ • MCap > ₹1,000 Cr • Avg Vol > 1,00,000 • Excludes Nifty 500 & Mid-Cap">
+          All Small-Cap Stocks <span id="u-cnt-smallcap" class="font-mono" style="opacity:0.75;">(—)</span>
+        </button>
+      </div>
+      <span id="universeEligibilityNote" style="font-size:0.75rem;color:var(--tv-muted);">
+        Priority 1: Nifty 500 Constituents
+      </span>
     </div>
 
     <!-- Daily & Weekly Switch + Formation Count -->
@@ -716,6 +732,12 @@
       }
 
       const fmt = (n) => (n == null || isNaN(n) ? "—" : Number(n).toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 }));
+      const fmtMcapCr = (cr) => {
+        if (cr == null || isNaN(cr) || Number(cr) <= 0) return "—";
+        const n = Number(cr);
+        if (n >= 1e5) return `₹${(n / 1e5).toFixed(2)}L Cr`;
+        return `₹${Math.round(n).toLocaleString("en-IN")} Cr`;
+      };
       const fmtVolIn = (v) => {
         if (v == null || isNaN(v) || Number(v) <= 0) return "—";
         const n = Number(v);
@@ -844,16 +866,58 @@
       let cacheCheckTimer = null;
       let lastObservedCached = -1;
 
+      function syncUniverseUi() {
+        const sel = document.getElementById("indexSelector");
+        if (sel && sel.value !== currentIndex) sel.value = currentIndex;
+        document.querySelectorAll("#universeSectionTabs .tv-seg-btn").forEach(btn => {
+          btn.classList.toggle("active", btn.dataset.universe === currentIndex);
+        });
+        const noteEl = document.getElementById("universeEligibilityNote");
+        if (noteEl) {
+          if (currentIndex === "midcap") {
+            noteEl.textContent = "Priority 2: All Mid-Cap Stocks • MCap > ₹1,000 Cr • Avg Vol > 1,00,000 • Excludes Nifty 500";
+          } else if (currentIndex === "smallcap") {
+            noteEl.textContent = "Priority 3: All Small-Cap Stocks • MCap > ₹1,000 Cr • Avg Vol > 1,00,000 • Excludes Nifty 500 & Mid-Cap";
+          } else {
+            noteEl.textContent = "Priority 1: Nifty 500 Constituents";
+          }
+        }
+      }
+
+      window.selectUniverse = function (idxVal) {
+        if (!idxVal || idxVal === currentIndex) return;
+        currentIndex = idxVal;
+        lastObservedCached = -1;
+        syncUniverseUi();
+        loadAllData(false);
+      };
+
       function syncCacheTelemetry(res) {
         if (!res) return;
         const banner = document.getElementById("cacheBanner");
+        const bannerLbl = document.getElementById("cacheBannerLabel");
         const fill = document.getElementById("cacheBarFill");
         const pctText = document.getElementById("cachePctText");
         const funnelEl = document.getElementById("cacheFunnelText");
 
+        if (res.universe_counts) {
+          const uc = res.universe_counts;
+          const elN = document.getElementById("u-cnt-nifty500");
+          const elM = document.getElementById("u-cnt-midcap");
+          const elS = document.getElementById("u-cnt-smallcap");
+          if (elN && uc.nifty500 != null) elN.textContent = `(${uc.nifty500})`;
+          if (elM && uc.midcap != null) elM.textContent = `(${uc.midcap})`;
+          if (elS && uc.smallcap != null) elS.textContent = `(${uc.smallcap})`;
+        }
+
         isCacheWarming = !res.ready || res.bg_active;
         if (!res.ready && banner && fill && pctText) {
           banner.classList.remove("hidden");
+          if (bannerLbl) {
+            bannerLbl.textContent = (res.meta_bg_active || !res.meta_ready)
+              ? "Fetching NSE equity list & market-cap classification..."
+              : "Downloading NSE market data...";
+          }
           fill.style.width = `${res.pct}%`;
           pctText.textContent = `${res.cached}/${res.total} (${res.pct}%)`;
         } else if (banner) {
@@ -868,6 +932,8 @@
           funnelEl.textContent = parts.join(" • ");
           if (res.perm_failed_sample && res.perm_failed_sample.length > 0) {
             funnelEl.title = `Sample Yahoo 404/no-data tickers: ${res.perm_failed_sample.join(", ")}`;
+          } else if (currentIndex === "midcap" || currentIndex === "smallcap") {
+            funnelEl.title = "Eligible stocks with MCap > ₹1,000 Cr, 20D Avg Vol > 1,00,000 shares, and active liquidity filters";
           } else {
             funnelEl.title = "NSE stocks cached & eligible after liquidity filters (CMP ≥ ₹30 and 20D avg turnover ≥ ₹2 Cr)";
           }
@@ -974,7 +1040,7 @@
         const tbody = document.getElementById("tableBody");
         if (tbody && !loadedKeys.has(cacheKey)) {
           if (!tbody.firstElementChild || tbody.children.length <= 1) {
-            tbody.innerHTML = `<tr><td colspan="11" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Scanning NSE universe...</span></td></tr>`;
+            tbody.innerHTML = `<tr><td colspan="13" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Scanning NSE universe...</span></td></tr>`;
           } else {
             tbody.style.opacity = "0.55";
           }
@@ -1066,7 +1132,7 @@
           refreshBtn.textContent = "Refreshing...";
         }
         if (tbody && (!tbody.firstElementChild || tbody.children.length <= 1)) {
-          tbody.innerHTML = `<tr><td colspan="11" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Scanning NSE universe...</span></td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="13" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Scanning NSE universe...</span></td></tr>`;
         }
 
         try {
@@ -1261,15 +1327,23 @@
         return "—";
       }
 
+      function getSectionTitle(idx) {
+        if (idx === "midcap") return "All Mid-Cap Stocks";
+        if (idx === "smallcap") return "All Small-Cap Stocks";
+        return "Nifty 500";
+      }
+
       function renderView() {
         const myToken = ++tableRenderToken;
         syncMainHeadingStyles();
+        syncUniverseUi();
 
         const bannerDesc = document.getElementById("strategyDescription");
         const countText = document.getElementById("matchCountText");
         const mainResultsSec = document.getElementById("mainResultsSection");
         const watchlistWrap = document.getElementById("watchlistContainer");
         const tf = getSectionTimeframe();
+        const secLabel = getSectionTitle(currentIndex);
 
         if (activeSection === "ma44") {
           if (mainResultsSec) mainResultsSec.classList.remove("hidden");
@@ -1286,7 +1360,7 @@
           const list = filterAndSort(maFiltered);
           renderChildBar(maFormCnt, maBreakoutCnt);
           countText.textContent = list.length;
-          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">44 MA (${tf.toUpperCase()})</b> &bull; Rising 44 SMA &bull; Pullback + Green Candle`;
+          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">${secLabel}</b> &bull; <b style="color:var(--tv-ink);">44 MA (${tf.toUpperCase()})</b> &bull; Rising 44 SMA &bull; Pullback + Green Candle`;
           render44MaTable(list, myToken);
           return;
         }
@@ -1327,7 +1401,7 @@
         };
         const titleName = titleMap[activeSection] || "Pattern Scanner";
 
-        bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">${titleName} (${tf.toUpperCase()})</b> &bull; Confirmed: ${confirmedList.length} &bull; Formation: ${formingList.length}`;
+        bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">${secLabel}</b> &bull; <b style="color:var(--tv-ink);">${titleName} (${tf.toUpperCase()})</b> &bull; Confirmed: ${confirmedList.length} &bull; Formation: ${formingList.length}`;
         renderPatternTable(confirmedList, "tableHead", "tableBody", false, myToken);
         renderPatternTable(formingList, "watchTableHead", "watchTableBody", true, myToken);
       }
@@ -1340,9 +1414,11 @@
           <tr>
             <th class="sortable" onclick="changeSort('symbol')">Symbol${sortArrow('symbol')}</th>
             <th class="sortable" style="text-align:right;" onclick="changeSort('cmp')">CMP${sortArrow('cmp')}</th>
+            <th class="sortable" style="text-align:right;" onclick="changeSort('market_cap_cr')">MCap${sortArrow('market_cap_cr')}</th>
             <th style="text-align:right;">BO Level</th>
             <th class="sortable" style="text-align:right;" onclick="changeSort('distance_pct')">Dist %${sortArrow('distance_pct')}</th>
             <th class="sortable" style="text-align:center;" onclick="changeSort('vol_ratio')">Vol / Prev${sortArrow('vol_ratio')}</th>
+            <th class="sortable" style="text-align:right;" onclick="changeSort('avg_daily_volume')">Avg Vol${sortArrow('avg_daily_volume')}</th>
             <th class="sortable" style="text-align:center;" onclick="changeSort('pattern_bars')">Shape${sortArrow('pattern_bars')}</th>
             <th class="sortable" style="text-align:center;" onclick="changeSort('confidence')">Conf${sortArrow('confidence')}</th>
             <th style="text-align:center;">Status</th>
@@ -1365,7 +1441,7 @@
             }
           }
           if (isCacheWarming) emptyMsg = 'Downloading NSE market data in the background — setups will appear automatically.';
-          tbody.innerHTML = `<tr><td colspan="11" style="padding:2.5rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="13" style="padding:2.5rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
           return;
         }
 
@@ -1382,6 +1458,8 @@
           }
           const volStr = (item.vol_ratio != null && !isNaN(item.vol_ratio)) ? `${Number(item.vol_ratio).toFixed(2)}x` : "—";
           const prevStr = fmtVolIn(item.prev_day_volume);
+          const avgVolStr = fmtVolIn(item.avg_daily_volume);
+          const mcapStr = fmtMcapCr(item.market_cap_cr);
 
           return `
             <tr class="cursor-pointer" onclick="openChartModal('${item.symbol}', '${tfArg}')">
@@ -1395,12 +1473,14 @@
                 </div>
               </td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.cmp)}</td>
+              <td class="font-mono" style="text-align:right;font-size:0.75rem;color:var(--tv-muted);">${mcapStr}</td>
               <td class="font-mono" style="text-align:right;color:var(--tv-blue);font-weight:600;">&#8377;${fmt(item.resistance_level)}</td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:${(item.distance_pct || 0) >= 0 ? 'var(--tv-green)' : 'var(--tv-muted)'};">${item.distance_pct > 0 ? '+' : ''}${Number(item.distance_pct || 0).toFixed(2)}%</td>
               <td class="font-mono" style="text-align:center;">
                 <div style="color:${(item.vol_ratio || 0) >= 1.3 ? 'var(--tv-blue)' : 'var(--tv-ink)'};font-weight:700;">${volStr}</div>
                 <div style="font-size:0.64rem;color:var(--tv-muted);">Prev: ${prevStr}</div>
               </td>
+              <td class="font-mono" style="text-align:right;font-size:0.75rem;color:var(--tv-ink);">${avgVolStr}</td>
               <td class="font-mono" style="text-align:center;color:var(--tv-ink);font-size:0.75rem;">${formatFormationCell(item)}</td>
               <td class="font-mono" style="text-align:center;">
                 <span style="padding:2px 8px;border-radius:9999px;font-size:0.6875rem;font-weight:700;${item.confidence >= 80 ? 'background:var(--tv-green-soft);color:var(--tv-green);' : 'background:var(--tv-pill);color:var(--tv-muted);'}">${item.confidence}%</span>
@@ -1427,11 +1507,13 @@
           <tr>
             <th class="sortable" onclick="changeSort('symbol')">Symbol${sortArrow('symbol')}</th>
             <th class="sortable" style="text-align:right;" onclick="changeSort('cmp')">CMP${sortArrow('cmp')}</th>
+            <th class="sortable" style="text-align:right;" onclick="changeSort('market_cap_cr')">MCap${sortArrow('market_cap_cr')}</th>
             <th style="text-align:right;">44 MA (Close)</th>
             <th class="sortable" style="text-align:right;" onclick="changeSort('distance_pct')">Distance %${sortArrow('distance_pct')}</th>
             <th style="text-align:center;">Status</th>
             <th class="sortable" style="text-align:right;" onclick="changeSort('day_change_pct')">Day Chg %${sortArrow('day_change_pct')}</th>
             <th class="sortable" style="text-align:center;" onclick="changeSort('volume')">Vol / Prev${sortArrow('volume')}</th>
+            <th class="sortable" style="text-align:right;" onclick="changeSort('avg_daily_volume')">Avg Vol${sortArrow('avg_daily_volume')}</th>
             <th style="text-align:center;">Timeframe</th>
             <th style="text-align:center;">Trend (12B)</th>
             <th style="text-align:center;">Action</th>
@@ -1442,7 +1524,7 @@
           const emptyMsg = isCacheWarming
             ? 'Downloading NSE market data in the background — qualifying stocks will appear automatically.'
             : 'No stocks qualifying within the -1% to +3% 44 MA pullback band.';
-          tbody.innerHTML = `<tr><td colspan="10" style="padding:3rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="12" style="padding:3rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
           return;
         }
 
@@ -1452,6 +1534,8 @@
           const av = getAvatarStyle(item.symbol);
           const volStr = (item.vol_ratio != null && !isNaN(item.vol_ratio)) ? `${Number(item.vol_ratio).toFixed(2)}x` : "";
           const prevStr = fmtVolIn(item.prev_day_volume);
+          const avgVolStr = fmtVolIn(item.avg_daily_volume);
+          const mcapStr = fmtMcapCr(item.market_cap_cr);
 
           let badgeBg = 'var(--tv-pill)', badgeColor = 'var(--tv-muted)';
           if (item.status === "Touching" || (item.status && item.status.includes("Touching"))) {
@@ -1474,6 +1558,7 @@
                 </div>
               </td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.cmp)}</td>
+              <td class="font-mono" style="text-align:right;font-size:0.75rem;color:var(--tv-muted);">${mcapStr}</td>
               <td class="font-mono" style="text-align:right;color:var(--tv-red);font-weight:500;">&#8377;${fmt(item.ma44)}</td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:${item.distance_pct >= 0 ? 'var(--tv-green)' : 'var(--tv-red)'};">${item.distance_pct > 0 ? '+' : ''}${Number(item.distance_pct).toFixed(2)}%</td>
               <td style="text-align:center;">
@@ -1484,6 +1569,7 @@
                 <div style="font-weight:700;color:var(--tv-ink);">${fmtVolIn(item.volume)}${volStr ? ' (' + volStr + ')' : ''}</div>
                 <div style="font-size:0.64rem;color:var(--tv-muted);">Prev: ${prevStr}</div>
               </td>
+              <td class="font-mono" style="text-align:right;font-size:0.75rem;color:var(--tv-ink);">${avgVolStr}</td>
               <td style="text-align:center;">
                 <span class="tv-ticker-pill" style="${item.timeframe === 'Both' ? 'background:#f3eefe;color:#6d28d9;' : ''}">${item.timeframe === 'Both' ? 'Daily + Weekly' : item.timeframe}</span>
               </td>
@@ -2128,6 +2214,7 @@
       document.getElementById("indexSelector").addEventListener("change", (e) => {
         currentIndex = e.target.value;
         lastObservedCached = -1;
+        syncUniverseUi();
         loadAllData(false);
       });
 
@@ -2186,6 +2273,7 @@
         }, 60);
       });
 
+      syncUniverseUi();
       loadAllData();
     })();
   </script>

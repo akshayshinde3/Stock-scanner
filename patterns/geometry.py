@@ -98,6 +98,17 @@ def get_prev_day_volume(daily_candles: list) -> int:
     return int(float(daily_candles[-1][5]))
 
 
+def compute_avg_daily_volume(daily_candles: Optional[list], lookback: int = 20) -> float:
+    """Computes trailing average daily trading volume (in shares) over completed daily bars."""
+    if not daily_candles:
+        return 0.0
+    n = len(daily_candles)
+    hist = daily_candles[-(lookback + 1):-1] if n >= (lookback + 1) else daily_candles
+    if not hist:
+        return 0.0
+    return float(sum(float(c[5]) for c in hist)) / len(hist)
+
+
 def passes_basic_liquidity(
     candles: list,
     timeframe: str = "daily",

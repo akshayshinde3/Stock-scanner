@@ -21,7 +21,8 @@ from fastapi import FastAPI, Query, HTTPException, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
 import strategies
-from patterns.geometry import resample_to_weekly
+import universe_manager
+from patterns.geometry import resample_to_weekly, compute_avg_daily_volume
 
 app = FastAPI(
     title="Indian Stock Screener API",
@@ -93,23 +94,15 @@ def load_symbol_file(filename):
     return symbols
 
 
-UNIVERSE_500 = load_symbols()
-UNIVERSE_100 = UNIVERSE_500[:100]
-UNIVERSE_50  = UNIVERSE_500[:50]
-UNIVERSE_MIDCAP   = load_symbol_file("niftymidcap.txt")
-UNIVERSE_SMALLCAP = load_symbol_file("niftysmallcap.txt")
+UNIVERSE_500 = universe_manager.UNIVERSE_NIFTY500
+UNIVERSE_100 = universe_manager.UNIVERSE_NIFTY100
+UNIVERSE_50  = universe_manager.UNIVERSE_NIFTY50
+UNIVERSE_MIDCAP   = universe_manager.get_universe("midcap")
+UNIVERSE_SMALLCAP = universe_manager.get_universe("smallcap")
 
 
 def get_universe(index_param: str):
-    if index_param == "nifty50":
-        return UNIVERSE_50
-    elif index_param == "nifty100":
-        return UNIVERSE_100
-    elif index_param == "midcap":
-        return UNIVERSE_MIDCAP
-    elif index_param == "smallcap":
-        return UNIVERSE_SMALLCAP
-    return UNIVERSE_500
+    return universe_manager.get_universe(index_param)
 
 
 PERSISTENT_DIR = "/data" if os.path.isdir("/data") else DATA_DIR
@@ -157,6 +150,9 @@ _LAST_SCAN_TIME: Dict[str, float] = {}
 
 
 def get_company(sym: str) -> str:
+    name = universe_manager.get_company_name(sym)
+    if name != f"{sym.upper()} Ltd.":
+        return name
     return COMPANY_NAMES.get(sym.upper(), f"{sym.upper()} Ltd.")
 
 
@@ -329,11 +325,12 @@ async def scan_44ma(
     statuses: str = "",
     refresh: str = "0"
 ):
-    universe = get_universe(index)
+    norm_idx = universe_manager.normalize_index_param(index)
+    universe = get_universe(norm_idx)
     allowed_stats = [s.strip().lower() for s in statuses.split(",") if s.strip()]
     force_refresh = (refresh == "1")
 
-    cache_key = f"44ma_{index}_{min_price}_{min_weekly_vol}_{rising_only}_{green_only}_{strict_chartink}_{statuses}"
+    cache_key = f"44ma_{norm_idx}_{min_price}_{min_weekly_vol}_{rising_only}_{green_only}_{strict_chartink}_{statuses}"
     now_time = time.time()
     if not force_refresh and cache_key in _SCAN_CACHE and (now_time - _LAST_SCAN_TIME.get(cache_key, 0) < 180):
         return _SCAN_CACHE[cache_key]
@@ -341,11 +338,16 @@ async def scan_44ma(
     ensure_universe_cached(universe, force_refresh=force_refresh)
 
     both, daily, weekly = [], [], []
+    seen_canon = set()
 
     for sym in universe:
         d_c, w_c = fetch_candles(sym, fetch_if_missing=False)
         if not d_c:
             continue
+        if norm_idx in ("midcap", "smallcap"):
+            elig_ok, _ = universe_manager.passes_section_eligibility(sym, norm_idx, d_c, seen_canon=seen_canon)
+            if not elig_ok:
+                continue
         res = strategies.evaluate_44ma_stock(
             symbol=sym,
             company_name=get_company(sym),
@@ -361,6 +363,9 @@ async def scan_44ma(
             continue
         if allowed_stats and not any(a in res["status"].lower() for a in allowed_stats):
             continue
+        res["market_cap_cr"] = universe_manager.get_market_cap_cr(sym)
+        res["avg_daily_volume"] = int(round(compute_avg_daily_volume(d_c)))
+        res["universe_section"] = norm_idx
         if res["timeframe"] == "Both":
             both.append(res)
         elif res["timeframe"] == "Daily":
@@ -374,7 +379,7 @@ async def scan_44ma(
 
     result = {
         "last_updated": get_ist().strftime("%d-%b-%Y %I:%M %p IST"),
-        "universe": index.upper(),
+        "universe": norm_idx.upper(),
         "strategy": "44 MA Rising Stocks (-1.0% to +3.0%)",
         "dist_min": -1.0,
         "dist_max": 3.0,
@@ -398,9 +403,10 @@ async def scan_44ma(
 
 @app.get("/api/scanner/triangles")
 async def scan_triangles(index: str = "nifty500", timeframe: str = "daily", refresh: str = "0"):
-    universe = get_universe(index)
+    norm_idx = universe_manager.normalize_index_param(index)
+    universe = get_universe(norm_idx)
     force_refresh = (refresh == "1")
-    cache_key = f"triangles_{index}_{timeframe}"
+    cache_key = f"triangles_{norm_idx}_{timeframe}"
     now_time = time.time()
     if not force_refresh and cache_key in _SCAN_CACHE and (now_time - _LAST_SCAN_TIME.get(cache_key, 0) < 900):
         return _SCAN_CACHE[cache_key]
@@ -411,17 +417,29 @@ async def scan_triangles(index: str = "nifty500", timeframe: str = "daily", refr
     asc_confirmed, asc_pre = [], []
     symm_confirmed, symm_pre = [], []
     confirmed_breakouts, pre_breakouts = [], []
+    seen_canon = set()
 
     is_weekly = (timeframe == "weekly")
     for sym in universe:
         d_c, w_c = fetch_candles(sym, fetch_if_missing=False)
+        if not d_c:
+            continue
+        if norm_idx in ("midcap", "smallcap"):
+            elig_ok, _ = universe_manager.passes_section_eligibility(sym, norm_idx, d_c, seen_canon=seen_canon)
+            if not elig_ok:
+                continue
         c = w_c if is_weekly else d_c
         if not c or len(c) < 25:
             continue
         comp = get_company(sym)
+        mcap_cr = universe_manager.get_market_cap_cr(sym)
+        avg_vol = int(round(compute_avg_daily_volume(d_c)))
         asc = strategies.detect_ascending_triangle(sym, comp, c, timeframe=timeframe)
         symm = strategies.detect_symmetrical_triangle(sym, comp, c, timeframe=timeframe)
         if asc:
+            asc["market_cap_cr"] = mcap_cr
+            asc["avg_daily_volume"] = avg_vol
+            asc["universe_section"] = norm_idx
             ascending.append(asc)
             if asc["status"] in ("Confirmed Breakout", "Retest Entry"):
                 asc_confirmed.append(asc)
@@ -431,6 +449,9 @@ async def scan_triangles(index: str = "nifty500", timeframe: str = "daily", refr
                 pre_breakouts.append(asc)
 
         if symm:
+            symm["market_cap_cr"] = mcap_cr
+            symm["avg_daily_volume"] = avg_vol
+            symm["universe_section"] = norm_idx
             symmetrical.append(symm)
             if symm["status"] in ("Confirmed Breakout", "Retest Entry"):
                 symm_confirmed.append(symm)
@@ -472,9 +493,10 @@ async def scan_triangles(index: str = "nifty500", timeframe: str = "daily", refr
 
 @app.get("/api/scanner/pole_and_flag")
 async def scan_pole_and_flag(index: str = "nifty500", timeframe: str = "daily", refresh: str = "0"):
-    universe = get_universe(index)
+    norm_idx = universe_manager.normalize_index_param(index)
+    universe = get_universe(norm_idx)
     force_refresh = (refresh == "1")
-    cache_key = f"poleflag_{index}_{timeframe}"
+    cache_key = f"poleflag_{norm_idx}_{timeframe}"
     now_time = time.time()
     if not force_refresh and cache_key in _SCAN_CACHE and (now_time - _LAST_SCAN_TIME.get(cache_key, 0) < 900):
         return _SCAN_CACHE[cache_key]
@@ -484,16 +506,26 @@ async def scan_pole_and_flag(index: str = "nifty500", timeframe: str = "daily", 
     all_flags = []
     confirmed = []
     pre_breakouts = []
+    seen_canon = set()
 
     is_weekly = (timeframe == "weekly")
     for sym in universe:
         d_c, w_c = fetch_candles(sym, fetch_if_missing=False)
+        if not d_c:
+            continue
+        if norm_idx in ("midcap", "smallcap"):
+            elig_ok, _ = universe_manager.passes_section_eligibility(sym, norm_idx, d_c, seen_canon=seen_canon)
+            if not elig_ok:
+                continue
         c = w_c if is_weekly else d_c
         if not c or len(c) < 30:
             continue
         comp = get_company(sym)
         flag = strategies.detect_pole_and_flag(sym, comp, c, timeframe=timeframe)
         if flag:
+            flag["market_cap_cr"] = universe_manager.get_market_cap_cr(sym)
+            flag["avg_daily_volume"] = int(round(compute_avg_daily_volume(d_c)))
+            flag["universe_section"] = norm_idx
             all_flags.append(flag)
             if flag["status"] in ("Pole & Flag Breakout", "Pole & Flag Retest"):
                 confirmed.append(flag)

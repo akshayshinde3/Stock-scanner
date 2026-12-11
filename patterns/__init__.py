@@ -23,6 +23,7 @@ from patterns.geometry import (
     current_ist_dt,
     adjusted_bar_volume,
     get_prev_day_volume,
+    compute_avg_daily_volume,
     passes_basic_liquidity,
     nearest_overhead_supply,
 )
@@ -66,6 +67,7 @@ __all__ = [
     "current_ist_dt",
     "adjusted_bar_volume",
     "get_prev_day_volume",
+    "compute_avg_daily_volume",
     "passes_basic_liquidity",
     "nearest_overhead_supply",
     "detect_ascending_triangle",

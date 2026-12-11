@@ -30,10 +30,12 @@ import requests
 from flask import Flask, jsonify, request, render_template, Response, session, redirect, url_for
 
 import strategies
+import universe_manager
 from patterns.geometry import (
     resample_to_weekly,
     merge_daily_and_weekly_delta,
     get_prev_day_volume,
+    compute_avg_daily_volume,
     passes_basic_liquidity,
 )
 from patterns.config import (
@@ -73,176 +75,27 @@ if not _raw_password:
     raise RuntimeError("SITE_PASSWORD (or APP_PASSWORD) environment variable is required. Set it in .env or environment before starting.")
 SITE_PASSWORD = _raw_password.strip()
 
-COMPANY_NAMES = {
-    "RELIANCE": "Reliance Industries Ltd.",
-    "TCS": "Tata Consultancy Services Ltd.",
-    "HDFCBANK": "HDFC Bank Ltd.",
-    "ICICIBANK": "ICICI Bank Ltd.",
-    "BHARTIARTL": "Bharti Airtel Ltd.",
-    "SBIN": "State Bank of India",
-    "INFY": "Infosys Ltd.",
-    "ITC": "ITC Ltd.",
-    "HINDUNILVR": "Hindustan Unilever Ltd.",
-    "LT": "Larsen & Toubro Ltd.",
-    "BAJFINANCE": "Bajaj Finance Ltd.",
-    "HCLTECH": "HCL Technologies Ltd.",
-    "MARUTI": "Maruti Suzuki India Ltd.",
-    "SUNPHARMA": "Sun Pharmaceutical Ind. Ltd.",
-    "ADANIENT": "Adani Enterprises Ltd.",
-    "TATAMOTORS": "Tata Motors Ltd.",
-    "KOTAKBANK": "Kotak Mahindra Bank Ltd.",
-    "TITAN": "Titan Company Ltd.",
-    "ONGC": "Oil & Natural Gas Corp Ltd.",
-    "NTPC": "NTPC Ltd.",
-    "AXISBANK": "Axis Bank Ltd.",
-    "ADANIGREEN": "Adani Green Energy Ltd.",
-    "POWERGRID": "Power Grid Corporation of India",
-    "COALINDIA": "Coal India Ltd.",
-    "TATASTEEL": "Tata Steel Ltd.",
-    "BAJAJFINSV": "Bajaj Finserv Ltd.",
-    "M&M": "Mahindra & Mahindra Ltd.",
-    "ADANIPORTS": "Adani Ports & SEZ Ltd.",
-    "ASIANPAINT": "Asian Paints Ltd.",
-    "WIPRO": "Wipro Ltd.",
-    "ULTRACEMCO": "UltraTech Cement Ltd.",
-    "IOC": "Indian Oil Corporation Ltd.",
-    "NESTLEIND": "Nestle India Ltd.",
-    "GRASIM": "Grasim Industries Ltd.",
-    "JSWSTEEL": "JSW Steel Ltd.",
-    "BEL": "Bharat Electronics Ltd.",
-    "VEDL": "Vedanta Ltd.",
-    "ZOMATO": "Zomato Ltd.",
-    "VBL": "Varun Beverages Ltd.",
-    "TRENT": "Trent Ltd.",
-    "HAL": "Hindustan Aeronautics Ltd.",
-    "DLF": "DLF Ltd.",
-    "SIEMENS": "Siemens Ltd.",
-    "PFC": "Power Finance Corporation Ltd.",
-    "RECLTD": "REC Ltd.",
-    "INDUSINDBK": "IndusInd Bank Ltd.",
-    "TATACONSUM": "Tata Consumer Products Ltd.",
-    "DRREDDY": "Dr. Reddy's Laboratories Ltd.",
-    "DIVISLAB": "Divi's Laboratories Ltd.",
-    "CIPLA": "Cipla Ltd.",
-    "SBILIFE": "SBI Life Insurance Co Ltd.",
-    "EICHERMOT": "Eicher Motors Ltd.",
-    "BRITANNIA": "Britannia Industries Ltd.",
-    "APOLLOHOSP": "Apollo Hospitals Enterprise Ltd.",
-    "HINDALCO": "Hindalco Industries Ltd.",
-    "PIDILITIND": "Pidilite Industries Ltd.",
-    "HDFCLIFE": "HDFC Life Insurance Co Ltd.",
-    "BAJAJ-AUTO": "Bajaj Auto Ltd.",
-    "LTIM": "LTIMindtree Ltd.",
-    "TECHM": "Tech Mahindra Ltd.",
-    "PERSISTENT": "Persistent Systems Ltd.",
-    "COFORGE": "Coforge Ltd.",
-    "POLYCAB": "Polycab India Ltd.",
-    "DIXON": "Dixon Technologies Ltd.",
-    "CHOLAFIN": "Cholamandalam Inv & Fin Co",
-    "TORNTPHARM": "Torrent Pharmaceuticals Ltd.",
-    "MAXHEALTH": "Max Healthcare Institute Ltd.",
-    "INDIANB": "Indian Bank",
-    "INDHOTEL": "The Indian Hotels Co Ltd.",
-    "SHREECEM": "Shree Cement Ltd.",
-    "BALKRISIND": "Balkrishna Industries Ltd.",
-    "GLAND": "Gland Pharma Ltd.",
-    "HONASA": "Honasa Consumer Ltd.",
-    "SANSERA": "Sansera Engineering Ltd.",
-    "ASTRAZEN": "AstraZeneca Pharma India",
-    "GICRE": "General Insurance Corp of India",
-    "MCX": "Multi Commodity Exchange of India Ltd.",
-    "CHOICEIN": "Choice International Ltd.",
-    "GVT&D": "GE Vernova T&D India Ltd.",
-    "POWERINDIA": "Hitachi Energy India Ltd.",
-    "NETWEB": "Netweb Technologies India Ltd.",
-    "EMAMILTD": "Emami Ltd.",
-    "NUVOCO": "Nuvoco Vistas Corporation Ltd.",
-    "BLS": "BLS International Services Ltd.",
-    "CENTRALBK": "Central Bank of India",
-    "ENRIN": "Siemens Energy India Ltd.",
-    "EIHOTEL": "EIH Ltd.",
-    "HBLENGINE": "HBL Engineering Ltd.",
-    "SWANCORP": "Swan Corp Ltd.",
-    "PIRAMALFIN": "Piramal Finance Ltd.",
-}
+COMPANY_NAMES = universe_manager.BASE_COMPANY_NAMES
+load_symbol_file = universe_manager.load_symbol_file
+_NIFTY50_SYMBOLS = universe_manager._NIFTY50_SYMBOLS
+_NIFTY_NEXT50_SYMBOLS = universe_manager._NIFTY_NEXT50_SYMBOLS
 
-
-def load_symbol_file(filename: str) -> List[str]:
-    """Loads stock symbols from a text file in DATA_DIR."""
-    filepath = os.path.join(DATA_DIR, filename)
-    if not os.path.exists(filepath):
-        return []
-    symbols = []
-    seen = set()
-    with open(filepath, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip().upper()
-            if line and not line.startswith("#") and line not in seen:
-                seen.add(line)
-                symbols.append(line)
-    return symbols
-
-
-_NIFTY50_SYMBOLS = [
-    "RELIANCE", "TCS", "HDFCBANK", "ICICIBANK", "BHARTIARTL", "SBIN", "INFY", "ITC",
-    "HINDUNILVR", "LT", "BAJFINANCE", "HCLTECH", "MARUTI", "SUNPHARMA", "ADANIENT",
-    "TATAMOTORS", "KOTAKBANK", "TITAN", "ONGC", "NTPC", "AXISBANK", "POWERGRID",
-    "COALINDIA", "TATASTEEL", "BAJAJFINSV", "M&M", "ADANIPORTS", "ULTRACEMCO",
-    "ASIANPAINT", "GRASIM", "JSWSTEEL", "TECHM", "HINDALCO", "CIPLA", "DRREDDY",
-    "NESTLEIND", "TATACONSUM", "WIPRO", "INDUSINDBK", "APOLLOHOSP", "EICHERMOT",
-    "SBILIFE", "HDFCLIFE", "BAJAJ-AUTO", "TRENT", "BEL", "SHRIRAMFIN", "JIOFIN",
-    "ZOMATO", "INDIGO",
-]
-
-_NIFTY_NEXT50_SYMBOLS = [
-    "HAL", "VEDL", "DLF", "SIEMENS", "IOC", "BPCL", "GAIL", "PFC", "RECLTD", "IRFC",
-    "CHOLAFIN", "TVSMOTOR", "MOTHERSON", "HEROMOTOCO", "BRITANNIA", "DIVISLAB",
-    "PNB", "CANBK", "BANKBARODA", "HAVELLS", "PIDILITIND", "GODREJCP", "DABUR",
-    "MARICO", "AMBUJACEM", "JINDALSTEL", "TORNTPHARM", "SHREECEM", "VBL",
-    "ADANIGREEN", "ADANIPOWER", "ADANIENSOL", "ABB", "BAJAJHLDNG", "BOSCHLTD",
-    "CGPOWER", "DMART", "ICICIGI", "ICICIPRULI", "LTIM", "LICI", "LODHA", "NAUKRI",
-    "NHPC", "OFSS", "POLYCAB", "TATAPOWER", "TORNTPOWER", "UNITDSPR", "ZYDUSLIFE",
-]
-
-UNIVERSE_NIFTY500 = load_symbol_file("nifty500.txt") or list(COMPANY_NAMES.keys())
-_NIFTY500_SET = set(UNIVERSE_NIFTY500)
-UNIVERSE_NIFTY50 = [s for s in _NIFTY50_SYMBOLS if s in _NIFTY500_SET] or UNIVERSE_NIFTY500[:50]
-UNIVERSE_NIFTY100 = UNIVERSE_NIFTY50 + [s for s in _NIFTY_NEXT50_SYMBOLS if s in _NIFTY500_SET and s not in UNIVERSE_NIFTY50]
-if len(UNIVERSE_NIFTY100) < 100:
-    _n100_set = set(UNIVERSE_NIFTY100)
-    for _s in UNIVERSE_NIFTY500:
-        if _s not in _n100_set:
-            UNIVERSE_NIFTY100.append(_s)
-            _n100_set.add(_s)
-        if len(UNIVERSE_NIFTY100) >= 100:
-            break
-UNIVERSE_MIDCAP = load_symbol_file("niftymidcap.txt")
-UNIVERSE_SMALLCAP = load_symbol_file("niftysmallcap.txt")
-
-ALL_TRACKED_SYMBOLS: List[str] = []
-_tracked_seen = set()
-for _sym in (UNIVERSE_NIFTY50 + UNIVERSE_NIFTY100 + UNIVERSE_NIFTY500 + UNIVERSE_MIDCAP + UNIVERSE_SMALLCAP):
-    if _sym not in _tracked_seen:
-        _tracked_seen.add(_sym)
-        ALL_TRACKED_SYMBOLS.append(_sym)
+UNIVERSE_NIFTY500 = universe_manager.UNIVERSE_NIFTY500
+_NIFTY500_SET = universe_manager._NIFTY500_RAW_SET
+UNIVERSE_NIFTY50 = universe_manager.UNIVERSE_NIFTY50
+UNIVERSE_NIFTY100 = universe_manager.UNIVERSE_NIFTY100
+UNIVERSE_MIDCAP = universe_manager.get_universe("midcap")
+UNIVERSE_SMALLCAP = universe_manager.get_universe("smallcap")
+ALL_TRACKED_SYMBOLS: List[str] = universe_manager.get_all_tracked_symbols()
 
 
 def get_universe(index_param: str) -> List[str]:
     """Returns the universe list for a given index parameter."""
-    if index_param == "nifty50":
-        return UNIVERSE_NIFTY50
-    elif index_param == "nifty100":
-        return UNIVERSE_NIFTY100
-    elif index_param == "midcap":
-        return UNIVERSE_MIDCAP
-    elif index_param == "smallcap":
-        return UNIVERSE_SMALLCAP
-    return UNIVERSE_NIFTY500
+    return universe_manager.get_universe(index_param)
 
 
 def get_company_name(symbol: str) -> str:
-    sym = symbol.upper()
-    return COMPANY_NAMES.get(sym, f"{sym} Ltd.")
+    return universe_manager.get_company_name(symbol)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -253,30 +106,7 @@ CACHE_GZ_FILE = os.path.join(PERSISTENT_DIR, "candle_cache.json.gz")
 FALLBACK_GZ_FILE = os.path.join(DATA_DIR, "candle_cache.json.gz")
 CACHE_JSON_FILE = os.path.join(PERSISTENT_DIR, "eod_cache.json")
 
-SYMBOL_MAP = {
-    "TATAMOTORS": "TMPV",
-    "ZOMATO": "ETERNAL",
-    "MCDOWELL-N": "UNITDSPR",
-    "LTI": "LTIM",
-    "CADILAHC": "ZYDUSLIFE",
-    "MINDTREE": "LTIM",
-    "TATAMTRDVR": "TMCV",
-    "KALPATPOWR": "KPIL",
-    "GMRINFRA": "GMRAIRPORT",
-    "MAHINDCIE": "CIEINDIA",
-    "TBOEK": "TBOTEK",
-    "NIPPON": "NAM-INDIA",
-    "ARCHIAN": "ACI",
-    "VENKYS": "VENKEYS",
-    "AEGISCHEM": "AEGISLOG",
-    "CAPL": "CAPLIPOI",
-    "SUVENPHAR": "COHANCE",
-    "CENTURYTEX": "ABREL",
-    "HBLPOWER": "HBLENGINE",
-    "SWANENERGY": "SWANCORP",
-    "PEL": "PIRAMALFIN",
-    "EIHHOTEL": "EIHOTEL",
-}
+SYMBOL_MAP = universe_manager.SYMBOL_MAP
 
 DAILY_CACHE_MAX_BARS = 300   # ~14.5 months daily (bounds RAM for Render 512MB while covering 200B bases)
 WEEKLY_CACHE_MAX_BARS = 260  # ~5 years weekly
@@ -641,9 +471,25 @@ def _fetch_symbols_batch(symbols: List[str], max_workers: int = 6) -> int:
     return new_count
 
 
+def _sync_universe_globals() -> None:
+    """Refreshes module-level universe exports after metadata discovery/classification."""
+    global UNIVERSE_MIDCAP, UNIVERSE_SMALLCAP, ALL_TRACKED_SYMBOLS
+    UNIVERSE_MIDCAP = universe_manager.get_universe("midcap")
+    UNIVERSE_SMALLCAP = universe_manager.get_universe("smallcap")
+    ALL_TRACKED_SYMBOLS = universe_manager.get_all_tracked_symbols()
+
+
+def _on_metadata_ready() -> None:
+    _sync_universe_globals()
+    clear_scan_caches()
+    tracked = universe_manager.get_all_tracked_symbols()
+    ensure_universe_cached(tracked, force_refresh=False, on_complete=warm_all_scanners)
+
+
 def _is_candle_cache_warm() -> bool:
+    tracked = universe_manager.get_all_tracked_symbols()
     with _cache_lock:
-        return len(_daily_cache) >= len(ALL_TRACKED_SYMBOLS) * 0.9
+        return len(_daily_cache) >= len(tracked) * 0.9
 
 
 def ensure_universe_cached(
@@ -712,7 +558,7 @@ def ensure_universe_cached(
                         time.sleep(0.08)
 
                     if total_new > 0:
-                        if not preserve_scans:
+                        if not preserve_scans or on_complete is None:
                             clear_scan_caches()
                         save_disk_cache()
                     gc.collect()
@@ -743,13 +589,26 @@ def background_cache_warmup():
     print("Background candle warmup starting...")
     with _cache_lock:
         cached_count = len(_daily_cache)
-    if cached_count >= len(ALL_TRACKED_SYMBOLS) * 0.9:
+    if cached_count >= len(UNIVERSE_NIFTY500) * 0.9:
+        print(f"Nifty 500 candle cache ready ({cached_count} symbols in memory).")
+        _ensure_tf_scans_computed("nifty500", "daily")
+        run_scan_44ma("nifty500")
+        _ensure_tf_scans_computed("nifty500", "weekly")
+
+    # Populate NSE master list & market-cap ranks for Mid-Cap / Small-Cap sections
+    universe_manager.ensure_metadata_warm(blocking=True)
+    _sync_universe_globals()
+    tracked = universe_manager.get_all_tracked_symbols()
+
+    with _cache_lock:
+        cached_count = len(_daily_cache)
+    if cached_count >= len(tracked) * 0.9:
         print(f"Candle cache ready ({cached_count} symbols in memory).")
         warm_all_scanners()
-        ensure_universe_cached(ALL_TRACKED_SYMBOLS, force_refresh=False, on_complete=warm_all_scanners)
+        ensure_universe_cached(tracked, force_refresh=False, on_complete=warm_all_scanners)
         return
     ensure_universe_cached(
-        ALL_TRACKED_SYMBOLS,
+        tracked,
         force_refresh=False,
         on_complete=warm_all_scanners,
     )
@@ -759,7 +618,13 @@ def _background_scan_loop():
     while True:
         time.sleep(480)  # Check staleness & refresh Daily+Weekly across Nifty 500/Midcap/Smallcap every 8 minutes
         try:
-            ensure_universe_cached(ALL_TRACKED_SYMBOLS, force_refresh=False, on_complete=warm_all_scanners)
+            universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
+            _sync_universe_globals()
+            ensure_universe_cached(
+                universe_manager.get_all_tracked_symbols(),
+                force_refresh=False,
+                on_complete=warm_all_scanners,
+            )
         except Exception:
             pass
 
@@ -820,17 +685,18 @@ def index_page():
 
 @app.route("/api/universe")
 def api_universe():
+    _sync_universe_globals()
+    summary = universe_manager.get_metadata_summary()
     return jsonify({
         "nifty50_count": len(UNIVERSE_NIFTY50),
         "nifty100_count": len(UNIVERSE_NIFTY100),
-        "nifty500_count": len(UNIVERSE_NIFTY500),
-        "midcap_count": len(UNIVERSE_MIDCAP),
-        "smallcap_count": len(UNIVERSE_SMALLCAP),
+        **summary,
     })
 
 
 def _build_cache_status_dict(index_param: str) -> dict:
-    universe = get_universe(index_param)
+    norm_idx = universe_manager.normalize_index_param(index_param)
+    universe = get_universe(norm_idx)
     total = len(universe)
     with _cache_lock:
         cached = 0
@@ -843,25 +709,36 @@ def _build_cache_status_dict(index_param: str) -> dict:
                 perm_list.append(sym)
             elif sym in _transient_failed_at:
                 transient_cnt += 1
-    funnel = _SCAN_FUNNEL_CACHE.get(f"{index_param}_daily") or _SCAN_FUNNEL_CACHE.get(f"{index_param}_weekly") or {}
+    funnel = _SCAN_FUNNEL_CACHE.get(f"{norm_idx}_daily") or _SCAN_FUNNEL_CACHE.get(f"{norm_idx}_weekly") or {}
+    meta_summary = universe_manager.get_metadata_summary()
+    meta_blocking = (norm_idx in ("midcap", "smallcap")) and (not meta_summary.get("meta_ready") or meta_summary.get("meta_bg_active"))
     return {
-        "index": index_param,
+        "index": norm_idx,
         "total": total,
         "cached": cached,
-        "pct": round((cached / total) * 100, 1) if total > 0 else 100,
-        "ready": cached >= total * 0.9 if total > 0 else True,
-        "bg_active": _bg_fetch_active,
+        "pct": round((cached / total) * 100, 1) if total > 0 else (0 if meta_blocking else 100),
+        "ready": (not meta_blocking) and (cached >= total * 0.9 if total > 0 else True),
+        "bg_active": _bg_fetch_active or bool(meta_summary.get("meta_bg_active")),
         "perm_failed": len(perm_list),
         "perm_failed_sample": perm_list[:10],
         "transient_failed": transient_cnt,
         "liq_eligible": funnel.get("liq_eligible"),
+        "meta_ready": meta_summary.get("meta_ready"),
+        "meta_bg_active": meta_summary.get("meta_bg_active"),
+        "mcap_known_count": meta_summary.get("mcap_known_count"),
+        "mcap_missing_count": meta_summary.get("mcap_missing_count"),
+        "universe_counts": {
+            "nifty500": meta_summary.get("nifty500_count", len(UNIVERSE_NIFTY500)),
+            "midcap": meta_summary.get("midcap_count", 0),
+            "smallcap": meta_summary.get("smallcap_count", 0),
+        },
     }
 
 
 @app.route("/api/cache-status")
 def api_cache_status():
     """Returns current cache population progress and failure funnel for the selected universe."""
-    index_param = request.args.get("index", "nifty500").lower()
+    index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     return jsonify(_build_cache_status_dict(index_param))
 
 
@@ -963,8 +840,9 @@ def run_scan_44ma(
     force_refresh: bool = False,
     bypass_scan_cache: bool = False,
 ) -> dict:
+    norm_idx = universe_manager.normalize_index_param(index_param)
     allowed_statuses = [s.strip().lower() for s in status_filter.split(",") if s.strip()] if status_filter else []
-    cache_key = f"{index_param}_{min_price}_{min_weekly_vol}_{min_daily_turnover}_{rising_only}_{green_only}_{strict_chartink}_{status_filter}"
+    cache_key = f"{norm_idx}_{min_price}_{min_weekly_vol}_{min_daily_turnover}_{rising_only}_{green_only}_{strict_chartink}_{status_filter}"
     if not force_refresh and not bypass_scan_cache:
         cached = _get_cached_scan(_SCAN_44MA_CACHE, cache_key, f"44ma_{cache_key}")
         if cached is not None:
@@ -976,18 +854,33 @@ def run_scan_44ma(
             if cached is not None:
                 return cached
 
-        universe = get_universe(index_param)
+        if norm_idx in ("midcap", "smallcap"):
+            universe_manager.ensure_metadata_warm(
+                blocking=bool(force_refresh and not universe_manager.get_metadata_summary().get("meta_ready")),
+                on_complete=_on_metadata_ready,
+            )
+            _sync_universe_globals()
+
+        universe = get_universe(norm_idx)
         ensure_universe_cached(universe, force_refresh=force_refresh)
 
         both_results = []
         daily_results = []
         weekly_results = []
+        seen_canon = set()
 
         # Pure in-memory tight loop (zero ThreadPool/GIL overhead, zero blocking network I/O)
         for sym in universe:
             d_candles, w_candles = get_cached_candles(sym, fetch_if_missing=False)
             if not d_candles:
                 continue
+            if norm_idx in ("midcap", "smallcap"):
+                elig_ok, _ = universe_manager.passes_section_eligibility(
+                    sym, norm_idx, d_candles, seen_canon=seen_canon
+                )
+                if not elig_ok:
+                    continue
+
             stock_eval = strategies.evaluate_44ma_stock(
                 symbol=sym,
                 company_name=get_company_name(sym),
@@ -1008,6 +901,10 @@ def run_scan_44ma(
                 if not any(a in stat for a in allowed_statuses):
                     continue
 
+            stock_eval["market_cap_cr"] = universe_manager.get_market_cap_cr(sym)
+            stock_eval["avg_daily_volume"] = int(round(compute_avg_daily_volume(d_candles)))
+            stock_eval["universe_section"] = norm_idx
+
             tf = stock_eval["timeframe"]
             if tf == "Both":
                 both_results.append(stock_eval)
@@ -1023,7 +920,7 @@ def run_scan_44ma(
         now_ist = get_current_ist_time()
         payload = {
             "last_updated": now_ist.strftime("%d-%b-%Y %I:%M %p IST"),
-            "universe": index_param.upper(),
+            "universe": norm_idx.upper(),
             "strategy": "44 MA Rising Stocks (-1.0% to +3.0%)",
             "dist_min": -1.0,
             "dist_max": 3.0,
@@ -1041,8 +938,9 @@ def run_scan_44ma(
             }
         }
 
-        _SCAN_44MA_CACHE[cache_key] = payload
-        _LAST_SCAN_TIME[f"44ma_{cache_key}"] = time.time()
+        if universe or norm_idx not in ("midcap", "smallcap"):
+            _SCAN_44MA_CACHE[cache_key] = payload
+            _LAST_SCAN_TIME[f"44ma_{cache_key}"] = time.time()
         return payload
 
 
@@ -1063,8 +961,9 @@ def _ensure_tf_scans_computed(
     Downward Channel, and Pole & Flag together in ONE loop per timeframe.
     Cuts Render 0.1-vCPU scan time by ~5x and avoids redundant liquidity/prev-volume checks.
     """
+    norm_idx = universe_manager.normalize_index_param(index_param)
     tf_norm = "weekly" if tf == "weekly" else "daily"
-    cache_key = f"{index_param}_{tf_norm}"
+    cache_key = f"{norm_idx}_{tf_norm}"
 
     if not force_refresh and not bypass_scan_cache:
         all_cached = (
@@ -1089,7 +988,14 @@ def _ensure_tf_scans_computed(
             if all_cached:
                 return
 
-        universe = get_universe(index_param)
+        if norm_idx in ("midcap", "smallcap"):
+            universe_manager.ensure_metadata_warm(
+                blocking=bool(force_refresh and not universe_manager.get_metadata_summary().get("meta_ready")),
+                on_complete=_on_metadata_ready,
+            )
+            _sync_universe_globals()
+
+        universe = get_universe(norm_idx)
         ensure_universe_cached(universe, force_refresh=force_refresh)
 
         sym_all, sym_conf, sym_form = [], [], []
@@ -1101,12 +1007,20 @@ def _ensure_tf_scans_computed(
         is_weekly = (tf_norm == "weekly")
         cached_cnt = 0
         liq_eligible_cnt = 0
+        seen_canon = set()
 
         for sym in universe:
             d_candles, w_candles = get_cached_candles(sym, fetch_if_missing=False)
             if not d_candles:
                 continue
             cached_cnt += 1
+
+            if norm_idx in ("midcap", "smallcap"):
+                elig_ok, _ = universe_manager.passes_section_eligibility(
+                    sym, norm_idx, d_candles, seen_canon=seen_canon
+                )
+                if not elig_ok:
+                    continue
 
             candles = w_candles if is_weekly else d_candles
             if not candles or len(candles) < 17:
@@ -1123,10 +1037,18 @@ def _ensure_tf_scans_computed(
             liq_eligible_cnt += 1
             comp_name = get_company_name(sym)
             prev_day_vol = get_prev_day_volume(d_candles)
+            avg_vol_20d = int(round(compute_avg_daily_volume(d_candles)))
+            mcap_cr = universe_manager.get_market_cap_cr(sym)
+
+            def _enrich_item(item_dict: dict) -> None:
+                item_dict["prev_day_volume"] = prev_day_vol
+                item_dict["avg_daily_volume"] = avg_vol_20d
+                item_dict["market_cap_cr"] = mcap_cr
+                item_dict["universe_section"] = norm_idx
 
             symm = strategies.detect_symmetrical_triangle(sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
             if symm:
-                symm["prev_day_volume"] = prev_day_vol
+                _enrich_item(symm)
                 sym_all.append(symm)
                 if symm["status"] in ("Confirmed Breakout", "Retest Entry"):
                     sym_conf.append(symm)
@@ -1135,7 +1057,7 @@ def _ensure_tf_scans_computed(
 
             asc = strategies.detect_ascending_triangle(sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
             if asc:
-                asc["prev_day_volume"] = prev_day_vol
+                _enrich_item(asc)
                 asc_all.append(asc)
                 if asc["status"] in ("Confirmed Breakout", "Retest Entry"):
                     asc_conf.append(asc)
@@ -1144,7 +1066,7 @@ def _ensure_tf_scans_computed(
 
             fw = strategies.detect_falling_wedge(sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
             if fw:
-                fw["prev_day_volume"] = prev_day_vol
+                _enrich_item(fw)
                 fw_all.append(fw)
                 if fw["status"] in ("Confirmed Breakout", "Retest Entry"):
                     fw_conf.append(fw)
@@ -1153,7 +1075,7 @@ def _ensure_tf_scans_computed(
 
             dc = strategies.detect_downward_channel(sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
             if dc:
-                dc["prev_day_volume"] = prev_day_vol
+                _enrich_item(dc)
                 dc_all.append(dc)
                 if dc["status"] in ("Confirmed Breakout", "Retest Entry"):
                     dc_conf.append(dc)
@@ -1162,7 +1084,7 @@ def _ensure_tf_scans_computed(
 
             flag = strategies.detect_pole_and_flag(sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
             if flag:
-                flag["prev_day_volume"] = prev_day_vol
+                _enrich_item(flag)
                 flag_all.append(flag)
                 if flag["status"] in ("Pole & Flag Breakout", "Pole & Flag Retest"):
                     flag_conf.append(flag)
@@ -1245,11 +1167,12 @@ def _ensure_tf_scans_computed(
             "counts": {"total": len(flag_all), "confirmed": len(flag_conf), "pre_breakout": len(flag_form)},
         }
 
-        _LAST_SCAN_TIME[f"triangles_{cache_key}"] = now_ts
-        _LAST_SCAN_TIME[f"ascending_{cache_key}"] = now_ts
-        _LAST_SCAN_TIME[f"falling_wedge_{cache_key}"] = now_ts
-        _LAST_SCAN_TIME[f"downward_channel_{cache_key}"] = now_ts
-        _LAST_SCAN_TIME[f"poleflag_{cache_key}"] = now_ts
+        if universe or norm_idx not in ("midcap", "smallcap"):
+            _LAST_SCAN_TIME[f"triangles_{cache_key}"] = now_ts
+            _LAST_SCAN_TIME[f"ascending_{cache_key}"] = now_ts
+            _LAST_SCAN_TIME[f"falling_wedge_{cache_key}"] = now_ts
+            _LAST_SCAN_TIME[f"downward_channel_{cache_key}"] = now_ts
+            _LAST_SCAN_TIME[f"poleflag_{cache_key}"] = now_ts
 
 
 def run_scan_triangles(
@@ -1257,9 +1180,10 @@ def run_scan_triangles(
     tf: str = "daily",
     force_refresh: bool = False,
 ) -> dict:
+    norm_idx = universe_manager.normalize_index_param(index_param)
     tf_norm = "weekly" if tf == "weekly" else "daily"
-    _ensure_tf_scans_computed(index_param, tf_norm, force_refresh=force_refresh)
-    return _SCAN_TRIANGLES_CACHE[f"{index_param}_{tf_norm}"]
+    _ensure_tf_scans_computed(norm_idx, tf_norm, force_refresh=force_refresh)
+    return _SCAN_TRIANGLES_CACHE[f"{norm_idx}_{tf_norm}"]
 
 
 def run_scan_ascending(
@@ -1268,9 +1192,10 @@ def run_scan_ascending(
     force_refresh: bool = False,
 ) -> dict:
     """Scans for high-conviction Ascending Triangles (flat ceiling + rising higher lows)."""
+    norm_idx = universe_manager.normalize_index_param(index_param)
     tf_norm = "weekly" if tf == "weekly" else "daily"
-    _ensure_tf_scans_computed(index_param, tf_norm, force_refresh=force_refresh)
-    return _SCAN_ASCENDING_CACHE[f"{index_param}_{tf_norm}"]
+    _ensure_tf_scans_computed(norm_idx, tf_norm, force_refresh=force_refresh)
+    return _SCAN_ASCENDING_CACHE[f"{norm_idx}_{tf_norm}"]
 
 
 def run_scan_falling_wedge(
@@ -1279,9 +1204,10 @@ def run_scan_falling_wedge(
     force_refresh: bool = False,
 ) -> dict:
     """Scans for high-conviction Falling Wedges (StockEdge green converging wedge)."""
+    norm_idx = universe_manager.normalize_index_param(index_param)
     tf_norm = "weekly" if tf == "weekly" else "daily"
-    _ensure_tf_scans_computed(index_param, tf_norm, force_refresh=force_refresh)
-    return _SCAN_FALLING_WEDGE_CACHE[f"{index_param}_{tf_norm}"]
+    _ensure_tf_scans_computed(norm_idx, tf_norm, force_refresh=force_refresh)
+    return _SCAN_FALLING_WEDGE_CACHE[f"{norm_idx}_{tf_norm}"]
 
 
 def run_scan_downward_channel(
@@ -1290,9 +1216,10 @@ def run_scan_downward_channel(
     force_refresh: bool = False,
 ) -> dict:
     """Scans for high-conviction Downward Channels (StockEdge purple parallel falling channel)."""
+    norm_idx = universe_manager.normalize_index_param(index_param)
     tf_norm = "weekly" if tf == "weekly" else "daily"
-    _ensure_tf_scans_computed(index_param, tf_norm, force_refresh=force_refresh)
-    return _SCAN_DOWNWARD_CHANNEL_CACHE[f"{index_param}_{tf_norm}"]
+    _ensure_tf_scans_computed(norm_idx, tf_norm, force_refresh=force_refresh)
+    return _SCAN_DOWNWARD_CHANNEL_CACHE[f"{norm_idx}_{tf_norm}"]
 
 
 def run_scan_pole_and_flag(
@@ -1300,30 +1227,35 @@ def run_scan_pole_and_flag(
     tf: str = "daily",
     force_refresh: bool = False,
 ) -> dict:
+    norm_idx = universe_manager.normalize_index_param(index_param)
     tf_norm = "weekly" if tf == "weekly" else "daily"
-    _ensure_tf_scans_computed(index_param, tf_norm, force_refresh=force_refresh)
-    return _SCAN_POLEFLAG_CACHE[f"{index_param}_{tf_norm}"]
+    _ensure_tf_scans_computed(norm_idx, tf_norm, force_refresh=force_refresh)
+    return _SCAN_POLEFLAG_CACHE[f"{norm_idx}_{tf_norm}"]
 
 
 def warm_all_scanners(bypass_scan_cache: bool = False):
     """
-    Pre-computes Daily pattern scans, 44 MA, and Weekly pattern scans in 2 single-pass
-    sweeps + 1 fast 44 MA sweep (replacing 11 redundant full-universe loops).
+    Pre-computes Daily pattern scans, 44 MA, and Weekly pattern scans across
+    Nifty 500, All Mid-Cap Stocks, and All Small-Cap Stocks.
     When bypass_scan_cache=True, overwrites existing caches in place so users never see an empty state.
     """
     try:
-        _ensure_tf_scans_computed("nifty500", "daily", bypass_scan_cache=bypass_scan_cache)
-        time.sleep(0.02)
-        run_scan_44ma("nifty500", bypass_scan_cache=bypass_scan_cache)
-        time.sleep(0.02)
-        _ensure_tf_scans_computed("nifty500", "weekly", bypass_scan_cache=bypass_scan_cache)
+        for sec in ("nifty500", "midcap", "smallcap"):
+            if sec != "nifty500" and not get_universe(sec):
+                continue
+            _ensure_tf_scans_computed(sec, "daily", bypass_scan_cache=bypass_scan_cache)
+            time.sleep(0.02)
+            run_scan_44ma(sec, bypass_scan_cache=bypass_scan_cache)
+            time.sleep(0.02)
+            _ensure_tf_scans_computed(sec, "weekly", bypass_scan_cache=bypass_scan_cache)
+            time.sleep(0.02)
 
         if bypass_scan_cache:
             for k in list(_SCAN_TRIANGLES_CACHE.keys()):
                 if "_" not in k:
                     continue
                 idx, tf_key = k.rsplit("_", 1)
-                if idx != "nifty500" and tf_key in ("daily", "weekly"):
+                if idx not in ("nifty500", "midcap", "smallcap") and tf_key in ("daily", "weekly"):
                     _ensure_tf_scans_computed(idx, tf_key, bypass_scan_cache=True)
                     time.sleep(0.02)
 
@@ -1331,7 +1263,7 @@ def warm_all_scanners(bypass_scan_cache: bool = False):
             for k in list(_SCAN_44MA_CACHE.keys()):
                 idx = k.split("_", 1)[0]
                 if k == f"{idx}{default_suffix}":
-                    if idx != "nifty500":
+                    if idx not in ("nifty500", "midcap", "smallcap"):
                         run_scan_44ma(idx, bypass_scan_cache=True)
                         time.sleep(0.02)
                 else:
@@ -1355,7 +1287,7 @@ def api_bootstrap():
       - scope='weekly': all Weekly patterns + funnel + cache status
       - scope='all': Daily + Weekly patterns + 44 MA + funnel + cache status
     """
-    index_param = request.args.get("index", "nifty500").lower()
+    index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     scope = request.args.get("scope", "daily").lower().strip()
     force_refresh = request.args.get("refresh") == "1"
 
@@ -1416,7 +1348,7 @@ def api_bootstrap():
 
 @app.route("/api/scanner/44ma")
 def api_scanner_44ma():
-    index_param = request.args.get("index", "nifty500").lower()
+    index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     try:
         min_price = float(request.args.get("min_price", MIN_SCAN_PRICE))
     except ValueError:
@@ -1457,7 +1389,7 @@ def api_scanner_44ma():
 
 @app.route("/api/scanner/triangles")
 def api_scanner_triangles():
-    index_param = request.args.get("index", "nifty500").lower()
+    index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     tf = request.args.get("timeframe", "daily").lower()
     force_refresh = request.args.get("refresh") == "1"
 
@@ -1470,7 +1402,7 @@ def api_scanner_triangles():
 
 @app.route("/api/scanner/ascending")
 def api_scanner_ascending():
-    index_param = request.args.get("index", "nifty500").lower()
+    index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     tf = request.args.get("timeframe", "daily").lower()
     force_refresh = request.args.get("refresh") == "1"
 
@@ -1483,7 +1415,7 @@ def api_scanner_ascending():
 
 @app.route("/api/scanner/falling_wedge")
 def api_scanner_falling_wedge():
-    index_param = request.args.get("index", "nifty500").lower()
+    index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     tf = request.args.get("timeframe", "daily").lower()
     force_refresh = request.args.get("refresh") == "1"
 
@@ -1496,7 +1428,7 @@ def api_scanner_falling_wedge():
 
 @app.route("/api/scanner/downward_channel")
 def api_scanner_downward_channel():
-    index_param = request.args.get("index", "nifty500").lower()
+    index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     tf = request.args.get("timeframe", "daily").lower()
     force_refresh = request.args.get("refresh") == "1"
 
@@ -1509,7 +1441,7 @@ def api_scanner_downward_channel():
 
 @app.route("/api/scanner/pole_and_flag")
 def api_scanner_pole_and_flag():
-    index_param = request.args.get("index", "nifty500").lower()
+    index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     tf = request.args.get("timeframe", "daily").lower()
     force_refresh = request.args.get("refresh") == "1"
 
@@ -1539,12 +1471,18 @@ def api_debug_symbol(symbol: str):
         strategy=strategy,
         timeframe=tf,
     )
+    meta = universe_manager.get_symbol_metadata(sym)
+    avg_vol = int(round(compute_avg_daily_volume(d_candles))) if d_candles else 0
     return jsonify({
         "symbol": sym,
         "company": comp_name,
         "strategy": strategy,
         "timeframe": tf.capitalize(),
         "bars_analyzed": len(candles),
+        "market_cap_cr": meta.get("market_cap_cr"),
+        "avg_daily_volume": avg_vol,
+        "sebi_rank": meta.get("sebi_rank"),
+        "cap_tier": meta.get("cap_tier"),
         **diag
     })
 
