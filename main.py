@@ -339,6 +339,7 @@ async def scan_44ma(
     ensure_universe_cached(universe, force_refresh=force_refresh)
 
     both, daily, weekly = [], [], []
+    prev_strong_daily, prev_strong_weekly = [], []
     seen_canon = set()
 
     for sym in universe:
@@ -349,9 +350,32 @@ async def scan_44ma(
             elig_ok, _ = universe_manager.passes_section_eligibility(sym, norm_idx, d_c, seen_canon=seen_canon)
             if not elig_ok:
                 continue
+        comp_name = get_company(sym)
+        mcap_cr = None
+        avg_vol_20d = None
+
+        ps_eval = strategies.evaluate_44ma_prev_strong_candle(
+            symbol=sym,
+            company_name=comp_name,
+            daily_candles=d_c,
+            weekly_candles=w_c,
+            min_price=min_price,
+            min_weekly_vol=min_weekly_vol,
+        )
+        if ps_eval:
+            mcap_cr = universe_manager.get_market_cap_cr(sym)
+            avg_vol_20d = int(round(compute_avg_daily_volume(d_c)))
+            for ps_key, target_list in (("daily", prev_strong_daily), ("weekly", prev_strong_weekly)):
+                ps_item = ps_eval.get(ps_key)
+                if ps_item is not None:
+                    ps_item["market_cap_cr"] = mcap_cr
+                    ps_item["avg_daily_volume"] = avg_vol_20d
+                    ps_item["universe_section"] = norm_idx
+                    target_list.append(ps_item)
+
         res = strategies.evaluate_44ma_stock(
             symbol=sym,
-            company_name=get_company(sym),
+            company_name=comp_name,
             daily_candles=d_c,
             weekly_candles=w_c,
             min_price=min_price,
@@ -364,8 +388,12 @@ async def scan_44ma(
             continue
         if allowed_stats and not any(a in res["status"].lower() for a in allowed_stats):
             continue
-        res["market_cap_cr"] = universe_manager.get_market_cap_cr(sym)
-        res["avg_daily_volume"] = int(round(compute_avg_daily_volume(d_c)))
+        if mcap_cr is None:
+            mcap_cr = universe_manager.get_market_cap_cr(sym)
+        if avg_vol_20d is None:
+            avg_vol_20d = int(round(compute_avg_daily_volume(d_c)))
+        res["market_cap_cr"] = mcap_cr
+        res["avg_daily_volume"] = avg_vol_20d
         res["universe_section"] = norm_idx
         if res["timeframe"] == "Both":
             both.append(res)
@@ -377,6 +405,8 @@ async def scan_44ma(
     both.sort(key=lambda x: x["abs_distance"])
     daily.sort(key=lambda x: x["abs_distance"])
     weekly.sort(key=lambda x: x["abs_distance"])
+    prev_strong_daily.sort(key=lambda s: (0 if s.get("crossed_44ma") else 1, abs(s.get("prev_dist_pct", s["abs_distance"])), -s.get("prev_body_pct", 0.0)))
+    prev_strong_weekly.sort(key=lambda s: (0 if s.get("crossed_44ma") else 1, abs(s.get("prev_dist_pct", s["abs_distance"])), -s.get("prev_body_pct", 0.0)))
 
     result = {
         "last_updated": get_ist().strftime("%d-%b-%Y %I:%M %p IST"),
@@ -390,11 +420,15 @@ async def scan_44ma(
             "daily": len(daily),
             "weekly": len(weekly),
             "total_qualifying": len(both) + len(daily) + len(weekly),
+            "prev_strong_daily": len(prev_strong_daily),
+            "prev_strong_weekly": len(prev_strong_weekly),
         },
         "results": {
             "both": both,
             "daily": daily,
             "weekly": weekly,
+            "prev_strong_daily": prev_strong_daily,
+            "prev_strong_weekly": prev_strong_weekly,
         }
     }
     _SCAN_CACHE[cache_key] = result

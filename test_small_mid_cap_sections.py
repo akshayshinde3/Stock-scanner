@@ -257,3 +257,59 @@ def test_fast_loading_priority_perm_failure_readiness_and_ui(isolated_scanner_en
         data = boot.get_json()
         assert data["index"] == idx_name
         assert "daily" in data and "weekly" in data and "ma44" in data
+        assert "prev_strong_daily" in data["ma44"]
+        assert "prev_strong_weekly" in data["ma44"]
+
+
+def test_44ma_prev_strong_green_tab_and_api(isolated_scanner_env):
+    """
+    Verifies the 44 MA 'Prev Strong Green' tab catches previous-bar strong green closes
+    above 44 MA (even when current bar is red or extended > +3% beyond regular band),
+    while preserving regular 44 MA evaluation and rejecting weak/doji/below-MA previous bars.
+    """
+    mid_sym = backend_app.get_universe("midcap")[0]
+    small_sym = backend_app.get_universe("smallcap")[0]
+    dates = _build_weekday_dates(60)
+
+    # Stock 1 (Midcap): 58 flat bars around 400, prev bar [-2] opens 398 <= MA44(~400) & closes strong green at 420 (+5.53% body),
+    # current bar [-1] is a small red pause candle at 417 (+4.1% above MA44 -> outside normal +3% band!)
+    prev_strong_candles = [
+        [dates[i], 400.0, 402.0, 398.0, 400.0, 120_000] for i in range(58)
+    ]
+    prev_strong_candles.append([dates[58], 398.0, 421.0, 397.5, 420.0, 260_000])  # Strong green cross > 44 MA
+    prev_strong_candles.append([dates[59], 420.0, 421.0, 415.0, 417.0, 140_000])  # Red pause today
+
+    # Stock 2 (Smallcap): Previous bar is a weak doji / upper-wick candle (should be rejected)
+    weak_doji_candles = [
+        [dates[i], 400.0, 402.0, 398.0, 400.0, 120_000] for i in range(58)
+    ]
+    weak_doji_candles.append([dates[58], 405.0, 425.0, 403.0, 407.0, 150_000])    # Small body ratio 2/22 < 0.50
+    weak_doji_candles.append([dates[59], 407.0, 410.0, 406.0, 409.0, 130_000])
+
+    with backend_app._cache_lock:
+        backend_app._daily_cache[mid_sym] = prev_strong_candles
+        backend_app._weekly_cache[mid_sym] = resample_to_weekly(prev_strong_candles)
+        backend_app._daily_cache[small_sym] = weak_doji_candles
+        backend_app._weekly_cache[small_sym] = resample_to_weekly(weak_doji_candles)
+
+    # Regular 44 MA does not match mid_sym (today is red and +4.1% > +3%), but Prev Strong Green catches it!
+    res_mid = backend_app.run_scan_44ma("midcap", bypass_scan_cache=True)
+    regular_syms = {it["symbol"] for b in ("both", "daily", "weekly") for it in res_mid["results"][b]}
+    assert mid_sym not in regular_syms
+    ps_daily = res_mid["results"]["prev_strong_daily"]
+    assert len(ps_daily) == 1
+    assert ps_daily[0]["symbol"] == mid_sym
+    assert ps_daily[0]["status"] == "Prev Cross > 44 MA"
+    assert ps_daily[0]["prev_body_pct"] > 5.0
+
+    # Weak doji rejected from Prev Strong Green
+    res_small = backend_app.run_scan_44ma("smallcap", bypass_scan_cache=True)
+    assert all(it["symbol"] != small_sym for it in res_small["results"]["prev_strong_daily"])
+
+    # UI HTML contains the new tab & label
+    client = backend_app.app.test_client()
+    with client.session_transaction() as sess:
+        sess["authenticated"] = True
+    html = client.get("/").get_data(as_text=True)
+    assert "Prev Strong Green" in html
+    assert "prev_strong" in html

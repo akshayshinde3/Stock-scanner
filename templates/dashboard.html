@@ -713,7 +713,7 @@
         falling_wedge: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         downward_channel: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         pole_and_flag: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
-        ma44: { daily: [], weekly: [], totalUnique: 0 }
+        ma44: { daily: [], weekly: [], prev_strong_daily: [], prev_strong_weekly: [], totalUnique: 0 }
       });
       let store = createEmptyStore();
       const sectionCache = {}; // idxKey -> { store, loadedKeys, lastUpdated, ready }
@@ -869,6 +869,8 @@
 
         store.ma44.daily = buildTfList("daily");
         store.ma44.weekly = buildTfList("weekly");
+        store.ma44.prev_strong_daily = results.prev_strong_daily || [];
+        store.ma44.prev_strong_weekly = results.prev_strong_weekly || [];
         store.ma44.totalUnique = bothList.length + dailyOnly.length + weeklyOnly.length;
       }
 
@@ -1304,20 +1306,42 @@
 
         if (activeSection === "ma44") {
           const allTf = store.ma44[tf] || [];
-          const dailyLen = store.ma44.daily.length;
-          const weeklyLen = store.ma44.weekly.length;
+          const psDaily = store.ma44.prev_strong_daily || [];
+          const psWeekly = store.ma44.prev_strong_weekly || [];
+          const psCnt = (tf === "weekly" ? psWeekly : psDaily).length;
+          const dailyLen = sectionMode === "prev_strong" ? psDaily.length : store.ma44.daily.length;
+          const weeklyLen = sectionMode === "prev_strong" ? psWeekly.length : store.ma44.weekly.length;
           const bCnt = breakoutCountOverride != null
             ? breakoutCountOverride
             : allTf.filter(it => (it.status || "").includes("Above")).length;
           const fCnt = formingCountOverride != null
             ? formingCountOverride
             : allTf.filter(it => !(it.status || "").includes("Above")).length;
+          const psBtn = `
+            <button class="tv-seg-btn ${sectionMode === 'prev_strong' ? 'active' : ''}" onclick="setSectionMode('prev_strong')" style="${sectionMode === 'prev_strong' ? 'color:#047857;' : ''}" title="Stocks where previous candle was a strong green close above 44 MA">
+              <span style="width:6px;height:6px;border-radius:9999px;background:#10b981;display:inline-block;margin-right:4px;vertical-align:middle;"></span>
+              Prev Strong Green <span class="font-mono">(${psCnt})</span>
+            </button>
+          `;
           container.innerHTML = `
             <div class="tv-seg-control">
               ${mkBtn('Daily (' + dailyLen + ')', 'daily', tf === 'daily')}
               ${mkBtn('Weekly (' + weeklyLen + ')', 'weekly', tf === 'weekly')}
             </div>
-            ${mkChildModeBar(bCnt, fCnt)}
+            <div class="tv-seg-control" aria-label="44 MA sub-tabs">
+              <button class="tv-seg-btn ${sectionMode === 'all' ? 'active' : ''}" onclick="setSectionMode('all')">
+                All <span class="font-mono" style="opacity:0.75;">(${bCnt + fCnt})</span>
+              </button>
+              <button class="tv-seg-btn ${sectionMode === 'breakout' ? 'active' : ''}" onclick="setSectionMode('breakout')" style="${sectionMode === 'breakout' ? 'color:#047857;' : ''}">
+                <span style="width:6px;height:6px;border-radius:9999px;background:var(--tv-green);display:inline-block;margin-right:4px;vertical-align:middle;"></span>
+                Breakout <span class="font-mono">(${bCnt})</span>
+              </button>
+              <button class="tv-seg-btn ${sectionMode === 'formation' ? 'active' : ''}" onclick="setSectionMode('formation')" style="${sectionMode === 'formation' ? 'color:#b45309;' : ''}">
+                <span style="width:6px;height:6px;border-radius:9999px;background:var(--tv-orange);display:inline-block;margin-right:4px;vertical-align:middle;"></span>
+                Formation <span class="font-mono">(${fCnt})</span>
+              </button>
+              ${psBtn}
+            </div>
           `;
           return;
         }
@@ -1343,7 +1367,7 @@
       };
 
       window.setSectionMode = function(mode) {
-        sectionMode = (mode === "breakout" || mode === "formation") ? mode : "all";
+        sectionMode = (mode === "breakout" || mode === "formation" || mode === "prev_strong") ? mode : "all";
         if (sectionMode === "formation") showWatchlist = true;
         scheduleRenderView();
       };
@@ -1425,7 +1449,9 @@
           const maBreakoutCnt = rawMa.filter(it => (it.status || "").includes("Above")).length;
           const maFormCnt = rawMa.length - maBreakoutCnt;
           let maFiltered = rawMa;
-          if (sectionMode === "breakout") {
+          if (sectionMode === "prev_strong") {
+            maFiltered = (tf === "weekly" ? store.ma44.prev_strong_weekly : store.ma44.prev_strong_daily) || [];
+          } else if (sectionMode === "breakout") {
             maFiltered = rawMa.filter(it => (it.status || "").includes("Above"));
           } else if (sectionMode === "formation") {
             maFiltered = rawMa.filter(it => !(it.status || "").includes("Above"));
@@ -1433,7 +1459,9 @@
           const list = filterAndSort(maFiltered);
           renderChildBar(maFormCnt, maBreakoutCnt);
           countText.textContent = list.length;
-          bannerDesc.innerHTML = `<b style="color:var(--tv-ink);">${secLabel}</b> &bull; <b style="color:var(--tv-ink);">44 MA (${tf.toUpperCase()})</b> &bull; Rising 44 SMA &bull; Pullback + Green Candle`;
+          bannerDesc.innerHTML = sectionMode === "prev_strong"
+            ? `<b style="color:var(--tv-ink);">${secLabel}</b> &bull; <b style="color:var(--tv-ink);">44 MA (${tf.toUpperCase()})</b> &bull; Previous Candle Strong Green Close Above 44 MA`
+            : `<b style="color:var(--tv-ink);">${secLabel}</b> &bull; <b style="color:var(--tv-ink);">44 MA (${tf.toUpperCase()})</b> &bull; Rising 44 SMA &bull; Pullback + Green Candle`;
           render44MaTable(list, myToken);
           return;
         }
@@ -1596,7 +1624,9 @@
         if (list.length === 0) {
           const emptyMsg = isCacheWarming
             ? 'Downloading NSE market data in the background — qualifying stocks will appear automatically.'
-            : 'No stocks qualifying within the -1% to +3% 44 MA pullback band.';
+            : (sectionMode === "prev_strong"
+                ? 'No stocks found with a strong green previous candle closing above 44 MA.'
+                : 'No stocks qualifying within the -1% to +3% 44 MA pullback band.');
           tbody.innerHTML = `<tr><td colspan="12" style="padding:3rem 1rem;text-align:center;color:var(--tv-muted);">${emptyMsg}</td></tr>`;
           return;
         }
@@ -1613,11 +1643,17 @@
           let badgeBg = 'var(--tv-pill)', badgeColor = 'var(--tv-muted)';
           if (item.status === "Touching" || (item.status && item.status.includes("Touching"))) {
             badgeBg = 'var(--tv-blue-soft)'; badgeColor = 'var(--tv-blue)';
-          } else if (item.status && item.status.includes("Above")) {
+          } else if (item.status && item.status.includes("Cross")) {
+            badgeBg = 'var(--tv-blue-soft)'; badgeColor = 'var(--tv-blue)';
+          } else if (item.status && (item.status.includes("Above") || item.status.includes("Strong"))) {
             badgeBg = 'var(--tv-green-soft)'; badgeColor = 'var(--tv-green)';
           } else if (item.status && item.status.includes("Near Below")) {
             badgeBg = 'var(--tv-orange-soft)'; badgeColor = '#b45309';
           }
+
+          const statusTitle = item.prev_body_pct != null
+            ? `Prev Candle (${item.prev_date || 'Prev'}): +${item.prev_body_pct}% green body • Prev Close ${item.prev_dist_pct >= 0 ? '+' : ''}${item.prev_dist_pct}% vs 44 MA`
+            : "";
 
           return `
             <tr class="cursor-pointer" onclick="openChartModal('${item.symbol}', '${tfArg}')">
@@ -1635,7 +1671,7 @@
               <td class="font-mono" style="text-align:right;color:var(--tv-red);font-weight:500;">&#8377;${fmt(item.ma44)}</td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:${item.distance_pct >= 0 ? 'var(--tv-green)' : 'var(--tv-red)'};">${item.distance_pct > 0 ? '+' : ''}${Number(item.distance_pct).toFixed(2)}%</td>
               <td style="text-align:center;">
-                <span style="display:inline-flex;align-items:center;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${badgeBg};color:${badgeColor};">${item.status}</span>
+                <span title="${statusTitle}" style="display:inline-flex;align-items:center;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${badgeBg};color:${badgeColor};">${item.status}</span>
               </td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:${isUp ? 'var(--tv-green)' : 'var(--tv-red)'};">${isUp ? '+' : ''}${item.day_change_pct}%</td>
               <td class="font-mono" style="text-align:center;">
@@ -1709,7 +1745,9 @@
         const secData = store[lookupStrat];
         let found = null;
         if (lookupStrat === "ma44") {
-          found = (store.ma44[reqTf] || []).find(x => x.symbol === symbol);
+          const psList = (reqTf === "weekly" ? store.ma44.prev_strong_weekly : store.ma44.prev_strong_daily) || [];
+          found = (store.ma44[reqTf] || []).find(x => x.symbol === symbol)
+               || psList.find(x => x.symbol === symbol);
         } else if (secData && secData[reqTf]) {
           found = (secData[reqTf].confirmed || []).find(x => x.symbol === symbol)
                || (secData[reqTf].forming || []).find(x => x.symbol === symbol);

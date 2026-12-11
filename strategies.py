@@ -388,6 +388,151 @@ def evaluate_44ma_stock(
     }
 
 
+def analyze_44ma_prev_strong_timeframe(
+    candles: list,
+    timeframe: str = "daily",
+) -> Optional[dict]:
+    """
+    Identifies stocks where the PREVIOUS completed bar (candles[-2]) printed a strong green
+    candle closing strictly above that bar's 44 SMA, while current close holds >= current 44 SMA.
+      - Previous bar green body >= 1.5% (Close > Open * 1.015)
+      - Body >= 50% of candle range and closing in top 35% of range
+      - Previous Close > Previous 44 SMA
+      - Current Close >= Current 44 SMA
+    """
+    if not candles or len(candles) < (MA_PERIOD + 2):
+        return None
+
+    sub = candles[-60:] if len(candles) > 60 else candles
+    closes = [float(c[4]) for c in sub]
+    highs = [float(c[2]) for c in sub]
+    lows = [float(c[3]) for c in sub]
+    opens = [float(c[1]) for c in sub]
+    volumes = [int(c[5]) for c in sub]
+
+    prev_open = opens[-2]
+    prev_high = highs[-2]
+    prev_low = lows[-2]
+    prev_close = closes[-2]
+    prev_span = prev_high - prev_low
+    if prev_open <= 0 or prev_span <= 0 or prev_close <= prev_open:
+        return None
+
+    body_ratio = (prev_close - prev_open) / prev_span
+    close_pos = (prev_close - prev_low) / prev_span
+    prev_body_pct = ((prev_close - prev_open) / prev_open) * 100.0
+    if body_ratio < 0.50 or close_pos < 0.65 or prev_body_pct < 1.5:
+        return None
+
+    raw_ma_now = sum(closes[-MA_PERIOD:]) / MA_PERIOD
+    raw_ma_prev = sum(closes[-(MA_PERIOD + 1):-1]) / MA_PERIOD
+    raw_ma_high_prev = sum(highs[-(MA_PERIOD + 1):-1]) / MA_PERIOD
+    if raw_ma_now <= 0 or raw_ma_prev <= 0:
+        return None
+
+    if prev_close <= raw_ma_prev:
+        return None
+
+    cur_close = closes[-1]
+    if cur_close < raw_ma_now:
+        return None
+
+    cur_vol = volumes[-1]
+    dist_pct = round(((cur_close - raw_ma_now) / raw_ma_now) * 100.0, 2)
+    prev_dist_pct = round(((prev_close - raw_ma_prev) / raw_ma_prev) * 100.0, 2)
+    day_change_pct = round(((cur_close - prev_close) / prev_close) * 100.0, 2) if prev_close else 0.0
+
+    recent_vol = sum(volumes[-5:]) if len(volumes) >= 5 else sum(volumes)
+    hist_v = volumes[-21:-1] if len(volumes) >= 21 else volumes[:-1]
+    avg_20_vol = (sum(hist_v) / max(1, len(hist_v))) if hist_v else cur_vol
+    eff_vol = adjusted_bar_volume(cur_vol, sub[-1][0], timeframe=timeframe)
+    vol_ratio = round(eff_vol / max(1.0, avg_20_vol), 2) if avg_20_vol > 0 else 1.0
+
+    crossed_44ma = bool(prev_open <= raw_ma_prev or prev_low <= raw_ma_high_prev)
+    status_label = "Prev Cross > 44 MA" if crossed_44ma else "Prev Strong > 44 MA"
+
+    return {
+        "cmp": round(cur_close, 2),
+        "ma44": round(raw_ma_now, 2),
+        "ma44_high": round(sum(highs[-MA_PERIOD:]) / MA_PERIOD, 2),
+        "distance_pct": dist_pct,
+        "abs_distance": abs(dist_pct),
+        "status": status_label,
+        "day_change_pct": day_change_pct,
+        "volume": int(cur_vol),
+        "vol_ratio": vol_ratio,
+        "weekly_volume": int(recent_vol),
+        "prev_date": str(sub[-2][0])[:10],
+        "prev_body_pct": round(prev_body_pct, 2),
+        "prev_dist_pct": prev_dist_pct,
+        "crossed_44ma": crossed_44ma,
+        "sparkline": [round(c, 2) for c in closes[-12:]],
+    }
+
+
+def evaluate_44ma_prev_strong_candle(
+    symbol: str,
+    company_name: str,
+    daily_candles: list,
+    weekly_candles: list,
+    min_price: float = MIN_SCAN_PRICE,
+    min_weekly_vol: int = 0,
+    min_daily_turnover: float = MIN_AVG_DAILY_TURNOVER_INR,
+) -> Optional[Dict[str, Optional[dict]]]:
+    """Evaluates Daily & Weekly series for a previous-bar strong green close above 44 MA."""
+    if daily_candles:
+        liq_ok, _ = passes_basic_liquidity(
+            daily_candles,
+            timeframe="daily",
+            min_price=min_price,
+            min_daily_turnover=min_daily_turnover,
+        )
+        if not liq_ok:
+            return None
+    elif weekly_candles:
+        liq_ok, _ = passes_basic_liquidity(
+            weekly_candles,
+            timeframe="weekly",
+            min_price=min_price,
+            min_daily_turnover=min_daily_turnover,
+        )
+        if not liq_ok:
+            return None
+
+    d_res = analyze_44ma_prev_strong_timeframe(daily_candles, timeframe="daily") if daily_candles else None
+    w_res = analyze_44ma_prev_strong_timeframe(weekly_candles, timeframe="weekly") if weekly_candles else None
+    if not d_res and not w_res:
+        return None
+
+    cmp_price = d_res["cmp"] if d_res else w_res["cmp"]
+    if min_price > 0 and cmp_price < min_price:
+        return None
+
+    vol_check = (d_res["weekly_volume"] if d_res else 0) or (w_res["volume"] if w_res else 0)
+    if min_weekly_vol > 0 and vol_check < min_weekly_vol:
+        return None
+
+    tf_badge = "Both" if (d_res and w_res) else None
+    prev_day_vol = get_prev_day_volume(daily_candles) if daily_candles else 0
+
+    def _pack(tf_name: str, sub: Optional[dict]) -> Optional[dict]:
+        if not sub:
+            return None
+        return {
+            "symbol": symbol,
+            "company": company_name,
+            "pattern": f"44 MA Prev Strong ({tf_badge or tf_name})",
+            "prev_day_volume": prev_day_vol,
+            "timeframe": tf_badge or tf_name,
+            **sub,
+        }
+
+    return {
+        "daily": _pack("Daily", d_res),
+        "weekly": _pack("Weekly", w_res),
+    }
+
+
 def evaluate_44ma_breakout(
     symbol: str,
     company: str,

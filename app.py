@@ -979,6 +979,8 @@ def run_scan_44ma(
         both_results = []
         daily_results = []
         weekly_results = []
+        prev_strong_daily = []
+        prev_strong_weekly = []
         seen_canon = set()
 
         # Pure in-memory tight loop (zero ThreadPool/GIL overhead, zero blocking network I/O)
@@ -993,9 +995,33 @@ def run_scan_44ma(
                 if not elig_ok:
                     continue
 
+            comp_name = get_company_name(sym)
+            mcap_cr = None
+            avg_vol_20d = None
+
+            ps_eval = strategies.evaluate_44ma_prev_strong_candle(
+                symbol=sym,
+                company_name=comp_name,
+                daily_candles=d_candles,
+                weekly_candles=w_candles,
+                min_price=min_price,
+                min_weekly_vol=min_weekly_vol,
+                min_daily_turnover=min_daily_turnover,
+            )
+            if ps_eval:
+                mcap_cr = universe_manager.get_market_cap_cr(sym)
+                avg_vol_20d = int(round(compute_avg_daily_volume(d_candles)))
+                for ps_key, target_list in (("daily", prev_strong_daily), ("weekly", prev_strong_weekly)):
+                    ps_item = ps_eval.get(ps_key)
+                    if ps_item is not None:
+                        ps_item["market_cap_cr"] = mcap_cr
+                        ps_item["avg_daily_volume"] = avg_vol_20d
+                        ps_item["universe_section"] = norm_idx
+                        target_list.append(ps_item)
+
             stock_eval = strategies.evaluate_44ma_stock(
                 symbol=sym,
-                company_name=get_company_name(sym),
+                company_name=comp_name,
                 daily_candles=d_candles,
                 weekly_candles=w_candles,
                 min_price=min_price,
@@ -1013,8 +1039,12 @@ def run_scan_44ma(
                 if not any(a in stat for a in allowed_statuses):
                     continue
 
-            stock_eval["market_cap_cr"] = universe_manager.get_market_cap_cr(sym)
-            stock_eval["avg_daily_volume"] = int(round(compute_avg_daily_volume(d_candles)))
+            if mcap_cr is None:
+                mcap_cr = universe_manager.get_market_cap_cr(sym)
+            if avg_vol_20d is None:
+                avg_vol_20d = int(round(compute_avg_daily_volume(d_candles)))
+            stock_eval["market_cap_cr"] = mcap_cr
+            stock_eval["avg_daily_volume"] = avg_vol_20d
             stock_eval["universe_section"] = norm_idx
 
             tf = stock_eval["timeframe"]
@@ -1028,6 +1058,8 @@ def run_scan_44ma(
         both_results.sort(key=lambda s: s["abs_distance"])
         daily_results.sort(key=lambda s: s["abs_distance"])
         weekly_results.sort(key=lambda s: s["abs_distance"])
+        prev_strong_daily.sort(key=lambda s: (0 if s.get("crossed_44ma") else 1, abs(s.get("prev_dist_pct", s["abs_distance"])), -s.get("prev_body_pct", 0.0)))
+        prev_strong_weekly.sort(key=lambda s: (0 if s.get("crossed_44ma") else 1, abs(s.get("prev_dist_pct", s["abs_distance"])), -s.get("prev_body_pct", 0.0)))
 
         now_ist = get_current_ist_time()
         payload = {
@@ -1042,11 +1074,15 @@ def run_scan_44ma(
                 "daily": len(daily_results),
                 "weekly": len(weekly_results),
                 "total_qualifying": len(both_results) + len(daily_results) + len(weekly_results),
+                "prev_strong_daily": len(prev_strong_daily),
+                "prev_strong_weekly": len(prev_strong_weekly),
             },
             "results": {
                 "both": both_results,
                 "daily": daily_results,
                 "weekly": weekly_results,
+                "prev_strong_daily": prev_strong_daily,
+                "prev_strong_weekly": prev_strong_weekly,
             }
         }
 
