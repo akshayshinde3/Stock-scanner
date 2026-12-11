@@ -121,12 +121,14 @@ _batch_lock = threading.Lock()
 _bg_fetch_lock = threading.Lock()
 _disk_save_lock = threading.Lock()
 _bg_fetch_active = False
+_priority_fetch_lock = threading.Lock()
+_priority_fetch_queue: List[str] = []
 _perm_failed_symbols: set = set()
 _failed_at: Dict[str, float] = {}
 _transient_failed_at: Dict[str, float] = {}
 
 _http_session = requests.Session()
-_adapter = requests.adapters.HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=1)
+_adapter = requests.adapters.HTTPAdapter(pool_connections=24, pool_maxsize=24, max_retries=1)
 _http_session.mount("https://", _adapter)
 _http_session.mount("http://", _adapter)
 _http_session.headers.update({
@@ -432,10 +434,10 @@ def get_cached_candles(symbol: str, force_refresh: bool = False, fetch_if_missin
     return d_candles, w_candles
 
 
-def _fetch_symbols_batch(symbols: List[str], max_workers: int = 6) -> int:
-    """Fetches daily/weekly updates politely (prefers range=5d delta when history exists)."""
+def _fetch_symbols_batch_stats(symbols: List[str], max_workers: int = 12) -> Tuple[int, int, set]:
+    """Fetches daily/weekly updates concurrently, returning (new_count, transient_hits, updated_sections)."""
     if not symbols:
-        return 0
+        return 0, 0, set()
 
     with _cache_lock:
         existing_snap = {s: (_daily_cache.get(s), _weekly_cache.get(s)) for s in symbols}
@@ -446,6 +448,8 @@ def _fetch_symbols_batch(symbols: List[str], max_workers: int = 6) -> int:
         return s, d, w, err_kind
 
     new_count = 0
+    transient_hits = 0
+    touched_sections: set = set()
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         for fut in as_completed({executor.submit(_fetch_one, s): s for s in symbols}):
             try:
@@ -460,14 +464,24 @@ def _fetch_symbols_batch(symbols: List[str], max_workers: int = 6) -> int:
                         _failed_at.pop(s, None)
                         _transient_failed_at.pop(s, None)
                     new_count += 1
+                    sec = universe_manager.get_symbol_section(s)
+                    if sec in ("nifty500", "midcap", "smallcap"):
+                        touched_sections.add(sec)
                 elif err_kind == "perm":
                     _perm_failed_symbols.add(s)
                     _failed_at[s] = now_ts
                     _transient_failed_at.pop(s, None)
                 else:
                     _transient_failed_at[s] = now_ts
+                    transient_hits += 1
             except Exception:
                 pass
+    return new_count, transient_hits, touched_sections
+
+
+def _fetch_symbols_batch(symbols: List[str], max_workers: int = 12) -> int:
+    """Fetches daily/weekly updates politely (prefers range=5d delta when history exists)."""
+    new_count, _, _ = _fetch_symbols_batch_stats(symbols, max_workers=max_workers)
     return new_count
 
 
@@ -481,9 +495,9 @@ def _sync_universe_globals() -> None:
 
 def _on_metadata_ready() -> None:
     _sync_universe_globals()
-    clear_scan_caches()
+    clear_scan_caches_for_sections(("midcap", "smallcap"))
     tracked = universe_manager.get_all_tracked_symbols()
-    ensure_universe_cached(tracked, force_refresh=False, on_complete=warm_all_scanners)
+    ensure_universe_cached(tracked, force_refresh=False, max_workers=12, on_complete=warm_all_scanners)
 
 
 def _is_candle_cache_warm() -> bool:
@@ -492,16 +506,40 @@ def _is_candle_cache_warm() -> bool:
         return len(_daily_cache) >= len(tracked) * 0.9
 
 
+def _is_section_cache_warm(norm_idx: str) -> bool:
+    u = get_universe(norm_idx)
+    if not u:
+        return False
+    with _cache_lock:
+        cached = sum(1 for sym in u if sym in _daily_cache)
+    return cached >= len(u) * 0.9
+
+
+def _enqueue_priority_symbols(symbols: List[str]) -> None:
+    if not symbols:
+        return
+    with _cache_lock:
+        missing = [s for s in symbols if s not in _daily_cache or s not in _weekly_cache]
+    if not missing:
+        return
+    with _priority_fetch_lock:
+        existing = set(_priority_fetch_queue)
+        new_items = [s for s in missing if s not in existing]
+        if new_items:
+            _priority_fetch_queue[:0] = new_items
+
+
 def ensure_universe_cached(
     universe: List[str],
     force_refresh: bool = False,
-    max_workers: int = 6,
+    max_workers: int = 12,
     on_complete: Optional[Any] = None,
 ) -> None:
     """
     Ensures the given universe is cached and up to date.
-    Non-blocking for normal scans: prioritizes top liquid symbols first and refreshes
-    missing/stale symbols in small polite chunks to stay well below Render 512MB RAM & Yahoo 429 limits.
+    Downloads cold/uncached symbols before stale deltas, prioritizes Mid-Cap and active
+    liquid Small-Cap stocks, accepts demand-driven priority promotions while active,
+    and saves partial disk checkpoints cleanly.
     """
     global _bg_fetch_active
 
@@ -514,15 +552,22 @@ def ensure_universe_cached(
     else:
         now_ts = time.time()
         now_ist = get_current_ist_time()
+        cold_missing: List[str] = []
+        stale_deltas: List[str] = []
         with _cache_lock:
-            symbols_to_fetch = []
             for s in universe:
                 if s in _perm_failed_symbols and (now_ts - _failed_at.get(s, 0.0)) < _PERM_RETRY_COOLDOWN:
                     continue
                 if s in _transient_failed_at and (now_ts - _transient_failed_at.get(s, 0.0)) < _TRANSIENT_RETRY_COOLDOWN:
                     continue
-                if s not in _daily_cache or s not in _weekly_cache or _is_symbol_cache_stale(_daily_fetched_at.get(s, 0.0), now_ts, now_ist):
-                    symbols_to_fetch.append(s)
+                if s not in _daily_cache or s not in _weekly_cache:
+                    cold_missing.append(s)
+                elif _is_symbol_cache_stale(_daily_fetched_at.get(s, 0.0), now_ts, now_ist):
+                    stale_deltas.append(s)
+
+        cold_missing.sort(key=universe_manager.get_download_priority_key)
+        stale_deltas.sort(key=universe_manager.get_download_priority_key)
+        symbols_to_fetch = cold_missing + stale_deltas
 
     if not symbols_to_fetch:
         if on_complete and not force_refresh:
@@ -530,32 +575,69 @@ def ensure_universe_cached(
         return
 
     if not force_refresh:
+        _enqueue_priority_symbols(symbols_to_fetch if len(symbols_to_fetch) <= 450 else universe)
         keep_existing_scans = _is_candle_cache_warm() and bool(_SCAN_TRIANGLES_CACHE)
         with _bg_fetch_lock:
             if _bg_fetch_active:
                 return
             _bg_fetch_active = True
 
-        def _bg_fetch_worker(to_fetch, preserve_scans):
+        def _bg_fetch_worker(base_queue: List[str], preserve_scans: bool):
             global _bg_fetch_active
             total_new = 0
+            unsaved_new = 0
+            processed: set = set()
+            midcap_warmed_early = _is_section_cache_warm("midcap")
+            base_idx = 0
+            base_len = len(base_queue)
+
             try:
                 with _batch_lock:
-                    priority = to_fetch[:60]
-                    rest = to_fetch[60:]
+                    while True:
+                        chunk: List[str] = []
+                        chunk_limit = 36
 
-                    new_p = _fetch_symbols_batch(priority, max_workers=max_workers)
-                    total_new += new_p
-                    if new_p > 0 and not preserve_scans:
-                        clear_scan_caches()
+                        with _priority_fetch_lock:
+                            while _priority_fetch_queue and len(chunk) < chunk_limit:
+                                cand = _priority_fetch_queue.pop(0)
+                                if cand not in processed:
+                                    processed.add(cand)
+                                    chunk.append(cand)
 
-                    for i in range(0, len(rest), 80):
-                        chunk = rest[i:i + 80]
-                        new_chunk = _fetch_symbols_batch(chunk, max_workers=max_workers)
-                        total_new += new_chunk
-                        if new_chunk > 0 and not preserve_scans and (i + 80) % 240 == 0:
-                            clear_scan_caches()
-                        time.sleep(0.08)
+                        while base_idx < base_len and len(chunk) < chunk_limit:
+                            cand = base_queue[base_idx]
+                            base_idx += 1
+                            if cand not in processed:
+                                processed.add(cand)
+                                chunk.append(cand)
+
+                        if not chunk:
+                            break
+
+                        new_cnt, transient_hits, touched = _fetch_symbols_batch_stats(
+                            chunk, max_workers=max_workers
+                        )
+                        total_new += new_cnt
+                        unsaved_new += new_cnt
+
+                        if new_cnt > 0 and not preserve_scans:
+                            clear_scan_caches_for_sections(touched)
+
+                        if not midcap_warmed_early and _is_section_cache_warm("midcap"):
+                            midcap_warmed_early = True
+                            try:
+                                _ensure_tf_scans_computed("midcap", "daily", bypass_scan_cache=True)
+                                run_scan_44ma("midcap", bypass_scan_cache=True)
+                                _ensure_tf_scans_computed("midcap", "weekly", bypass_scan_cache=True)
+                            except Exception:
+                                pass
+
+                        if unsaved_new >= 160:
+                            save_disk_cache()
+                            unsaved_new = 0
+
+                        if transient_hits > 0:
+                            time.sleep(0.15)
 
                     if total_new > 0:
                         if not preserve_scans or on_complete is None:
@@ -587,6 +669,9 @@ def ensure_universe_cached(
 
 def background_cache_warmup():
     print("Background candle warmup starting...")
+    # Kick off NSE + Yahoo metadata discovery concurrently while warming Nifty 500 scans
+    universe_manager.ensure_metadata_warm(blocking=False)
+
     with _cache_lock:
         cached_count = len(_daily_cache)
     if cached_count >= len(UNIVERSE_NIFTY500) * 0.9:
@@ -595,8 +680,13 @@ def background_cache_warmup():
         run_scan_44ma("nifty500")
         _ensure_tf_scans_computed("nifty500", "weekly")
 
-    # Populate NSE master list & market-cap ranks for Mid-Cap / Small-Cap sections
-    universe_manager.ensure_metadata_warm(blocking=True)
+    # Wait briefly for metadata thread if still finishing, otherwise trigger fallback
+    wait_deadline = time.time() + 25.0
+    while universe_manager.get_metadata_summary().get("meta_bg_active") and time.time() < wait_deadline:
+        time.sleep(0.2)
+    if not universe_manager.get_metadata_summary().get("meta_ready"):
+        universe_manager.ensure_metadata_warm(blocking=True)
+
     _sync_universe_globals()
     tracked = universe_manager.get_all_tracked_symbols()
 
@@ -605,11 +695,12 @@ def background_cache_warmup():
     if cached_count >= len(tracked) * 0.9:
         print(f"Candle cache ready ({cached_count} symbols in memory).")
         warm_all_scanners()
-        ensure_universe_cached(tracked, force_refresh=False, on_complete=warm_all_scanners)
+        ensure_universe_cached(tracked, force_refresh=False, max_workers=12, on_complete=warm_all_scanners)
         return
     ensure_universe_cached(
         tracked,
         force_refresh=False,
+        max_workers=12,
         on_complete=warm_all_scanners,
     )
 
@@ -623,6 +714,7 @@ def _background_scan_loop():
             ensure_universe_cached(
                 universe_manager.get_all_tracked_symbols(),
                 force_refresh=False,
+                max_workers=12,
                 on_complete=warm_all_scanners,
             )
         except Exception:
@@ -712,13 +804,15 @@ def _build_cache_status_dict(index_param: str) -> dict:
     funnel = _SCAN_FUNNEL_CACHE.get(f"{norm_idx}_daily") or _SCAN_FUNNEL_CACHE.get(f"{norm_idx}_weekly") or {}
     meta_summary = universe_manager.get_metadata_summary()
     meta_blocking = (norm_idx in ("midcap", "smallcap")) and (not meta_summary.get("meta_ready") or meta_summary.get("meta_bg_active"))
+    sec_ready = (not meta_blocking) and (cached >= total * 0.9 if total > 0 else True)
+    sec_bg_active = bool(meta_blocking) or (bool(_bg_fetch_active) and not sec_ready)
     return {
         "index": norm_idx,
         "total": total,
         "cached": cached,
         "pct": round((cached / total) * 100, 1) if total > 0 else (0 if meta_blocking else 100),
-        "ready": (not meta_blocking) and (cached >= total * 0.9 if total > 0 else True),
-        "bg_active": _bg_fetch_active or bool(meta_summary.get("meta_bg_active")),
+        "ready": sec_ready,
+        "bg_active": sec_bg_active,
         "perm_failed": len(perm_list),
         "perm_failed_sample": perm_list[:10],
         "transient_failed": transient_cnt,
@@ -759,13 +853,14 @@ _compute_locks_mutex = threading.Lock()
 def _get_cached_scan(cache_dict: dict, cache_key: str, time_key: str) -> Optional[dict]:
     """
     Returns cached scan result if still valid:
-      - During cold-start candle download (<90% cached): 45s TTL for incremental results.
-      - During steady-state operation (including background delta syncs): 30m TTL so
-        visitors get instant cached tables while background refreshes rebuild in place.
+      - During cold-start candle download of THAT section (<90% cached): 45s TTL for progressive results.
+      - Once THAT section is >=90% cached: full 30m TTL even if another section continues warming.
     """
     if cache_key not in cache_dict:
         return None
-    ttl = 45 if (_bg_fetch_active and not _is_candle_cache_warm()) else 1800
+    norm_idx = cache_key.split("_", 1)[0]
+    sec_warm = _is_section_cache_warm(norm_idx)
+    ttl = 45 if (_bg_fetch_active and not sec_warm) else 1800
     if time.time() - _LAST_SCAN_TIME.get(time_key, 0) < ttl:
         return cache_dict[cache_key]
     return None
@@ -778,6 +873,30 @@ def _get_compute_lock(key: str) -> threading.Lock:
             lk = threading.Lock()
             _compute_locks[key] = lk
         return lk
+
+
+def clear_scan_caches_for_sections(sections) -> None:
+    """Invalidates cached scan payloads only for the given section prefixes."""
+    sec_set = set(sections or ())
+    if not sec_set:
+        return
+    prefixes = tuple(f"{s}_" for s in sec_set)
+    for cache_dict in (
+        _SCAN_44MA_CACHE,
+        _SCAN_ASCENDING_CACHE,
+        _SCAN_TRIANGLES_CACHE,
+        _SCAN_FALLING_WEDGE_CACHE,
+        _SCAN_DOWNWARD_CHANNEL_CACHE,
+        _SCAN_POLEFLAG_CACHE,
+        _SCAN_FUNNEL_CACHE,
+    ):
+        for k in [key for key in cache_dict if key.startswith(prefixes)]:
+            cache_dict.pop(k, None)
+    for tk in [
+        key for key in _LAST_SCAN_TIME
+        if any(f"_{s}_" in key or key.startswith(prefixes) for s in sec_set)
+    ]:
+        _LAST_SCAN_TIME.pop(tk, None)
 
 
 def clear_scan_caches():

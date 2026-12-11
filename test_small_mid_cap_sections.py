@@ -354,3 +354,54 @@ def test_pattern_scanner_dedup_and_eligibility(isolated_scanner_env, monkeypatch
     assert mid_syms.isdisjoint(small_syms)
     assert mid_res["symmetrical"][0]["market_cap_cr"] == 25_000.0
     assert mid_res["symmetrical"][0]["avg_daily_volume"] == 250_000
+
+
+def test_loading_optimizations_prefilter_priority_and_section_status(isolated_scanner_env):
+    """Verifies dead micro-volume prefilter, download priority order, and section-scoped cache telemetry."""
+    records = _build_realistic_ranked_metadata()
+    # Add high-volume Small-Cap, borderline Small-Cap, and mathematically dead <25k volume Small-Cap
+    records["SMALL_LIQUID_FIRST"] = {"market_cap_cr": 4_000.0, "yf_avg_vol": 450_000.0, "yf_avg_vol_10d": 500_000.0}
+    records["SMALL_BORDERLINE"] = {"market_cap_cr": 4_100.0, "yf_avg_vol": 35_000.0, "yf_avg_vol_10d": 35_000.0}
+    records["SMALL_MICRO_VOL"] = {"market_cap_cr": 4_200.0, "yf_avg_vol": 12_000.0, "yf_avg_vol_10d": 15_000.0}
+
+    universe_manager.set_symbol_metadata_for_test(records, replace=True)
+    backend_app._sync_universe_globals()
+
+    small_u = backend_app.get_universe("smallcap")
+    assert "SMALL_LIQUID_FIRST" in small_u
+    assert "SMALL_BORDERLINE" in small_u
+    # Dead micro-volume (<25k 3M and <40k 10D) is pre-filtered before heavy OHLCV download
+    assert "SMALL_MICRO_VOL" not in small_u
+    # High-volume candidate is ordered strictly before borderline candidate
+    assert small_u.index("SMALL_LIQUID_FIRST") < small_u.index("SMALL_BORDERLINE")
+
+    # Download priority puts Mid-Cap (0) before Nifty 500 (1) and High-Vol Small-Cap (2) before Borderline Small-Cap (3)
+    assert universe_manager.get_download_priority_key("MID_PASS")[0] == 0
+    assert universe_manager.get_download_priority_key("MRPL")[0] == 1
+    assert universe_manager.get_download_priority_key("SMALL_LIQUID_FIRST") < universe_manager.get_download_priority_key("SMALL_BORDERLINE")
+
+    # Section-aware readiness: Mid-Cap stays ready=True & bg_active=False once Mid-Cap is cached even if global _bg_fetch_active=True
+    with backend_app._cache_lock:
+        for sym in backend_app.get_universe("midcap"):
+            d_c, w_c = _build_44ma_qualifying_candles(250_000)
+            backend_app._daily_cache[sym] = d_c
+            backend_app._weekly_cache[sym] = w_c
+
+    orig_bg = backend_app._bg_fetch_active
+    try:
+        backend_app._bg_fetch_active = True
+        mid_stat = backend_app._build_cache_status_dict("midcap")
+        small_stat = backend_app._build_cache_status_dict("smallcap")
+        assert mid_stat["ready"] is True
+        assert mid_stat["bg_active"] is False
+        assert small_stat["ready"] is False
+        assert small_stat["bg_active"] is True
+    finally:
+        backend_app._bg_fetch_active = orig_bg
+
+    # Section-scoped scan invalidation does not wipe other sections
+    backend_app._SCAN_TRIANGLES_CACHE["nifty500_daily"] = {"dummy": True}
+    backend_app._SCAN_TRIANGLES_CACHE["smallcap_daily"] = {"dummy": True}
+    backend_app.clear_scan_caches_for_sections(("smallcap",))
+    assert "nifty500_daily" in backend_app._SCAN_TRIANGLES_CACHE
+    assert "smallcap_daily" not in backend_app._SCAN_TRIANGLES_CACHE

@@ -14,6 +14,7 @@ Enforces strict section priority & NSE canonical-symbol deduplication:
   3. Small-Cap   (non-Nifty 500 & non-Mid-Cap, SEBI rank 251+, MCap > ₹1,000 Cr, Avg Vol > 1,00,000)
 """
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import csv
 import gc
 import gzip
@@ -42,6 +43,12 @@ META_FALLBACK_GZ_FILE = os.path.join(DATA_DIR, "universe_meta_cache.json.gz")
 
 META_REFRESH_TTL_SEC = 12 * 3600.0  # Refresh NSE master + market caps every 12h
 META_RETRY_COOLDOWN_SEC = 300.0     # Retry failed metadata fetch after 5m
+
+# Safe mathematical pre-screen for background OHLCV download queue:
+# With ~63 trading days in 3M, sum_20D <= sum_3M ~= 63 * avg_3M, so if avg_3M < 25k
+# (and 10D < 40k), 20D avg cannot reach 1,00,000 shares/day. Unknown (None) always passes.
+_PREFILTER_MIN_3M_VOL = 25_000.0
+_PREFILTER_MIN_10D_VOL = 40_000.0
 
 # Canonical NSE ticker renames / Yahoo Finance ticker aliases
 SYMBOL_MAP: Dict[str, str] = {
@@ -282,11 +289,36 @@ def _seed_initial_symbols() -> None:
                     "company": BASE_COMPANY_NAMES.get(sym) or BASE_COMPANY_NAMES.get(canon) or f"{canon} Ltd.",
                     "market_cap_cr": None,
                     "yf_avg_vol": None,
+                    "yf_avg_vol_10d": None,
                     "sebi_rank": None,
                     "cap_tier": None,
                     "source": "seed",
                 }
         rebuild_classifications()
+
+
+def _passes_download_vol_prefilter(rec: Dict[str, Any]) -> bool:
+    """
+    Fast pre-filter avoiding 2-year OHLCV downloads for clearly illiquid micro-volume stocks
+    whose Yahoo 3M (<25k) and 10D (<40k) volumes make 20D avg > 1,00,000 mathematically unreachable.
+    Returns True whenever volume metadata is missing (tests / NSE-only fallback).
+    """
+    v3m = rec.get("yf_avg_vol")
+    v10d = rec.get("yf_avg_vol_10d")
+    if v3m is not None and float(v3m) < _PREFILTER_MIN_3M_VOL:
+        if v10d is None or float(v10d) < _PREFILTER_MIN_10D_VOL:
+            return False
+    return True
+
+
+def _vol_priority_key(rec: Dict[str, Any]) -> Tuple[int, float]:
+    """Sort key putting >=1L liquid candidates & unknown test symbols before lower-volume ones."""
+    v3m = rec.get("yf_avg_vol")
+    v10d = rec.get("yf_avg_vol_10d")
+    if v3m is None and v10d is None:
+        return (0, 0.0)
+    best = max(float(v3m or 0.0), float(v10d or 0.0))
+    return (0 if best >= MIN_ELIGIBLE_AVG_DAILY_VOL else 1, -best)
 
 
 def rebuild_classifications() -> None:
@@ -296,6 +328,8 @@ def rebuild_classifications() -> None:
       1. Nifty 500  (exact UNIVERSE_NIFTY500)
       2. Mid-Cap    (SEBI rank 101–250, non-Nifty 500, MCap > ₹1,000 Cr)
       3. Small-Cap  (SEBI rank 251+, non-Nifty 500 & non-Mid-Cap, MCap > ₹1,000 Cr)
+    Note: Full SEBI ranking runs across ALL known market-cap stocks first so ranks stay exact,
+    then dead micro-volume stocks (<25k shares) are skipped before heavy OHLCV downloads.
     """
     global _classified_midcap, _classified_smallcap
     global _midcap_canon_set, _smallcap_canon_set, _largecap_canon_set, _all_tracked_symbols
@@ -333,30 +367,42 @@ def rebuild_classifications() -> None:
         assigned_canon: Set[str] = set(_NIFTY500_CANON_SET)
 
         # Priority 2: All Mid-Cap Stocks (SEBI rank 101–250, MCap > ₹1,000 Cr, not in Nifty 500)
-        midcap_list: List[str] = []
+        midcap_ranked: List[Tuple[Tuple[int, float], str, str]] = []
         midcap_set: Set[str] = set()
         for mcap_cr, canon in midcap_candidates:
+            rec = _symbol_meta[canon]
             if canon in assigned_canon or mcap_cr <= MIN_ELIGIBLE_MARKET_CAP_CR:
                 continue
-            disp_sym = _symbol_meta[canon].get("symbol") or canon
+            disp_sym = rec.get("symbol") or canon
             if disp_sym in _NIFTY500_RAW_SET or canonical_symbol(disp_sym) in assigned_canon:
                 continue
             assigned_canon.add(canon)
+            if not _passes_download_vol_prefilter(rec):
+                continue
             midcap_set.add(canon)
-            midcap_list.append(disp_sym)
+            midcap_ranked.append((_vol_priority_key(rec), disp_sym, canon))
+
+        midcap_ranked.sort(key=lambda x: x[0])
+        midcap_list = [x[1] for x in midcap_ranked]
 
         # Priority 3: All Small-Cap Stocks (SEBI rank 251+, MCap > ₹1,000 Cr, not in Nifty 500 or Mid-Cap)
-        smallcap_list: List[str] = []
+        smallcap_ranked: List[Tuple[Tuple[int, float], str, str]] = []
         smallcap_set: Set[str] = set()
         for mcap_cr, canon in smallcap_candidates:
+            rec = _symbol_meta[canon]
             if canon in assigned_canon or mcap_cr <= MIN_ELIGIBLE_MARKET_CAP_CR:
                 continue
-            disp_sym = _symbol_meta[canon].get("symbol") or canon
+            disp_sym = rec.get("symbol") or canon
             if disp_sym in _NIFTY500_RAW_SET or canonical_symbol(disp_sym) in assigned_canon:
                 continue
             assigned_canon.add(canon)
+            if not _passes_download_vol_prefilter(rec):
+                continue
             smallcap_set.add(canon)
-            smallcap_list.append(disp_sym)
+            smallcap_ranked.append((_vol_priority_key(rec), disp_sym, canon))
+
+        smallcap_ranked.sort(key=lambda x: x[0])
+        smallcap_list = [x[1] for x in smallcap_ranked]
 
         _largecap_canon_set = largecap_canon
         _classified_midcap = midcap_list
@@ -402,6 +448,7 @@ def load_metadata_cache() -> bool:
                     "company": str(rec.get("company") or f"{c_key} Ltd."),
                     "market_cap_cr": float(rec["market_cap_cr"]) if rec.get("market_cap_cr") is not None else None,
                     "yf_avg_vol": float(rec["yf_avg_vol"]) if rec.get("yf_avg_vol") is not None else None,
+                    "yf_avg_vol_10d": float(rec["yf_avg_vol_10d"]) if rec.get("yf_avg_vol_10d") is not None else None,
                     "sebi_rank": int(rec["sebi_rank"]) if rec.get("sebi_rank") is not None else None,
                     "cap_tier": rec.get("cap_tier"),
                     "source": rec.get("source", "cache"),
@@ -537,8 +584,11 @@ def _fetch_nse_equity_list(session: requests.Session) -> Tuple[List[str], Dict[s
 
 
 def _init_yahoo_crumb_session() -> Tuple[Optional[requests.Session], Optional[str]]:
-    """Initializes a Yahoo Finance session with valid cookies and crumb token."""
+    """Initializes a pooled Yahoo Finance session with valid cookies and crumb token."""
     s = requests.Session()
+    adapter = requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=1)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
     s.headers.update({
         "User-Agent": _BROWSER_UA,
         "Accept": "application/json,text/plain,*/*",
@@ -546,7 +596,7 @@ def _init_yahoo_crumb_session() -> Tuple[Optional[requests.Session], Optional[st
     })
     for seed_url in ("https://fc.yahoo.com", "https://finance.yahoo.com"):
         try:
-            s.get(seed_url, allow_redirects=True, timeout=8)
+            s.get(seed_url, allow_redirects=True, timeout=4)
             if s.cookies:
                 break
         except Exception:
@@ -554,7 +604,7 @@ def _init_yahoo_crumb_session() -> Tuple[Optional[requests.Session], Optional[st
 
     for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
         try:
-            r = s.get(f"https://{host}/v1/test/getcrumb", timeout=8)
+            r = s.get(f"https://{host}/v1/test/getcrumb", timeout=5)
             crumb = r.text.strip()
             if r.status_code == 200 and crumb and "<" not in crumb:
                 return s, crumb
@@ -565,11 +615,12 @@ def _init_yahoo_crumb_session() -> Tuple[Optional[requests.Session], Optional[st
 
 def _fetch_yahoo_market_caps(
     symbols: List[str],
-    batch_size: int = 50,
+    batch_size: int = 100,
+    max_workers: int = 5,
 ) -> Dict[str, Dict[str, Any]]:
     """
-    Fetches marketCap (INR Crore), averageDailyVolume, and company names in batches of 50
-    using Yahoo Finance v7 quote endpoint with cookie+crumb auth and host failover.
+    Concurrently fetches marketCap (INR Crore), 3M/10D averageDailyVolume, and company names
+    in batches of 100 using Yahoo Finance v7 quote endpoint with cookie+crumb auth and host failover.
     """
     results: Dict[str, Dict[str, Any]] = {}
     if not symbols:
@@ -588,36 +639,46 @@ def _fetch_yahoo_market_caps(
             seen_c.add(c)
             canon_list.append(c)
 
+    chunks = [canon_list[idx : idx + batch_size] for idx in range(0, len(canon_list), batch_size)]
     hosts = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
-    for idx in range(0, len(canon_list), batch_size):
-        chunk = canon_list[idx : idx + batch_size]
+    crumb_lock = threading.Lock()
+    state = {"session": yf_session, "crumb": crumb}
+
+    def _fetch_chunk(batch_idx: int, chunk: List[str]) -> Dict[str, Dict[str, Any]]:
+        chunk_out: Dict[str, Dict[str, Any]] = {}
         tickers = [f"{c}.NS" for c in chunk]
         payload = None
 
         for attempt in range(2):
-            host = hosts[(idx // batch_size + attempt) % 2]
+            host = hosts[(batch_idx + attempt) % 2]
+            with crumb_lock:
+                cur_s = state["session"]
+                cur_crumb = state["crumb"]
             try:
-                resp = yf_session.get(
+                resp = cur_s.get(
                     f"https://{host}/v7/finance/quote",
-                    params={"symbols": ",".join(tickers), "crumb": crumb},
-                    timeout=10,
+                    params={"symbols": ",".join(tickers), "crumb": cur_crumb},
+                    timeout=8,
                 )
                 if resp.status_code == 200:
                     payload = resp.json()
                     break
                 if resp.status_code in (401, 403):
-                    new_s, new_crumb = _init_yahoo_crumb_session()
-                    if new_s is not None and new_crumb:
-                        yf_session, crumb = new_s, new_crumb
+                    with crumb_lock:
+                        if state["crumb"] == cur_crumb:
+                            new_s, new_crumb = _init_yahoo_crumb_session()
+                            if new_s is not None and new_crumb:
+                                state["session"] = new_s
+                                state["crumb"] = new_crumb
                         continue
                 if resp.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(0.4 + random.uniform(0.1, 0.35))
+                    time.sleep(0.25 + random.uniform(0.05, 0.25))
                     continue
             except Exception:
-                time.sleep(0.25)
+                time.sleep(0.15)
 
         if not payload:
-            continue
+            return chunk_out
 
         for q in payload.get("quoteResponse", {}).get("result", []):
             raw_sym = str(q.get("symbol") or "").upper()
@@ -635,24 +696,35 @@ def _fetch_yahoo_market_caps(
                 except (TypeError, ValueError):
                     mcap_cr = None
 
-            avg_vol_raw = q.get("averageDailyVolume3Month") or q.get("averageDailyVolume10Day")
-            yf_avg_vol: Optional[float] = None
-            if avg_vol_raw is not None:
+            def _to_pos_float(val) -> Optional[float]:
+                if val is None:
+                    return None
                 try:
-                    v_val = float(avg_vol_raw)
-                    if v_val > 0:
-                        yf_avg_vol = v_val
+                    fv = float(val)
+                    return fv if fv > 0 else None
                 except (TypeError, ValueError):
-                    yf_avg_vol = None
+                    return None
+
+            v3m = _to_pos_float(q.get("averageDailyVolume3Month"))
+            v10d = _to_pos_float(q.get("averageDailyVolume10Day"))
+            yf_avg_vol = v3m if v3m is not None else v10d
 
             comp = str(q.get("longName") or q.get("shortName") or "").strip()
-            results[canon] = {
+            chunk_out[canon] = {
                 "market_cap_cr": mcap_cr,
                 "yf_avg_vol": yf_avg_vol,
+                "yf_avg_vol_10d": v10d,
                 "company": comp,
             }
+        return chunk_out
 
-        time.sleep(0.05)
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futs = [executor.submit(_fetch_chunk, i, ch) for i, ch in enumerate(chunks)]
+        for fut in as_completed(futs):
+            try:
+                results.update(fut.result())
+            except Exception:
+                pass
 
     return results
 
@@ -660,29 +732,35 @@ def _fetch_yahoo_market_caps(
 def _fetch_nse_quote_mcap_fallback(
     session: requests.Session,
     missing_symbols: List[str],
-    max_requests: int = 80,
+    max_requests: int = 24,
 ) -> Dict[str, float]:
     """
-    Polite fallback using NSE /api/quote-equity for symbols missing Yahoo marketCap,
-    computing Market Cap (Cr) = lastPrice * issuedSize / 1e7.
+    Bounded concurrent fallback using NSE /api/quote-equity for high-priority non-Nifty-500
+    symbols missing Yahoo marketCap, computing Market Cap (Cr) = lastPrice * issuedSize / 1e7.
     """
     out: Dict[str, float] = {}
-    if not missing_symbols:
+    targets = [s for s in missing_symbols if s][:max_requests]
+    if not targets:
         return out
     try:
-        session.get("https://www.nseindia.com", timeout=8)
+        session.get("https://www.nseindia.com", timeout=5)
     except Exception:
         return out
 
-    for sym in missing_symbols[:max_requests]:
+    cookie_snap = session.cookies.get_dict()
+    hdrs_snap = dict(session.headers)
+
+    def _fetch_one(sym: str) -> Tuple[str, Optional[float]]:
         try:
-            r = session.get(
+            r = requests.get(
                 "https://www.nseindia.com/api/quote-equity",
                 params={"symbol": sym},
-                timeout=6,
+                headers=hdrs_snap,
+                cookies=cookie_snap,
+                timeout=4,
             )
             if r.status_code != 200:
-                continue
+                return sym, None
             data = r.json()
             issued = (data.get("securityInfo") or {}).get("issuedSize")
             price_info = data.get("priceInfo") or {}
@@ -690,10 +768,15 @@ def _fetch_nse_quote_mcap_fallback(
             if issued and px:
                 mcap_cr = round((float(issued) * float(px)) / 1e7, 2)
                 if mcap_cr > 0:
-                    out[canonical_symbol(sym)] = mcap_cr
+                    return sym, mcap_cr
         except Exception:
-            continue
-        time.sleep(0.08)
+            pass
+        return sym, None
+
+    with ThreadPoolExecutor(max_workers=4) as executor:
+        for sym, mcap_cr in executor.map(_fetch_one, targets):
+            if mcap_cr is not None:
+                out[canonical_symbol(sym)] = mcap_cr
     return out
 
 
@@ -739,11 +822,12 @@ def refresh_universe_metadata(force: bool = False) -> bool:
             _meta_last_error = "Remote market-cap and NSE equity list fetch unavailable."
             return False
 
-        # Fallback for priority index symbols missing Yahoo marketCap
+        # Fallback only for non-Nifty-500 priority seed symbols missing Yahoo marketCap (when Yahoo worked partially)
         missing_priority = [
             s for s in (_SEED_MIDCAP_SYMBOLS + _SEED_SMALLCAP_SYMBOLS)
-            if canonical_symbol(s) not in yf_quotes or yf_quotes[canonical_symbol(s)].get("market_cap_cr") is None
-        ]
+            if canonical_symbol(s) not in _NIFTY500_CANON_SET
+            and (canonical_symbol(s) not in yf_quotes or yf_quotes[canonical_symbol(s)].get("market_cap_cr") is None)
+        ] if yf_quotes else []
         nse_mcap_fallback = _fetch_nse_quote_mcap_fallback(nse_sess, missing_priority) if missing_priority else {}
 
         with _meta_lock:
@@ -772,6 +856,9 @@ def refresh_universe_metadata(force: bool = False) -> bool:
                 yf_avg_vol = yf_rec.get("yf_avg_vol")
                 if yf_avg_vol is None:
                     yf_avg_vol = existing.get("yf_avg_vol")
+                yf_avg_vol_10d = yf_rec.get("yf_avg_vol_10d")
+                if yf_avg_vol_10d is None:
+                    yf_avg_vol_10d = existing.get("yf_avg_vol_10d")
 
                 disp_sym = s if s in _NIFTY500_RAW_SET else (canon if canon in nse_companies else existing.get("symbol") or s)
                 _symbol_meta[canon] = {
@@ -779,6 +866,7 @@ def refresh_universe_metadata(force: bool = False) -> bool:
                     "company": comp,
                     "market_cap_cr": mcap_cr,
                     "yf_avg_vol": yf_avg_vol,
+                    "yf_avg_vol_10d": yf_avg_vol_10d,
                     "sebi_rank": existing.get("sebi_rank"),
                     "cap_tier": existing.get("cap_tier"),
                     "source": "yahoo+nse" if yf_rec.get("market_cap_cr") is not None else (
@@ -786,16 +874,20 @@ def refresh_universe_metadata(force: bool = False) -> bool:
                     ),
                 }
 
-            _meta_last_updated_epoch = time.time()
-            _meta_last_error = None
+            if yf_quotes or nse_mcap_fallback:
+                _meta_last_updated_epoch = time.time()
+                _meta_last_error = None
+            else:
+                _meta_last_error = "Market-cap quotes unavailable from Yahoo Finance."
             rebuild_classifications()
 
-        save_metadata_cache()
+        if yf_quotes or nse_mcap_fallback:
+            save_metadata_cache()
         print(
             f"NSE metadata refreshed ({len(_symbol_meta)} symbols; "
             f"Mid-Cap={len(_classified_midcap)}, Small-Cap={len(_classified_smallcap)})."
         )
-        return True
+        return bool(yf_quotes or nse_mcap_fallback)
     except Exception as exc:
         _meta_last_error = str(exc)
         print(f"Warning: Metadata refresh error: {exc}")
@@ -862,6 +954,40 @@ def get_all_tracked_symbols() -> List[str]:
     """Returns deduplicated union of Nifty 500 + eligible Mid-Cap + eligible Small-Cap symbols."""
     with _meta_lock:
         return list(_all_tracked_symbols)
+
+
+def get_symbol_section(symbol: str) -> str:
+    """Returns canonical priority section ('nifty500', 'midcap', 'smallcap', or 'other')."""
+    sym_u = (symbol or "").strip().upper()
+    canon = canonical_symbol(sym_u)
+    if sym_u in _NIFTY500_RAW_SET or canon in _NIFTY500_CANON_SET:
+        return "nifty500"
+    with _meta_lock:
+        if canon in _midcap_canon_set:
+            return "midcap"
+        if canon in _smallcap_canon_set:
+            return "smallcap"
+    return "other"
+
+
+def get_download_priority_key(symbol: str) -> Tuple[int, float]:
+    """
+    Orders background candle downloads so small high-impact universes complete first:
+      0: Mid-Cap (smallest set, finishes in seconds)
+      1: Nifty 500
+      2: Small-Cap with >=1L avg volume (or unknown)
+      3: Lower-volume Small-Cap candidates
+    """
+    canon = canonical_symbol(symbol)
+    sec = get_symbol_section(symbol)
+    if sec == "midcap":
+        return (0, 0.0)
+    if sec == "nifty500":
+        return (1, 0.0)
+    with _meta_lock:
+        rec = _symbol_meta.get(canon) or {}
+        v_tier, neg_v = _vol_priority_key(rec)
+    return (2 + v_tier, neg_v)
 
 
 def get_company_name(symbol: str) -> str:
@@ -985,6 +1111,7 @@ def set_symbol_metadata_for_test(records: Dict[str, Dict[str, Any]], replace: bo
                 "company": str(rec.get("company") or BASE_COMPANY_NAMES.get(canon) or f"{sym_u} Ltd."),
                 "market_cap_cr": float(mcap) if mcap is not None else None,
                 "yf_avg_vol": float(rec["yf_avg_vol"]) if rec.get("yf_avg_vol") is not None else None,
+                "yf_avg_vol_10d": float(rec["yf_avg_vol_10d"]) if rec.get("yf_avg_vol_10d") is not None else None,
                 "sebi_rank": None,
                 "cap_tier": None,
                 "source": "test",

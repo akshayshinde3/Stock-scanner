@@ -703,14 +703,19 @@
       let currentStockForModal = null;
       let isCacheWarming = false;
 
-      const store = {
+      const createEmptyStore = () => ({
         ascending: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         symmetrical: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         falling_wedge: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         downward_channel: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         pole_and_flag: { daily: { confirmed: [], forming: [] }, weekly: { confirmed: [], forming: [] } },
         ma44: { daily: [], weekly: [], totalUnique: 0 }
-      };
+      });
+      let store = createEmptyStore();
+      const sectionCache = {}; // idxKey -> { store, loadedKeys, lastUpdated, ready }
+      let bootstrapAbortCtrl = null;
+      let isBootstrapInFlight = false;
+      let lastMetaReady = false;
 
       let searchQuery = "";
       let sortField = "default";
@@ -781,7 +786,7 @@
         `;
       }
 
-      const loadedKeys = new Set();
+      let loadedKeys = new Set();
       let renderRafId = null;
       let tableRenderToken = 0;
       let preloadVersion = 0;
@@ -886,9 +891,37 @@
 
       window.selectUniverse = function (idxVal) {
         if (!idxVal || idxVal === currentIndex) return;
+        const prevIdx = currentIndex;
+        sectionCache[prevIdx] = {
+          store,
+          loadedKeys: new Set(loadedKeys),
+          lastUpdated: document.getElementById("lastUpdatedText")?.textContent || "—",
+          ready: !isCacheWarming,
+        };
         currentIndex = idxVal;
         lastObservedCached = -1;
+        if (cacheCheckTimer) {
+          clearInterval(cacheCheckTimer);
+          cacheCheckTimer = null;
+        }
         syncUniverseUi();
+
+        const snap = sectionCache[currentIndex];
+        if (snap && snap.loadedKeys && snap.loadedKeys.size > 0) {
+          store = snap.store;
+          loadedKeys = snap.loadedKeys;
+          const ut = document.getElementById("lastUpdatedText");
+          if (ut && snap.lastUpdated) ut.textContent = snap.lastUpdated;
+          updateMainBadges();
+          scheduleRenderView();
+          if (snap.ready) {
+            checkCacheProgress(false);
+            return;
+          }
+        } else {
+          store = createEmptyStore();
+          loadedKeys = new Set();
+        }
         loadAllData(false);
       };
 
@@ -940,12 +973,15 @@
         }
       }
 
-      async function checkCacheProgress() {
+      async function checkCacheProgress(allowReload = true) {
         try {
-          const res = await fetch(`/api/cache-status?index=${currentIndex}`).then(r => r.json());
-          if (!res) return;
+          const reqIdx = currentIndex;
+          const res = await fetch(`/api/cache-status?index=${reqIdx}`).then(r => r.json());
+          if (!res || reqIdx !== currentIndex) return;
 
           const wasWarming = isCacheWarming;
+          const becameMetaReady = !lastMetaReady && Boolean(res.meta_ready);
+          lastMetaReady = Boolean(res.meta_ready);
           syncCacheTelemetry(res);
 
           if (res.ready && !res.bg_active) {
@@ -953,7 +989,9 @@
               clearInterval(cacheCheckTimer);
               cacheCheckTimer = null;
             }
-            if (wasWarming) {
+            if (sectionCache[reqIdx]) sectionCache[reqIdx].ready = true;
+            if (allowReload && wasWarming && !isBootstrapInFlight) {
+              delete sectionCache[reqIdx];
               loadedKeys.clear();
               loadAllData(false);
             }
@@ -962,14 +1000,19 @@
 
           if (lastObservedCached < 0) {
             lastObservedCached = res.cached;
-          } else if (res.cached - lastObservedCached >= 120) {
+          } else if (
+            allowReload
+            && !isBootstrapInFlight
+            && (becameMetaReady || (res.cached - lastObservedCached >= 40))
+          ) {
             lastObservedCached = res.cached;
+            delete sectionCache[reqIdx];
             loadedKeys.clear();
             loadAllData(false);
           }
 
           if (!cacheCheckTimer && (!res.ready || res.bg_active)) {
-            cacheCheckTimer = setInterval(checkCacheProgress, 3000);
+            cacheCheckTimer = setInterval(() => checkCacheProgress(true), 1500);
           }
         } catch (e) {}
       }
@@ -1112,7 +1155,16 @@
         const firstScope = (activeTimeframe === "weekly") ? "all" : "daily";
         const refreshParam = forceRefresh ? "&refresh=1" : "";
 
+        if (bootstrapAbortCtrl) {
+          try { bootstrapAbortCtrl.abort(); } catch (e) {}
+        }
+        bootstrapAbortCtrl = new AbortController();
+        const sig = bootstrapAbortCtrl.signal;
+        isBootstrapInFlight = true;
+
         if (forceRefresh) {
+          Object.keys(sectionCache).forEach(k => delete sectionCache[k]);
+          store = createEmptyStore();
           loadedKeys.clear();
           chartCache.clear();
         }
@@ -1131,43 +1183,59 @@
           refreshBtn.classList.add("opacity-50", "pointer-events-none");
           refreshBtn.textContent = "Refreshing...";
         }
-        if (tbody && (!tbody.firstElementChild || tbody.children.length <= 1)) {
-          tbody.innerHTML = `<tr><td colspan="13" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Scanning NSE universe...</span></td></tr>`;
+        if (tbody && loadedKeys.size === 0 && !tbody.querySelector("tr[onclick]")) {
+          tbody.innerHTML = `<tr><td colspan="13" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Scanning ${getSectionTitle(idxKey)} universe...</span></td></tr>`;
         }
 
         try {
-          const res = await fetch(`/api/bootstrap?index=${idxKey}&scope=${firstScope}${refreshParam}`).then(r => r.json());
-          if (myPreloadVer !== preloadVersion) return;
+          const res = await fetch(`/api/bootstrap?index=${idxKey}&scope=${firstScope}${refreshParam}`, { signal: sig }).then(r => r.json());
+          if (myPreloadVer !== preloadVersion || idxKey !== currentIndex) return;
           applyBootstrapPayload(res, idxKey);
+          sectionCache[idxKey] = {
+            store,
+            loadedKeys,
+            lastUpdated: res?.last_updated || document.getElementById("lastUpdatedText")?.textContent || "—",
+            ready: Boolean(res?.cache_status?.ready && !res?.cache_status?.bg_active),
+          };
           updateMainBadges();
           scheduleRenderView();
-          if (res && res.cache_status && (!res.cache_status.ready || res.cache_status.bg_active)) {
-            if (!cacheCheckTimer) cacheCheckTimer = setInterval(checkCacheProgress, 3000);
+          if (res && res.cache_status) {
+            lastMetaReady = Boolean(res.cache_status.meta_ready);
+            if (!res.cache_status.ready || res.cache_status.bg_active) {
+              if (!cacheCheckTimer) cacheCheckTimer = setInterval(() => checkCacheProgress(true), 1500);
+            }
           }
 
           if (firstScope === "daily") {
             setTimeout(async () => {
-              if (myPreloadVer !== preloadVersion) return;
+              if (myPreloadVer !== preloadVersion || idxKey !== currentIndex) return;
               try {
-                const wRes = await fetch(`/api/bootstrap?index=${idxKey}&scope=weekly`).then(r => r.json());
-                if (myPreloadVer !== preloadVersion) return;
+                const wRes = await fetch(`/api/bootstrap?index=${idxKey}&scope=weekly`, { signal: sig }).then(r => r.json());
+                if (myPreloadVer !== preloadVersion || idxKey !== currentIndex) return;
                 applyBootstrapPayload(wRes, idxKey);
+                if (sectionCache[idxKey]) {
+                  sectionCache[idxKey].loadedKeys = loadedKeys;
+                }
                 updateMainBadges();
                 if (activeTimeframe === "weekly") scheduleRenderView();
               } catch (e) {}
-            }, 180);
+            }, 220);
           }
         } catch (e) {
+          if (e && e.name === "AbortError") return;
           await loadDataForCurrentView(forceRefresh);
-          checkCacheProgress();
+          checkCacheProgress(true);
         } finally {
-          if (topBar) {
-            topBar.classList.remove("opacity-100");
-            topBar.classList.add("opacity-0");
-          }
-          if (refreshBtn) {
-            refreshBtn.classList.remove("opacity-50", "pointer-events-none");
-            refreshBtn.textContent = "Refresh";
+          if (myPreloadVer === preloadVersion) {
+            isBootstrapInFlight = false;
+            if (topBar) {
+              topBar.classList.remove("opacity-100");
+              topBar.classList.add("opacity-0");
+            }
+            if (refreshBtn) {
+              refreshBtn.classList.remove("opacity-50", "pointer-events-none");
+              refreshBtn.textContent = "Refresh";
+            }
           }
         }
       }
@@ -2212,10 +2280,7 @@
       });
 
       document.getElementById("indexSelector").addEventListener("change", (e) => {
-        currentIndex = e.target.value;
-        lastObservedCached = -1;
-        syncUniverseUi();
-        loadAllData(false);
+        window.selectUniverse(e.target.value);
       });
 
       document.getElementById("btnRefresh").addEventListener("click", () => {
