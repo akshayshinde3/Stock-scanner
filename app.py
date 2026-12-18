@@ -27,6 +27,7 @@ import gzip
 # import random
 import tempfile
 import threading
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 import datetime as dt
 from typing import Dict, List, Optional, Tuple, Any
@@ -986,6 +987,73 @@ def _background_scan_loop():
             pass
 
 
+KEEPALIVE_INTERVAL_SEC = 420  # 7 minutes (< 15-min Render free-tier idle spin-down)
+KEEPALIVE_OFFHOURS_SLEEP_SEC = 60
+_last_keepalive_ping_ts: float = 0.0
+_last_keepalive_status: Optional[str] = None
+
+
+def is_market_keepalive_window(now_ist: Optional[dt.datetime] = None) -> bool:
+    """True strictly during Mon-Fri 09:00 to 16:00 IST (9 AM to 4 PM IST weekdays only)."""
+    ist = now_ist if now_ist is not None else get_current_ist_time()
+    if ist.weekday() >= 5:  # 5=Saturday, 6=Sunday
+        return False
+    mins = ist.hour * 60 + ist.minute
+    return (9 * 60) <= mins <= (16 * 60)
+
+
+def get_keepalive_target_url() -> str:
+    """Resolves external public URL (KEEPALIVE_URL or Render's RENDER_EXTERNAL_URL) + /health."""
+    raw = (
+        os.environ.get("KEEPALIVE_URL")
+        or os.environ.get("RENDER_EXTERNAL_URL")
+        or ""
+    ).strip().rstrip("/")
+    if not raw or not (raw.startswith("http://") or raw.startswith("https://")):
+        return ""
+    if raw.endswith("/health"):
+        return raw
+    return f"{raw}/health"
+
+
+def _ping_keepalive_once(now_ist: Optional[dt.datetime] = None) -> Tuple[bool, str]:
+    """Performs one external keep-alive GET strictly inside Mon-Fri 09:00-16:00 IST."""
+    global _last_keepalive_ping_ts, _last_keepalive_status
+    if not is_market_keepalive_window(now_ist):
+        return False, "outside_market_hours"
+    target = get_keepalive_target_url()
+    if not target:
+        return False, "no_external_url"
+    try:
+        req = urllib.request.Request(
+            target,
+            headers={"User-Agent": "StockScreener-KeepAlive/1.0"},
+            method="GET",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            code = getattr(resp, "status", 200)
+        _last_keepalive_ping_ts = time.time()
+        _last_keepalive_status = f"ok:{code}"
+        return True, f"ok:{code}"
+    except Exception as exc:
+        _last_keepalive_status = f"err:{exc}"
+        return False, _last_keepalive_status
+
+
+def _market_hours_keepalive_loop():
+    """Keeps Render instance active via external-URL health ping every 7 min during 09:00-16:00 IST Mon-Fri."""
+    while True:
+        try:
+            in_window = is_market_keepalive_window()
+            if in_window and get_keepalive_target_url():
+                _ping_keepalive_once()
+                time.sleep(KEEPALIVE_INTERVAL_SEC)
+            else:
+                time.sleep(KEEPALIVE_OFFHOURS_SLEEP_SEC)
+        except Exception:
+            time.sleep(KEEPALIVE_OFFHOURS_SLEEP_SEC)
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Authentication
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1003,7 +1071,31 @@ def require_login():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok"}), 200
+    ist_now = get_current_ist_time()
+    in_win = is_market_keepalive_window(ist_now)
+    if (
+        in_win
+        and "pytest" not in sys.modules
+        and os.environ.get("SKIP_BG_WARMUP") != "1"
+        and use_upstox_feed()
+        and not _bg_fetch_active
+        and not _is_candle_cache_warm()
+    ):
+        tracked = universe_manager.get_all_tracked_symbols()
+        ensure_universe_cached(
+            tracked,
+            force_refresh=False,
+            max_workers=18 if _IS_RENDER else 24,
+            live_sync=False,
+        )
+    return jsonify({
+        "status": "ok",
+        "ist_time": ist_now.strftime("%Y-%m-%d %H:%M:%S IST"),
+        "weekday": ist_now.weekday() < 5,
+        "market_hours": in_win,
+        "warm": _is_candle_cache_warm(),
+        "bg_active": bool(_bg_fetch_active),
+    }), 200
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -2604,6 +2696,7 @@ def api_chart(symbol: str):
 if "pytest" not in sys.modules and os.environ.get("SKIP_BG_WARMUP") != "1":
     threading.Thread(target=background_cache_warmup, daemon=True).start()
     threading.Thread(target=_background_scan_loop, daemon=True).start()
+    threading.Thread(target=_market_hours_keepalive_loop, daemon=True).start()
 
 
 if __name__ == "__main__":

@@ -70,7 +70,10 @@ Scans for liquid stocks trading within **-1.0% to +3.0%** of an active, **rising
 4. **Launch Application**:
    - Windows one-click: double-click `start.bat` (or run `python app.py`)
    - Production (Render / Linux): `gunicorn app:app --workers 1 --threads 4 --timeout 120`
-5. **Run Historical Backtest** (optional dev script):
+5. **Market-Hours Keep-Alive (09:00 AM – 04:00 PM IST, Mon–Fri Only)**:
+   - In-app daemon ([`app.py`](app.py)) pings `RENDER_EXTERNAL_URL/health` (or `KEEPALIVE_URL/health`) every 7 minutes strictly during Mon–Fri 09:00–16:00 IST.
+   - GitHub Actions workflow (`.github/workflows/keep-alive.yml`) wakes a spun-down Render instance before 09:00 AM IST and pings `/health` every 10 minutes through 04:00 PM IST on weekdays only. Set `RENDER_EXTERNAL_URL` (e.g. `https://your-app.onrender.com`) in your GitHub repository **Settings → Secrets and variables → Actions**, or point a monitor like cron-job.org at `/health` on `09:00–16:00 IST Mon–Fri`.
+6. **Run Historical Backtest** (optional dev script):
    ```bash
    python backtest.py
    ```

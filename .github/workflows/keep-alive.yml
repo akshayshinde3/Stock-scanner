@@ -1,0 +1,54 @@
+name: Keep Instance Alive (Market Hours IST)
+
+on:
+  schedule:
+    # Mon-Fri 08:55 - 09:25 IST (03:25 - 03:55 UTC)
+    - cron: '25,35,45,55 3 * * 1-5'
+    # Mon-Fri 09:35 - 15:25 IST (04:05 - 09:55 UTC)
+    - cron: '5,15,25,35,45,55 4-9 * * 1-5'
+    # Mon-Fri 15:35 - 15:55 IST (10:05 - 10:25 UTC)
+    - cron: '5,15,25 10 * * 1-5'
+  workflow_dispatch:
+
+concurrency:
+  group: keep-alive-ping
+  cancel-in-progress: true
+
+jobs:
+  ping-market-hours:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      TARGET_URL: ${{ secrets.RENDER_EXTERNAL_URL || vars.RENDER_EXTERNAL_URL }}
+    steps:
+      - name: Ping /health during 09:00-16:00 IST (Mon-Fri only)
+        run: |
+          IST_DOW=$(TZ='Asia/Kolkata' date +%u)
+          IST_HHMM=$(TZ='Asia/Kolkata' date +%H%M)
+          IST_NOW=$(TZ='Asia/Kolkata' date '+%Y-%m-%d %H:%M:%S IST')
+          echo "Current IST: $IST_NOW (weekday=$IST_DOW)"
+
+          if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            if [ "$IST_DOW" -gt 5 ] || (( 10#$IST_HHMM < 855 || 10#$IST_HHMM > 1600 )); then
+              echo "Outside Mon-Fri 08:55-16:00 IST window; skipping keep-alive ping."
+              exit 0
+            fi
+          fi
+
+          BASE_URL="${TARGET_URL%/}"
+          if [ -z "$BASE_URL" ]; then
+            echo "RENDER_EXTERNAL_URL secret/variable not configured in GitHub Actions; skipping external ping."
+            echo "Set Repository Variable or Secret RENDER_EXTERNAL_URL to your Render URL (e.g. https://your-app.onrender.com)."
+            exit 0
+          fi
+
+          case "$BASE_URL" in
+            */health) HEALTH_URL="$BASE_URL" ;;
+            *) HEALTH_URL="${BASE_URL}/health" ;;
+          esac
+
+          HTTP_CODE=$(curl --fail --silent --show-error --max-time 65 --retry 2 --retry-delay 5 \
+            -o /tmp/health.json -w "%{http_code}" "$HEALTH_URL")
+          echo "Keep-alive ping -> $HEALTH_URL returned HTTP $HTTP_CODE"
+          cat /tmp/health.json || true
+          echo ""

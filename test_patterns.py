@@ -1420,6 +1420,54 @@ def test_upstox_analytics_hybrid_integration(monkeypatch, tmp_path):
     assert upstox_client.is_enabled() is False
 
 
+def test_market_hours_keepalive_window_and_health(monkeypatch):
+    """Verify IST 09:00-16:00 Mon-Fri keep-alive window gating, external ping logic, and /health."""
+    os.environ.setdefault("SITE_PASSWORD", "test-scanner-secret")
+    os.environ["SKIP_BG_WARMUP"] = "1"
+    import app as scanner_app
+
+    # Friday 08:59 IST -> False; 09:00 IST -> True; 16:00 IST -> True; 16:01 IST -> False
+    assert scanner_app.is_market_keepalive_window(dt.datetime(2026, 12, 18, 8, 59, 0)) is False
+    assert scanner_app.is_market_keepalive_window(dt.datetime(2026, 12, 18, 9, 0, 0)) is True
+    assert scanner_app.is_market_keepalive_window(dt.datetime(2026, 12, 18, 12, 30, 0)) is True
+    assert scanner_app.is_market_keepalive_window(dt.datetime(2026, 12, 18, 16, 0, 0)) is True
+    assert scanner_app.is_market_keepalive_window(dt.datetime(2026, 12, 18, 16, 1, 0)) is False
+    # Saturday & Sunday mid-day -> False
+    assert scanner_app.is_market_keepalive_window(dt.datetime(2026, 12, 19, 11, 0, 0)) is False
+    assert scanner_app.is_market_keepalive_window(dt.datetime(2026, 12, 20, 11, 0, 0)) is False
+
+    monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://stock-scanner-example.onrender.com/")
+    monkeypatch.delenv("KEEPALIVE_URL", raising=False)
+    assert scanner_app.get_keepalive_target_url() == "https://stock-scanner-example.onrender.com/health"
+
+    pinged_urls = []
+    class _OkHttpResp:
+        status = 200
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(scanner_app.urllib.request, "urlopen", lambda req, timeout=10: (pinged_urls.append(req.full_url), _OkHttpResp())[1])
+
+    # Outside window -> no ping
+    ok_off, reason_off = scanner_app._ping_keepalive_once(dt.datetime(2026, 12, 19, 11, 0, 0))
+    assert ok_off is False and reason_off == "outside_market_hours" and pinged_urls == []
+
+    # Inside window -> pings /health
+    ok_on, reason_on = scanner_app._ping_keepalive_once(dt.datetime(2026, 12, 18, 10, 15, 0))
+    assert ok_on is True and reason_on == "ok:200"
+    assert pinged_urls == ["https://stock-scanner-example.onrender.com/health"]
+
+    # /health endpoint works unauthenticated and exposes IST window status
+    monkeypatch.setattr(scanner_app, "get_current_ist_time", lambda: dt.datetime(2026, 12, 18, 10, 15, 0))
+    client = scanner_app.app.test_client()
+    r_health = client.get("/health")
+    assert r_health.status_code == 200
+    h_data = json.loads(r_health.data.decode("utf-8"))
+    assert h_data["status"] == "ok" and h_data["market_hours"] is True and h_data["weekday"] is True
+
+
 
 
 
