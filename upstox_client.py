@@ -55,9 +55,11 @@ _stats = {
 _hist_rate_lock = threading.Lock()
 _hist_req_times_1s: deque = deque()
 _hist_req_times_1m: deque = deque()
-_HIST_MAX_PER_SEC = 25
-_HIST_MAX_PER_MIN = 460
-_HIST_MIN_WINDOW_SEC = 61.0
+_HIST_MAX_PER_SEC = 42
+_HIST_MAX_PER_MIN = 485
+_HIST_MIN_WINDOW_SEC = 60.5
+_hist_cooldown_until: float = 0.0
+_hist_backoff_sec: float = 1.2
 
 _thread_local = threading.local()
 
@@ -320,7 +322,7 @@ def _get_session() -> requests.Session:
     sess = getattr(_thread_local, "upstox_session", None)
     if sess is None:
         sess = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(pool_connections=24, pool_maxsize=24, max_retries=1)
+        adapter = requests.adapters.HTTPAdapter(pool_connections=32, pool_maxsize=32, max_retries=1)
         sess.mount("https://", adapter)
         sess.headers.update({"Accept": "application/json"})
         _thread_local.upstox_session = sess
@@ -553,7 +555,7 @@ def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = Fal
             if resp.status_code == 200:
                 try:
                     eq_map, nifty_k = _parse_instruments_stream(
-                        _IterByteStream(resp.iter_content(chunk_size=65536))
+                        _IterByteStream(resp.iter_content(chunk_size=262144))
                     )
                 finally:
                     resp.close()
@@ -763,31 +765,51 @@ def fetch_batch_ohlc(
     return results
 
 
+def _record_hist_429_backoff() -> float:
+    """Applies a shared exponential cooldown across all worker threads on HTTP 429."""
+    global _hist_cooldown_until, _hist_backoff_sec
+    with _hist_rate_lock:
+        pause = _hist_backoff_sec
+        _hist_cooldown_until = max(_hist_cooldown_until, time.monotonic() + pause)
+        _hist_backoff_sec = min(8.0, max(1.2, _hist_backoff_sec * 1.5))
+        return pause
+
+
+def _record_hist_ok() -> None:
+    global _hist_backoff_sec
+    with _hist_rate_lock:
+        if _hist_backoff_sec > 1.2:
+            _hist_backoff_sec = max(1.2, _hist_backoff_sec * 0.85)
+
+
 def _acquire_hist_rate_slot() -> None:
-    """Rolling-window pacer allowing 25 req/s bursts up to 460 req/61s (under Upstox 500/min)."""
+    """Adaptive rolling-window pacer staying cleanly under Upstox historical limits without 429 storms."""
     while True:
         wait_s = 0.0
         with _hist_rate_lock:
             now_m = time.monotonic()
-            while _hist_req_times_1s and (now_m - _hist_req_times_1s[0]) >= 1.0:
-                _hist_req_times_1s.popleft()
-            while _hist_req_times_1m and (now_m - _hist_req_times_1m[0]) >= _HIST_MIN_WINDOW_SEC:
-                _hist_req_times_1m.popleft()
+            if now_m < _hist_cooldown_until:
+                wait_s = (_hist_cooldown_until - now_m) + 0.05
+            else:
+                while _hist_req_times_1s and (now_m - _hist_req_times_1s[0]) >= 1.0:
+                    _hist_req_times_1s.popleft()
+                while _hist_req_times_1m and (now_m - _hist_req_times_1m[0]) >= _HIST_MIN_WINDOW_SEC:
+                    _hist_req_times_1m.popleft()
 
-            if len(_hist_req_times_1s) < _HIST_MAX_PER_SEC and len(_hist_req_times_1m) < _HIST_MAX_PER_MIN:
-                _hist_req_times_1s.append(now_m)
-                _hist_req_times_1m.append(now_m)
-                return
+                if len(_hist_req_times_1s) < _HIST_MAX_PER_SEC and len(_hist_req_times_1m) < _HIST_MAX_PER_MIN:
+                    _hist_req_times_1s.append(now_m)
+                    _hist_req_times_1m.append(now_m)
+                    return
 
-            w_1s = (1.0 - (now_m - _hist_req_times_1s[0])) if len(_hist_req_times_1s) >= _HIST_MAX_PER_SEC else 0.0
-            w_1m = (_HIST_MIN_WINDOW_SEC - (now_m - _hist_req_times_1m[0])) if len(_hist_req_times_1m) >= _HIST_MAX_PER_MIN else 0.0
-            wait_s = max(0.01, max(w_1s, w_1m))
-        time.sleep(wait_s)
+                w_1s = (1.0 - (now_m - _hist_req_times_1s[0])) if len(_hist_req_times_1s) >= _HIST_MAX_PER_SEC else 0.0
+                w_1m = (_HIST_MIN_WINDOW_SEC - (now_m - _hist_req_times_1m[0])) if len(_hist_req_times_1m) >= _HIST_MAX_PER_MIN else 0.0
+                wait_s = max(0.02, max(w_1s, w_1m))
+        time.sleep(min(wait_s, 2.0))
 
 
 def fetch_historical_daily(
     symbol: str,
-    days: int = 1860,
+    days: int = 850,
     symbol_map: Optional[Dict[str, str]] = None,
     cache_dir: Optional[str] = None,
 ) -> Tuple[Optional[List[list]], Optional[str]]:
@@ -821,7 +843,7 @@ def fetch_historical_daily(
             resp = _get_session().get(
                 url,
                 headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
-                timeout=8,
+                timeout=6,
             )
             try:
                 status_code = resp.status_code
@@ -837,8 +859,8 @@ def fetch_historical_daily(
                 return None, "transient"
             if status_code == 429:
                 _inc_stat("rate_limit_429", 1, last_error="HTTP 429 on historical-candle")
+                _record_hist_429_backoff()
                 if attempt == 0:
-                    time.sleep(1.2)
                     continue
                 return None, "transient"
             if status_code >= 500:
@@ -852,6 +874,7 @@ def fetch_historical_daily(
             raw_candles = (payload.get("data") or {}).get("candles") if isinstance(payload, dict) else None
             if not raw_candles:
                 return None, "perm"
+            _record_hist_ok()
 
             by_date: Dict[str, list] = {}
             for row in raw_candles:

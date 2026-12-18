@@ -1168,13 +1168,6 @@
             return;
           }
 
-          if (!res.ready && !res.bg_active && allowReload && !isBootstrapInFlight && stalledWarmupRetries < 2) {
-            stalledWarmupRetries += 1;
-            delete sectionCache[reqIdx];
-            loadedKeys.clear();
-            loadAllData(false);
-            return;
-          }
           if (res.bg_active) {
             stalledWarmupRetries = 0;
           }
@@ -1184,7 +1177,7 @@
           } else if (
             allowReload
             && !isBootstrapInFlight
-            && (becameMetaReady || (res.cached - lastObservedCached >= 120))
+            && (becameMetaReady || (res.cached - lastObservedCached >= 35))
           ) {
             lastObservedCached = res.cached;
             delete sectionCache[reqIdx];
@@ -1193,7 +1186,7 @@
           }
 
           if (!cacheCheckTimer && (!res.ready || res.bg_active)) {
-            cacheCheckTimer = setInterval(() => checkCacheProgress(true), 2500);
+            cacheCheckTimer = setInterval(() => checkCacheProgress(true), 2000);
           }
         } catch (e) {}
       }
@@ -1372,8 +1365,11 @@
         }
 
         try {
-          // Single unified live request for Daily + Weekly + 44 MA (no cache, <1s live quotes)
-          const res = await fetch(`/api/bootstrap?index=${idxKey}&scope=all${refreshParam}&_t=${Date.now()}`, { signal: sig }).then(r => r.json());
+          // Fast active-timeframe-first Upstox live scan (paints in <1-3s, no blocking double-scan)
+          const firstScope = (activeTimeframe === "weekly") ? "weekly&ma=1" : "daily";
+          const secondScope = (activeTimeframe === "weekly") ? "daily&ma=0" : "weekly";
+          const secondTfKey = (activeTimeframe === "weekly") ? "daily" : "weekly";
+          const res = await fetch(`/api/bootstrap?index=${idxKey}&scope=${firstScope}${refreshParam}&_t=${Date.now()}`, { signal: sig }).then(r => r.json());
           if (myPreloadVer !== preloadVersion || idxKey !== currentIndex) return;
           store = createEmptyStore();
           loadedKeys.clear();
@@ -1391,9 +1387,24 @@
           if (res && res.cache_status) {
             lastMetaReady = Boolean(res.cache_status.meta_ready);
             if ((!res.cache_status.ready || res.cache_status.bg_active) && res.cache_status.upstox_enabled) {
-              if (!cacheCheckTimer) cacheCheckTimer = setInterval(() => checkCacheProgress(true), 2500);
+              if (!cacheCheckTimer) cacheCheckTimer = setInterval(() => checkCacheProgress(true), 2000);
             }
           }
+
+          // Hydrate secondary timeframe quietly right after paint without re-fetching Upstox live OHLC
+          setTimeout(async () => {
+            if (myPreloadVer !== preloadVersion || idxKey !== currentIndex) return;
+            try {
+              const secRes = await fetch(`/api/bootstrap?index=${idxKey}&scope=${secondScope}&live=0&_t=${Date.now()}`, { signal: sig }).then(r => r.json());
+              if (myPreloadVer !== preloadVersion || idxKey !== currentIndex) return;
+              applyBootstrapPayload(secRes, idxKey);
+              if (sectionCache[idxKey]) {
+                sectionCache[idxKey].loadedKeys = new Set(loadedKeys);
+              }
+              updateMainBadges();
+              if (activeTimeframe === secondTfKey) scheduleRenderView();
+            } catch (e) {}
+          }, 80);
         } catch (e) {
           if (e && e.name === "AbortError") return;
           await loadDataForCurrentView(forceRefresh);

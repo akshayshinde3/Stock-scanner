@@ -1003,17 +1003,23 @@ def get_symbol_section(symbol: str) -> str:
 
 def get_download_priority_key(symbol: str) -> Tuple[int, float]:
     """
-    Downloads uncached Midcap 150 & Smallcap 250 tickers (~75-85 symbols total) before Nifty 500 deltas,
-    so new index sections become ready within seconds.
+    Orders cold startup backfill so the landing Nifty 500 section completes its >=90%
+    threshold in a single Upstox 1-minute burst (Nifty 50 -> Nifty 100 -> Nifty 500),
+    followed by Midcap / Smallcap / MidSmall400 (which also preempt immediately on tab switch).
     """
-    sec = get_symbol_section(symbol)
-    if sec == "midcap":
+    sym_u = (symbol or "").strip().upper()
+    if sym_u in UNIVERSE_NIFTY50:
         return (0, 0.0)
-    if sec in ("smallcap", "midsmall400"):
+    if sym_u in UNIVERSE_NIFTY100:
         return (1, 0.0)
+    sec = get_symbol_section(sym_u)
     if sec == "nifty500":
         return (2, 0.0)
-    return (3, 0.0)
+    if sec == "midcap":
+        return (3, 0.0)
+    if sec in ("smallcap", "midsmall400"):
+        return (4, 0.0)
+    return (5, 0.0)
 
 
 def get_company_name(symbol: str) -> str:

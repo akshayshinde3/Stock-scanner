@@ -162,7 +162,7 @@ DAILY_CACHE_MAX_BARS = 280   # ~13.5 months daily (bounds RAM while covering 200
 WEEKLY_CACHE_MAX_BARS = 160  # ~3.1 years weekly (covers 100B weekly structures + prior context cleanly)
 BENCHMARK_SYMBOL = "^NSEI"
 _PERM_RETRY_COOLDOWN = 21600.0   # 6 hours backoff only for unmapped/missing Upstox instruments
-_TRANSIENT_RETRY_COOLDOWN = 30.0  # 30s quick retry on transient Upstox network errors
+_TRANSIENT_RETRY_COOLDOWN = 12.0  # 12s quick backoff on transient Upstox 429/network glitches
 
 _daily_cache: Dict[str, list] = {}
 _weekly_cache: Dict[str, list] = {}
@@ -331,7 +331,7 @@ def _fetch_stock_candles_with_source(
             # Merge returned None (split/adjustment divergence) -> fall through to full history
 
     u_daily, u_err = upstox_client.fetch_historical_daily(
-        sym_upper, days=1120, symbol_map=SYMBOL_MAP, cache_dir=INSTRUMENT_CACHE_DIR
+        sym_upper, days=850, symbol_map=SYMBOL_MAP, cache_dir=INSTRUMENT_CACHE_DIR
     )
     if u_daily and len(u_daily) >= 45:
         u_weekly = resample_to_weekly(u_daily)[-WEEKLY_CACHE_MAX_BARS:]
@@ -588,7 +588,7 @@ def _fetch_symbols_batch_stats(
         return s, d, w, err_kind, src
 
     cold_upstox_live: Dict[str, Tuple[list, list]] = {}
-    eff_workers = max(1, min(max_workers, 8 if _IS_RENDER else 16))
+    eff_workers = max(1, min(max_workers, 10 if _IS_RENDER else 18))
     with ThreadPoolExecutor(max_workers=eff_workers) as executor:
         for fut in as_completed({executor.submit(_fetch_one, s): s for s in fallback_syms}):
             try:
@@ -687,10 +687,38 @@ def _enqueue_priority_symbols(symbols: List[str]) -> None:
             _priority_fetch_queue[:0] = new_items
 
 
+def _mark_unmapped_symbols_perm_failed(symbols: List[str]) -> List[str]:
+    """
+    If Upstox NSE instruments are already loaded, marks any unmapped ticker as perm-failed
+    in 0ms so section progress never hangs waiting for non-existent tickers.
+    Returns remaining symbols that DO resolve (or all if instruments aren't loaded yet).
+    """
+    if not symbols:
+        return []
+    u_stats = upstox_client.get_stats()
+    if not u_stats.get("instruments_loaded") or int(u_stats.get("instruments_count") or 0) <= 0:
+        return symbols
+    mapped_syms: List[str] = []
+    unmapped: List[str] = []
+    for sym in symbols:
+        if sym == BENCHMARK_SYMBOL or upstox_client.resolve_instrument_key(sym, symbol_map=SYMBOL_MAP):
+            mapped_syms.append(sym)
+        else:
+            unmapped.append(sym)
+    if unmapped:
+        now_ts = time.time()
+        with _cache_lock:
+            for sym in unmapped:
+                _perm_failed_symbols.add(sym)
+                _failed_at[sym] = now_ts
+                _transient_failed_at.pop(sym, None)
+    return mapped_syms
+
+
 def ensure_universe_cached(
     universe: List[str],
     force_refresh: bool = False,
-    max_workers: int = 16,
+    max_workers: int = 10,
     on_complete: Optional[Any] = None,
     full_reload: bool = False,
     live_sync: bool = True,
@@ -747,6 +775,7 @@ def ensure_universe_cached(
     if live_sync and warm_syms:
         _refresh_live_quotes_for_symbols(warm_syms)
 
+    cold_missing = _mark_unmapped_symbols_perm_failed(cold_missing)
     if not cold_missing:
         if on_complete and not force_refresh:
             on_complete()
@@ -758,10 +787,11 @@ def ensure_universe_cached(
 
     if force_refresh and len(cold_missing) <= 40:
         with _batch_lock:
-            _fetch_symbols_batch_stats(cold_missing, max_workers=8 if _IS_RENDER else 16)
+            _fetch_symbols_batch_stats(cold_missing, max_workers=10 if _IS_RENDER else 18)
         clear_scan_caches()
         return
 
+    # Preempt active background queue immediately with the section the user just switched to
     _enqueue_priority_symbols(cold_missing)
     with _bg_fetch_lock:
         if _bg_fetch_active:
@@ -774,61 +804,91 @@ def ensure_universe_cached(
         since_gc = 0
         since_inval = 0
         pending_inval_sections: set = set()
-        processed: set = set()
+        processed_base: set = set()
         base_idx = 0
         base_len = len(base_queue)
-        cold_workers = 8 if _IS_RENDER else 16
-        chunk_limit = 32 if _IS_RENDER else 64
+        cold_workers = 10 if _IS_RENDER else 18
+        chunk_limit = 25 if _IS_RENDER else 36
+        retry_passes = 0
         with _data_source_lock:
             worker_gen = _source_generation
 
         try:
-            with _batch_lock:
-                upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR)
-                while True:
-                    with _data_source_lock:
-                        if _source_generation != worker_gen:
-                            break
-                    chunk: List[str] = []
-                    with _priority_fetch_lock:
-                        while _priority_fetch_queue and len(chunk) < chunk_limit:
-                            cand = _priority_fetch_queue.pop(0)
-                            if cand not in processed:
-                                processed.add(cand)
-                                chunk.append(cand)
+            upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR)
+            while True:
+                with _data_source_lock:
+                    if _source_generation != worker_gen:
+                        break
+                chunk: List[str] = []
+                # Always service active section priority queue before base queue
+                with _priority_fetch_lock:
+                    while _priority_fetch_queue and len(chunk) < chunk_limit:
+                        cand = _priority_fetch_queue.pop(0)
+                        processed_base.add(cand)
+                        if cand not in chunk:
+                            chunk.append(cand)
 
+                if not chunk:
                     while base_idx < base_len and len(chunk) < chunk_limit:
                         cand = base_queue[base_idx]
                         base_idx += 1
-                        if cand not in processed:
-                            processed.add(cand)
+                        if cand not in processed_base and cand not in chunk:
+                            processed_base.add(cand)
                             chunk.append(cand)
 
-                    if not chunk:
-                        break
+                if not chunk:
+                    # Wait briefly and retry any transient 429 failures instead of abandoning them for minutes
+                    with _cache_lock:
+                        retryable = [
+                            s for s in processed_base
+                            if s not in _daily_cache
+                            and s not in _perm_failed_symbols
+                        ]
+                    retryable = _mark_unmapped_symbols_perm_failed(retryable)
+                    if retryable and retry_passes < 2:
+                        retry_passes += 1
+                        time.sleep(min(4.0, _TRANSIENT_RETRY_COOLDOWN))
+                        with _cache_lock:
+                            _transient_failed_at.clear()
+                        with _priority_fetch_lock:
+                            _priority_fetch_queue.extend(retryable)
+                        continue
+                    break
 
+                # Filter out already loaded or perm-failed symbols cleanly before network call
+                with _cache_lock:
+                    chunk_todo = [
+                        s for s in chunk
+                        if s not in _daily_cache and s not in _perm_failed_symbols
+                    ]
+                if not chunk_todo:
+                    continue
+
+                with _batch_lock:
                     new_cnt, transient_hits, touched = _fetch_symbols_batch_stats(
-                        chunk, max_workers=cold_workers
+                        chunk_todo, max_workers=cold_workers
                     )
-                    total_new += new_cnt
-                    since_gc += new_cnt
-                    since_inval += new_cnt
-                    pending_inval_sections.update(touched)
+                total_new += new_cnt
+                since_gc += new_cnt
+                since_inval += new_cnt
+                pending_inval_sections.update(touched)
 
-                    if pending_inval_sections and since_inval >= 64:
-                        clear_scan_caches_for_sections(pending_inval_sections)
-                        pending_inval_sections.clear()
-                        since_inval = 0
+                if pending_inval_sections and since_inval >= 48:
+                    clear_scan_caches_for_sections(pending_inval_sections)
+                    pending_inval_sections.clear()
+                    since_inval = 0
 
-                    if since_gc >= 120:
-                        gc.collect()
-                        since_gc = 0
+                if since_gc >= 120:
+                    gc.collect()
+                    since_gc = 0
 
-                    if transient_hits > 0:
-                        time.sleep(0.2)
+                if transient_hits > 0:
+                    time.sleep(0.35)
+                else:
+                    time.sleep(0.02)  # Yield GIL smoothly to UI/Flask HTTP requests
 
-                if total_new > 0:
-                    clear_scan_caches()
+            if total_new > 0:
+                clear_scan_caches()
         finally:
             with _bg_fetch_lock:
                 _bg_fetch_active = False
@@ -850,7 +910,7 @@ def background_cache_warmup():
 
     upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR)
     tracked = universe_manager.get_all_tracked_symbols()
-    cold_workers = 8 if _IS_RENDER else 16
+    cold_workers = 10 if _IS_RENDER else 18
 
     ensure_universe_cached(
         tracked,
@@ -862,7 +922,7 @@ def background_cache_warmup():
 
 def _background_scan_loop():
     while True:
-        time.sleep(180)
+        time.sleep(45)
         try:
             if not use_upstox_feed():
                 continue
@@ -874,7 +934,7 @@ def _background_scan_loop():
                 ensure_universe_cached(
                     tracked,
                     force_refresh=False,
-                    max_workers=8 if _IS_RENDER else 16,
+                    max_workers=10 if _IS_RENDER else 18,
                     live_sync=False,
                 )
         except Exception:
@@ -985,8 +1045,10 @@ def _build_cache_status_dict(index_param: str) -> dict:
     u_stats = upstox_client.get_stats()
     u_diag = upstox_client.get_token_diagnostics(reprobe_if_invalid=False)
     attempted_done = cached + len(perm_list)
+    sec_bg_active = bool(_bg_fetch_active) and (attempted_done < total * 0.9 or transient_cnt > 0)
     sec_ready = (attempted_done >= total * 0.9) if total > 0 else True
-    sec_bg_active = bool(_bg_fetch_active) and not sec_ready
+    if not sec_bg_active and transient_cnt == 0 and cached > 0:
+        sec_ready = True
     return {
         "index": norm_idx,
         "total": total,
@@ -1925,6 +1987,7 @@ def api_bootstrap():
     scope = request.args.get("scope", "daily").lower().strip()
     force_refresh = request.args.get("refresh") == "1"
     full_reload = request.args.get("full") == "1"
+    allow_live_sync = request.args.get("live", "1") != "0"
 
     payload: Dict[str, Any] = {"index": index_param, "scope": scope}
 
@@ -1966,30 +2029,43 @@ def api_bootstrap():
     live_synced = False
     refreshed_once = False
     if scope in ("daily", "all"):
-        d_pack = _pack_tf("daily", do_refresh=force_refresh, do_bypass=False, do_live_sync=True)
-        live_synced = True
+        d_pack = _pack_tf("daily", do_refresh=force_refresh, do_bypass=False, do_live_sync=allow_live_sync)
+        live_synced = allow_live_sync
         refreshed_once = force_refresh
-        ma = run_scan_44ma(
-            index_param=index_param,
-            rising_only=True,
-            green_only=True,
-            force_refresh=False,
-            bypass_scan_cache=force_refresh,
-            live_sync=False,
-        )
         payload["daily"] = d_pack
-        payload["ma44"] = ma.get("results", {})
+        if request.args.get("ma", "1") != "0":
+            ma = run_scan_44ma(
+                index_param=index_param,
+                rising_only=True,
+                green_only=True,
+                force_refresh=False,
+                bypass_scan_cache=force_refresh,
+                live_sync=False,
+            )
+            payload["ma44"] = ma.get("results", {})
+            payload["market_regime"] = d_pack.get("market_regime") or ma.get("market_regime")
+        else:
+            payload["market_regime"] = d_pack.get("market_regime")
         payload["last_updated"] = d_pack.get("last_updated", "")
-        payload["market_regime"] = d_pack.get("market_regime") or ma.get("market_regime")
 
     if scope in ("weekly", "all"):
         w_pack = _pack_tf(
             "weekly",
             do_refresh=(force_refresh and not refreshed_once),
             do_bypass=(force_refresh and refreshed_once),
-            do_live_sync=(not live_synced),
+            do_live_sync=(allow_live_sync and not live_synced),
         )
         payload["weekly"] = w_pack
+        if scope == "weekly" and request.args.get("ma") == "1":
+            ma_w = run_scan_44ma(
+                index_param=index_param,
+                rising_only=True,
+                green_only=True,
+                force_refresh=False,
+                bypass_scan_cache=force_refresh,
+                live_sync=False,
+            )
+            payload["ma44"] = ma_w.get("results", {})
         if not payload.get("last_updated"):
             payload["last_updated"] = w_pack.get("last_updated", "")
         if not payload.get("market_regime"):
