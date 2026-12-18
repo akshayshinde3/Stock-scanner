@@ -1468,6 +1468,100 @@ def test_market_hours_keepalive_window_and_health(monkeypatch):
     assert h_data["status"] == "ok" and h_data["market_hours"] is True and h_data["weekday"] is True
 
 
+def test_strict_disjoint_sections_and_cash_universe(monkeypatch):
+    """
+    Verify zero stock overlap across Nifty 500, Smallcap 400, and Cash Stocks (raw + canonical aliases),
+    plus Upstox NSE EQ liquidity pre-screening for Cash Stocks.
+    """
+    import universe_manager
+    import upstox_client
+    os.environ.setdefault("SITE_PASSWORD", "test-scanner-secret")
+    os.environ["SKIP_BG_WARMUP"] = "1"
+    import app as scanner_app
+
+    n500 = universe_manager.get_universe("nifty500")
+    sc400 = universe_manager.get_universe("smallcap400")
+    n500_canon = {universe_manager.canonical_symbol(s) for s in n500}
+    sc400_canon = {universe_manager.canonical_symbol(s) for s in sc400}
+
+    assert len(n500) >= 490
+    assert len(sc400) > 0
+    # Strict zero repeat between Nifty 500 and Smallcap 400
+    assert (n500_canon & sc400_canon) == set()
+    # Nifty 500 tickers & renamed canonical aliases MUST be rejected in Smallcap 400 and Cash
+    for blocked in ("RELIANCE", "TATAMOTORS", "TMPV", "ZOMATO", "ETERNAL", "ABB"):
+        ok_sc, _ = universe_manager.passes_section_eligibility(blocked, "smallcap400", None)
+        ok_cash, _ = universe_manager.passes_section_eligibility(blocked, "cash", None)
+        assert ok_sc is False and ok_cash is False
+
+    # Sample Smallcap 400 symbol (e.g. non-Nifty-500 ticker) passes smallcap400 but is blocked in cash
+    sample_sc = sc400[0]
+    assert universe_manager.passes_section_eligibility(sample_sc, "smallcap400", None)[0] is True
+
+    # Mock NSE EQ master + batch OHLC quotes for Cash Stocks discovery
+    monkeypatch.setenv("UPSTOX_ANALYTICS_TOKEN", "upstox-test-jwt")
+    monkeypatch.setattr(upstox_client, "_invalid_token_seen", None)
+    monkeypatch.setattr(upstox_client, "_instruments_loaded_at", 9e9)
+    monkeypatch.setattr(
+        upstox_client,
+        "_eq_key_map",
+        {
+            "RELIANCE": "NSE_EQ|1",
+            "TMPV": "NSE_EQ|2",
+            sample_sc: "NSE_EQ|3",
+            "LIQUIDCASH": "NSE_EQ|4",
+            "PENNYCASH": "NSE_EQ|5",
+            "ILLIQUID": "NSE_EQ|6",
+            "NIFTYBEES": "NSE_EQ|7",
+            "SMETINY": "NSE_EQ|8",
+        },
+    )
+    monkeypatch.setattr(
+        upstox_client,
+        "_eq_type_map",
+        {
+            "RELIANCE": "EQ",
+            "TMPV": "EQ",
+            sample_sc: "EQ",
+            "LIQUIDCASH": "EQ",
+            "PENNYCASH": "EQ",
+            "ILLIQUID": "EQ",
+            "NIFTYBEES": "EQ",
+            "SMETINY": "SM",
+        },
+    )
+    monkeypatch.setattr(
+        upstox_client,
+        "_eq_name_map",
+        {"LIQUIDCASH": "Liquid Cash Industries Ltd."},
+    )
+    monkeypatch.setattr(
+        upstox_client,
+        "fetch_batch_ohlc",
+        lambda syms, **kw: {
+            s: (
+                [["2026-12-17", 148.0, 152.0, 147.0, 150.0, 400_000]] if s == "LIQUIDCASH"  # 6 Cr turnover
+                else [["2026-12-17", 14.0, 16.0, 13.5, 15.0, 4_000_000]] if s == "PENNYCASH"  # < Rs 28
+                else [["2026-12-17", 99.0, 101.0, 98.0, 100.0, 20_000]]                      # 0.2 Cr illiquid
+            )
+            for s in syms
+        },
+    )
+
+    try:
+        cash_list = scanner_app._ensure_cash_universe_ready(force=True)
+        assert cash_list == ["LIQUIDCASH"]
+        cash_canon = {universe_manager.canonical_symbol(s) for s in cash_list}
+        assert (cash_canon & n500_canon) == set()
+        assert (cash_canon & sc400_canon) == set()
+        assert scanner_app._is_tracked_symbol("LIQUIDCASH") is True
+        assert scanner_app.get_company_name("LIQUIDCASH") == "Liquid Cash Industries Ltd."
+        assert universe_manager.passes_section_eligibility(sample_sc, "cash", None)[0] is False
+        assert universe_manager.passes_section_eligibility("LIQUIDCASH", "cash", None)[0] is True
+    finally:
+        universe_manager.set_cash_universe([])
+
+
 
 
 

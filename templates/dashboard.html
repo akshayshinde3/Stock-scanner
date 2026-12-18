@@ -496,6 +496,7 @@
           <select id="indexSelector" aria-label="Select stock universe">
             <option value="nifty500">Nifty 500</option>
             <option value="smallcap400">Smallcap 400</option>
+            <option value="cash">Cash Stocks</option>
           </select>
         </label>
 
@@ -531,14 +532,17 @@
       <span id="cachePctText" class="font-mono" style="font-weight:700;font-size:0.75rem;">0%</span>
     </div>
 
-    <!-- Universe Sections: Nifty 500 | Smallcap 400 -->
+    <!-- Universe Sections: Nifty 500 | Smallcap 400 | Cash Stocks -->
     <div class="flex flex-wrap items-center justify-between gap-2" aria-label="Stock universe sections">
       <div class="tv-seg-control" id="universeSectionTabs">
         <button type="button" class="tv-seg-btn active" data-universe="nifty500" onclick="selectUniverse('nifty500')">
           Nifty 500 <span id="u-cnt-nifty500" class="font-mono" style="opacity:0.75;">(—)</span>
         </button>
-        <button type="button" class="tv-seg-btn" data-universe="smallcap400" onclick="selectUniverse('smallcap400')" title="400 Smallcap / MidSmall constituents from niftymidsmall400.txt">
+        <button type="button" class="tv-seg-btn" data-universe="smallcap400" onclick="selectUniverse('smallcap400')" title="Priority 2: MidSmallcap 400 excluding Nifty 500 (zero repeats)">
           Smallcap 400 <span id="u-cnt-smallcap400" class="font-mono" style="opacity:0.75;">(—)</span>
+        </button>
+        <button type="button" class="tv-seg-btn" data-universe="cash" onclick="selectUniverse('cash')" title="Priority 3: Liquid NSE Cash Stocks excluding Nifty 500 & Smallcap 400">
+          Cash Stocks <span id="u-cnt-cash" class="font-mono" style="opacity:0.75;">(—)</span>
         </button>
       </div>
       <div class="flex flex-wrap items-center gap-2">
@@ -939,7 +943,7 @@
       let lastObservedCached = -1;
 
       function syncUniverseUi() {
-        if (currentIndex !== "smallcap400" && currentIndex !== "nifty500") {
+        if (currentIndex !== "smallcap400" && currentIndex !== "cash" && currentIndex !== "nifty500") {
           currentIndex = "nifty500";
         }
         const sel = document.getElementById("indexSelector");
@@ -950,7 +954,9 @@
         const noteEl = document.getElementById("universeEligibilityNote");
         if (noteEl) {
           if (currentIndex === "smallcap400") {
-            noteEl.textContent = "Smallcap 400 • 400 Constituents";
+            noteEl.textContent = "Priority 2: Smallcap 400 • Excludes Nifty 500 (Zero Repeats)";
+          } else if (currentIndex === "cash") {
+            noteEl.textContent = "Priority 3: Liquid NSE Cash Stocks • Excludes Nifty 500 & Smallcap 400";
           } else {
             noteEl.textContent = "Priority 1: Nifty 500 Constituents";
           }
@@ -1008,8 +1014,10 @@
           const uc = res.universe_counts;
           const elN = document.getElementById("u-cnt-nifty500");
           const elS4 = document.getElementById("u-cnt-smallcap400");
+          const elC = document.getElementById("u-cnt-cash");
           if (elN && uc.nifty500 != null) elN.textContent = `(${uc.nifty500})`;
           if (elS4 && uc.smallcap400 != null) elS4.textContent = `(${uc.smallcap400})`;
+          if (elC) elC.textContent = (uc.cash_discovered || (uc.cash && uc.cash > 0)) ? `(${uc.cash || 0})` : "(Live)";
         }
 
         const tokenMissing = res.upstox_enabled === false;
@@ -1610,6 +1618,7 @@
 
       function getSectionTitle(idx) {
         if (idx === "smallcap400") return "Smallcap 400";
+        if (idx === "cash") return "Cash Stocks";
         return "Nifty 500";
       }
 

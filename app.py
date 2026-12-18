@@ -2,7 +2,7 @@
 app.py — High-Conviction Chart Pattern & 44 MA Stock Screener
 =============================================================
 A fast, live-data stock screener for Indian NSE traders powered by Upstox API v3:
-  - Universe: Nifty 50, Nifty 100, Nifty 500, Smallcap 400
+  - Universe: Nifty 50, Nifty 100, Nifty 500, Smallcap 400 (non-overlapping), Cash Stocks (NSE EQ)
   - Sub-second live OHLCV batch quotes + historical base candles via Upstox API v3 (zero live cache)
   - Strategies:
       * Symmetrical Triangle (Converging Coil Breakout & Retest)
@@ -99,17 +99,31 @@ _NIFTY500_SET = universe_manager._NIFTY500_RAW_SET
 UNIVERSE_NIFTY50 = universe_manager.UNIVERSE_NIFTY50
 UNIVERSE_NIFTY100 = universe_manager.UNIVERSE_NIFTY100
 UNIVERSE_SMALLCAP400 = universe_manager.get_universe("smallcap400")
+UNIVERSE_CASH = universe_manager.get_universe("cash")
 ALL_TRACKED_SYMBOLS: List[str] = universe_manager.get_all_tracked_symbols()
 _ALL_TRACKED_SET: set = set(ALL_TRACKED_SYMBOLS)
 
 
 def get_universe(index_param: str) -> List[str]:
-    """Returns the universe list for a given index parameter."""
-    return universe_manager.get_universe(index_param)
+    """Returns the active symbol list for the requested section (discovering Cash Stocks on demand)."""
+    norm = universe_manager.normalize_index_param(index_param)
+    if norm == "cash":
+        st = universe_manager.get_cash_status()
+        if (
+            not st.get("discovered")
+            and "pytest" not in sys.modules
+            and os.environ.get("SKIP_BG_WARMUP") != "1"
+            and use_upstox_feed()
+        ):
+            return _ensure_cash_universe_ready()
+    return universe_manager.get_universe(norm)
 
 
 def get_company_name(symbol: str) -> str:
-    return universe_manager.get_company_name(symbol)
+    name = universe_manager.get_company_name(symbol)
+    if name != f"{symbol.strip().upper()} Ltd.":
+        return name
+    return upstox_client.get_instrument_company_name(symbol) or name
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -280,7 +294,7 @@ def _record_cache_success(
         _failed_at.pop(sym, None)
         _transient_failed_at.pop(sym, None)
     if sym == BENCHMARK_SYMBOL:
-        touched_sections.update(("nifty500", "smallcap400"))
+        touched_sections.update(("nifty500", "smallcap400", "cash"))
     else:
         for sec in universe_manager.get_symbol_sections(sym):
             touched_sections.add(sec)
@@ -384,7 +398,7 @@ def fetch_stock_candles_yf(symbol: str) -> tuple:
 
 
 def _is_tracked_symbol(sym: str) -> bool:
-    return sym == BENCHMARK_SYMBOL or (sym in _ALL_TRACKED_SET)
+    return sym == BENCHMARK_SYMBOL or universe_manager.is_tracked_symbol(sym)
 
 
 def get_cached_candles(
@@ -639,16 +653,99 @@ def _fetch_symbols_batch(
     return new_count
 
 
+_cash_discover_lock = threading.Lock()
+_CASH_REFRESH_TTL_SEC = 6 * 3600.0
+_CASH_UNIVERSE_CAP = 450
+
+
 def _sync_universe_globals() -> None:
     """Refreshes module-level universe exports."""
-    global UNIVERSE_SMALLCAP400, ALL_TRACKED_SYMBOLS, _ALL_TRACKED_SET
+    global UNIVERSE_SMALLCAP400, UNIVERSE_CASH, ALL_TRACKED_SYMBOLS, _ALL_TRACKED_SET
     UNIVERSE_SMALLCAP400 = universe_manager.get_universe("smallcap400")
+    UNIVERSE_CASH = universe_manager.get_universe("cash")
     ALL_TRACKED_SYMBOLS = universe_manager.get_all_tracked_symbols()
     _ALL_TRACKED_SET = set(ALL_TRACKED_SYMBOLS)
 
 
 def _on_metadata_ready() -> None:
-    clear_scan_caches_for_sections(("nifty500", "smallcap400"))
+    clear_scan_caches_for_sections(("nifty500", "smallcap400", "cash"))
+
+
+def _ensure_cash_universe_ready(force: bool = False) -> List[str]:
+    """
+    On-demand fast discovery for Priority 3 'Cash Stocks':
+      1. Reads NSE mainboard EQ symbols from loaded Upstox instrument master (<1ms).
+      2. Excludes EVERY stock in Nifty 500 & Smallcap 400 (raw or canonical alias -> zero repeats).
+      3. Pre-screens remaining equities via batched live+prev 1D OHLC (~0.6s for ~1,600 stocks)
+         to rank liquid cash stocks (CMP >= Rs 28, daily turnover >= Rs 1.2 Cr, top 450).
+    """
+    if not use_upstox_feed():
+        return universe_manager.get_universe("cash")
+
+    st = universe_manager.get_cash_status()
+    now_ts = time.time()
+    if (
+        not force
+        and st.get("discovered")
+        and st.get("count", 0) > 0
+        and (now_ts - float(st.get("last_refresh_ts") or 0.0)) < _CASH_REFRESH_TTL_SEC
+    ):
+        return universe_manager.get_universe("cash")
+
+    with _cash_discover_lock:
+        st = universe_manager.get_cash_status()
+        now_ts = time.time()
+        if (
+            not force
+            and st.get("discovered")
+            and st.get("count", 0) > 0
+            and (now_ts - float(st.get("last_refresh_ts") or 0.0)) < _CASH_REFRESH_TTL_SEC
+        ):
+            return universe_manager.get_universe("cash")
+
+        if not upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR):
+            return universe_manager.get_universe("cash")
+
+        raw_eq = upstox_client.get_nse_eq_candidates()
+        candidates = universe_manager.filter_cash_candidates(raw_eq)
+        if not candidates:
+            universe_manager.set_cash_universe([])
+            _sync_universe_globals()
+            return []
+
+        quotes = upstox_client.fetch_batch_ohlc(
+            candidates, symbol_map=SYMBOL_MAP, cache_dir=INSTRUMENT_CACHE_DIR
+        )
+        ranked: List[Tuple[float, str]] = []
+        names_map: Dict[str, str] = {}
+        for sym in candidates:
+            bars = quotes.get(sym)
+            if not bars:
+                continue
+            max_turnover = 0.0
+            ref_close = 0.0
+            for b in bars:
+                if not b or len(b) < 6:
+                    continue
+                cl = float(b[4] or 0.0)
+                vol = float(b[5] or 0.0)
+                to = cl * vol
+                if to > max_turnover:
+                    max_turnover = to
+                ref_close = cl
+            if ref_close < 28.0 or max_turnover < 12_000_000.0:
+                continue
+            ranked.append((max_turnover, sym))
+            cname = upstox_client.get_instrument_company_name(sym)
+            if cname:
+                names_map[sym] = cname
+
+        ranked.sort(key=lambda pair: pair[0], reverse=True)
+        selected = [sym for _, sym in ranked[:_CASH_UNIVERSE_CAP]]
+        result = universe_manager.set_cash_universe(selected, company_names=names_map)
+        _sync_universe_globals()
+        clear_scan_caches_for_sections(("cash",))
+        return result
 
 
 def _is_candle_cache_warm() -> bool:
@@ -974,6 +1071,10 @@ def _background_scan_loop():
                 continue
             _sync_universe_globals()
             tracked = universe_manager.get_all_tracked_symbols()
+            if universe_manager.get_cash_status().get("discovered"):
+                cash_syms = universe_manager.get_universe("cash")
+                seen_t = set(tracked)
+                tracked = tracked + [s for s in cash_syms if s not in seen_t]
             with _cache_lock:
                 has_missing = any(s not in _daily_cache for s in tracked if s not in _perm_failed_symbols)
             if has_missing:
@@ -1182,15 +1283,16 @@ def _build_cache_status_dict(index_param: str) -> dict:
     u_stats = upstox_client.get_stats()
     u_diag = upstox_client.get_token_diagnostics(reprobe_if_invalid=False)
     attempted_done = cached + len(perm_list)
-    sec_ready = (attempted_done >= total * 0.90) if total > 0 else True
-    sec_bg_active = bool(_bg_fetch_active) and (not sec_ready)
-    if not _bg_fetch_active and transient_cnt == 0 and cached > 0:
+    cash_pending = (norm_idx == "cash") and use_upstox_feed() and (not meta_summary.get("cash_discovered"))
+    sec_ready = False if cash_pending else ((attempted_done >= total * 0.90) if total > 0 else True)
+    sec_bg_active = bool(_bg_fetch_active or cash_pending) and (not sec_ready)
+    if not cash_pending and not _bg_fetch_active and transient_cnt == 0 and cached > 0:
         sec_ready = True
     return {
         "index": norm_idx,
         "total": total,
         "cached": cached,
-        "pct": round(min(100.0, (attempted_done / total) * 100), 1) if total > 0 else 100,
+        "pct": round(min(100.0, (attempted_done / total) * 100), 1) if total > 0 else (0 if cash_pending else 100),
         "ready": sec_ready,
         "bg_active": sec_bg_active,
         "perm_failed": len(perm_list),
@@ -1216,6 +1318,8 @@ def _build_cache_status_dict(index_param: str) -> dict:
         "universe_counts": {
             "nifty500": meta_summary.get("nifty500_count", len(UNIVERSE_NIFTY500)),
             "smallcap400": meta_summary.get("smallcap400_count", 0),
+            "cash": meta_summary.get("cash_count", 0),
+            "cash_discovered": bool(meta_summary.get("cash_discovered", False)),
         },
     }
 
@@ -1540,7 +1644,7 @@ def run_scan_44ma(
             if cached is not None:
                 return cached
 
-        if norm_idx == "smallcap400":
+        if norm_idx in ("smallcap400", "cash"):
             _sync_universe_globals()
 
         universe = get_universe(norm_idx)
@@ -1667,7 +1771,7 @@ def run_scan_44ma(
             }
         }
 
-        if universe or norm_idx != "smallcap400":
+        if universe or norm_idx not in ("smallcap400", "cash"):
             with _scan_cache_lock:
                 _SCAN_44MA_CACHE[cache_key] = payload
                 _LAST_SCAN_TIME[f"44ma_{cache_key}"] = time.time()
@@ -1724,7 +1828,7 @@ def _ensure_tf_scans_computed(
             if cached_tuple is not None:
                 return cached_tuple
 
-        if norm_idx == "smallcap400":
+        if norm_idx in ("smallcap400", "cash"):
             _sync_universe_globals()
 
         universe = get_universe(norm_idx)
@@ -1909,7 +2013,7 @@ def _ensure_tf_scans_computed(
             "counts": {"total": len(flag_all), "confirmed": len(flag_conf), "pre_breakout": len(flag_form)},
         }
 
-        if universe or norm_idx != "smallcap400":
+        if universe or norm_idx not in ("smallcap400", "cash"):
             with _scan_cache_lock:
                 _SCAN_FUNNEL_CACHE[cache_key] = funnel_info
                 _SCAN_TRIANGLES_CACHE[cache_key] = tri_payload

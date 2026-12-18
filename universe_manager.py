@@ -1,14 +1,15 @@
 """
 universe_manager.py — Fast Curated Index, Deduplication & Display Metadata Manager
 ===================================================================================
-Manages the active scanner universes strictly from the curated local NSE index files:
-  1. Nifty 500        (nifty500.txt — Priority 1, preserved completely untouched; plus nifty50/nifty100 aliases)
-  2. Smallcap 400     (niftymidsmall400.txt — 400 constituents)
+Manages the active scanner universes with strict non-overlapping priority & zero repeats:
+  1. Nifty 500        (nifty500.txt — Priority 1, completely untouched; plus nifty50/nifty100 aliases)
+  2. Smallcap 400     (niftymidsmall400.txt — Priority 2, strictly excludes Nifty 500 & aliases)
+  3. Cash Stocks      (Liquid NSE EQ stocks — Priority 3, strictly excludes Nifty 500 & Smallcap 400)
 
 Notes:
-  - Uses ONLY local constituent lists (zero 2,200-stock NSE EQUITY_L.csv download).
-  - Applies NO extra Market Cap or minimum share-volume rejection filters in Smallcap 400;
-    all existing scanner liquidity & strategy rules run unchanged.
+  - Cold startup warms ONLY Nifty 500 + Smallcap 400; Cash Stocks discovers & loads on demand.
+  - Zero repeats across Nifty 500, Smallcap 400, and Cash Stocks (raw & canonical alias dedup).
+  - Applies NO extra Market Cap rejection filters; existing scanner liquidity & strategy rules run unchanged.
   - Background Yahoo Finance v7 quote lookup is disabled/commented out (Upstox-only mode;
     no universe_meta_cache.json.gz disk cache reads/writes).
 """
@@ -584,7 +585,7 @@ def canonical_symbol(symbol: str) -> str:
 
 
 def normalize_index_param(index_param: str) -> str:
-    """Normalizes UI/API universe names to 'nifty500', 'smallcap400', 'nifty100', or 'nifty50'."""
+    """Normalizes UI/API universe names to 'nifty500', 'smallcap400', 'cash', 'nifty100', or 'nifty50'."""
     val = (index_param or "nifty500").strip().lower()
     if val in (
         "smallcap400", "smallcap 400", "smallcap_400", "small cap 400", "small-cap 400",
@@ -592,6 +593,11 @@ def normalize_index_param(index_param: str) -> str:
         "nifty midsmallcap 400",
     ):
         return "smallcap400"
+    if val in (
+        "cash", "cash_stocks", "cash stocks", "cash-stocks", "cashstocks",
+        "nse_cash", "nsecash", "all_cash", "all cash",
+    ):
+        return "cash"
     if val in ("nifty50", "nifty100", "nifty500"):
         return val
     return "nifty500"
@@ -633,9 +639,13 @@ _meta_last_error: Optional[str] = None
 #    "yf_avg_vol": float|None, "yf_avg_vol_10d": float|None, "source": str}
 _symbol_meta: Dict[str, Dict[str, Any]] = {}
 
-# Section lists
+# Deduplicated section lists (strict priority: Nifty 500 > Smallcap 400 > Cash Stocks)
 _classified_smallcap400: List[str] = []
 _smallcap400_canon_set: Set[str] = set()
+_classified_cash: List[str] = []
+_cash_canon_set: Set[str] = set()
+_cash_discovery_done: bool = False
+_cash_last_refresh_ts: float = 0.0
 _all_tracked_symbols: List[str] = []
 
 
@@ -658,29 +668,46 @@ def _seed_initial_symbols() -> None:
 
 def rebuild_classifications() -> None:
     """
-    Prepares the active scanner universes from curated local NSE constituent lists:
-      - Nifty 500        (nifty500.txt — Priority 1, completely untouched)
-      - Smallcap 400     (niftymidsmall400.txt — all 400 constituents, canonically deduplicated within list)
-
-    No Market Cap or Avg Volume rejection filters are applied to Smallcap 400.
+    Partitions scanner universes strictly by priority & canonical deduplication (zero repeats):
+      - Priority 1: Nifty 500        (nifty500.txt — completely untouched)
+      - Priority 2: Smallcap 400     (niftymidsmall400.txt minus Nifty 500 & aliases)
+      - Priority 3: Cash Stocks      (Dynamic liquid NSE EQ minus Nifty 500 & Smallcap 400)
     """
-    global _classified_smallcap400, _smallcap400_canon_set, _all_tracked_symbols
+    global _classified_smallcap400, _smallcap400_canon_set
+    global _classified_cash, _cash_canon_set, _all_tracked_symbols
 
     with _meta_lock:
-        # Smallcap 400 preserves all 400 symbols from niftymidsmall400.txt
+        # Priority 1: Nifty 500 owns all of its tickers and canonical aliases
+        assigned_canon: Set[str] = set(_NIFTY500_CANON_SET)
+
+        # Priority 2: Smallcap 400 (strictly excluding Nifty 500 & canonical aliases)
         smallcap400_list: List[str] = []
         smallcap400_set: Set[str] = set()
         for sym in _SMALLCAP_400_SYMBOLS:
             canon = canonical_symbol(sym)
-            if not canon or canon in smallcap400_set:
+            if not canon or sym in _NIFTY500_RAW_SET or canon in assigned_canon:
                 continue
+            assigned_canon.add(canon)
             smallcap400_set.add(canon)
             smallcap400_list.append(sym)
 
         _classified_smallcap400 = smallcap400_list
         _smallcap400_canon_set = smallcap400_set
 
-        # Combined tracked universe for candle caching (Nifty 500 + Smallcap 400)
+        # Priority 3: Keep existing Cash Stocks disjoined if already populated
+        if _classified_cash:
+            cash_list: List[str] = []
+            cash_set: Set[str] = set()
+            for sym in _classified_cash:
+                canon = canonical_symbol(sym)
+                if not canon or sym in _NIFTY500_RAW_SET or canon in assigned_canon or canon in cash_set:
+                    continue
+                cash_set.add(canon)
+                cash_list.append(sym)
+            _classified_cash = cash_list
+            _cash_canon_set = cash_set
+
+        # Startup tracked universe stays strictly Nifty 500 + Smallcap 400 for fast boot
         tracked: List[str] = []
         seen_tracked: Set[str] = set()
         for sym in UNIVERSE_NIFTY500 + smallcap400_list:
@@ -688,6 +715,68 @@ def rebuild_classifications() -> None:
                 seen_tracked.add(sym)
                 tracked.append(sym)
         _all_tracked_symbols = tracked
+
+
+def filter_cash_candidates(raw_candidates: List[str]) -> List[str]:
+    """
+    Filters raw NSE EQ candidates strictly removing any stock already present in
+    Nifty 500 (Priority 1) or Smallcap 400 (Priority 2), plus canonical alias duplicates.
+    """
+    with _meta_lock:
+        blocked_canon = set(_NIFTY500_CANON_SET) | set(_smallcap400_canon_set)
+    out: List[str] = []
+    seen_canon: Set[str] = set()
+    for sym in raw_candidates or ():
+        sym_u = str(sym or "").strip().upper()
+        canon = canonical_symbol(sym_u)
+        if not sym_u or not canon:
+            continue
+        if sym_u in _NIFTY500_RAW_SET or canon in blocked_canon or canon in seen_canon:
+            continue
+        seen_canon.add(canon)
+        out.append(sym_u)
+    return out
+
+
+def set_cash_universe(
+    cash_symbols: List[str],
+    company_names: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """
+    Stores deduplicated liquid NSE Cash stocks (strictly excluding Nifty 500 & Smallcap 400)
+    and seeds display names without slowing startup warmup.
+    """
+    global _classified_cash, _cash_canon_set, _cash_discovery_done, _cash_last_refresh_ts
+    cleaned = filter_cash_candidates(cash_symbols)
+    with _meta_lock:
+        _classified_cash = cleaned
+        _cash_canon_set = {canonical_symbol(s) for s in cleaned}
+        _cash_discovery_done = True
+        _cash_last_refresh_ts = time.time()
+        for sym in cleaned:
+            canon = canonical_symbol(sym)
+            cname = (company_names or {}).get(sym) or BASE_COMPANY_NAMES.get(sym) or BASE_COMPANY_NAMES.get(canon)
+            if canon not in _symbol_meta:
+                _symbol_meta[canon] = {
+                    "symbol": sym,
+                    "company": cname or f"{sym} Ltd.",
+                    "market_cap_cr": None,
+                    "yf_avg_vol": None,
+                    "yf_avg_vol_10d": None,
+                    "source": "upstox_eq",
+                }
+            elif cname and _symbol_meta[canon].get("company", "").endswith(" Ltd."):
+                _symbol_meta[canon]["company"] = cname
+        return list(_classified_cash)
+
+
+def get_cash_status() -> Dict[str, Any]:
+    with _meta_lock:
+        return {
+            "discovered": _cash_discovery_done,
+            "last_refresh_ts": _cash_last_refresh_ts,
+            "count": len(_classified_cash),
+        }
 
 
 # NOTE: Yahoo Finance metadata disk cache & Yahoo quote API are commented out for fast Upstox-only execution.
@@ -921,17 +1010,31 @@ def get_universe(index_param: str) -> List[str]:
             return list(UNIVERSE_NIFTY100)
         if norm == "smallcap400":
             return list(_classified_smallcap400)
+        if norm == "cash":
+            return list(_classified_cash)
         return list(UNIVERSE_NIFTY500)
 
 
 def get_all_tracked_symbols() -> List[str]:
-    """Returns deduplicated union of Nifty 500 + Smallcap 400 (niftymidsmall400.txt)."""
+    """Returns deduplicated union of Nifty 500 + Smallcap 400 (cold-startup universe)."""
     with _meta_lock:
         return list(_all_tracked_symbols)
 
 
+def is_tracked_symbol(symbol: str) -> bool:
+    """True if symbol belongs to Nifty 500, Smallcap 400, or discovered Cash Stocks."""
+    sym_u = (symbol or "").strip().upper()
+    if not sym_u:
+        return False
+    canon = canonical_symbol(sym_u)
+    if sym_u in _NIFTY500_RAW_SET or canon in _NIFTY500_CANON_SET:
+        return True
+    with _meta_lock:
+        return canon in _smallcap400_canon_set or canon in _cash_canon_set
+
+
 def get_symbol_section(symbol: str) -> str:
-    """Returns primary section ('nifty500', 'smallcap400', or 'other') for priority sorting."""
+    """Returns strictly disjoint primary section ('nifty500', 'smallcap400', 'cash', or 'other')."""
     sym_u = (symbol or "").strip().upper()
     canon = canonical_symbol(sym_u)
     if sym_u in _NIFTY500_RAW_SET or canon in _NIFTY500_CANON_SET:
@@ -939,26 +1042,23 @@ def get_symbol_section(symbol: str) -> str:
     with _meta_lock:
         if canon in _smallcap400_canon_set:
             return "smallcap400"
+        if canon in _cash_canon_set:
+            return "cash"
     return "other"
 
 
 def get_symbol_sections(symbol: str) -> Tuple[str, ...]:
-    """Returns all sections ('nifty500', 'smallcap400') that include this symbol for cache invalidation."""
-    sym_u = (symbol or "").strip().upper()
-    canon = canonical_symbol(sym_u)
-    secs: List[str] = []
-    if sym_u in _NIFTY500_RAW_SET or canon in _NIFTY500_CANON_SET:
-        secs.append("nifty500")
-    with _meta_lock:
-        if canon in _smallcap400_canon_set:
-            secs.append("smallcap400")
-    return tuple(secs)
+    """Returns the unique section owning this symbol (Nifty 500 > Smallcap 400 > Cash Stocks)."""
+    sec = get_symbol_section(symbol)
+    if sec in ("nifty500", "smallcap400", "cash"):
+        return (sec,)
+    return ()
 
 
 def get_download_priority_key(symbol: str) -> Tuple[int, float]:
     """
-    Orders cold startup backfill so Nifty 500 (plus ~92% of Smallcap 400 shared tickers)
-    completes in one fast Upstox burst, followed by Smallcap 400-only tickers.
+    Orders startup backfill strictly by section priority:
+      Nifty 50 (0) -> Nifty 100 (1) -> Nifty 500 (2) -> Smallcap 400 (3) -> Cash (4) -> other (5).
     """
     sym_u = (symbol or "").strip().upper()
     if sym_u in UNIVERSE_NIFTY50:
@@ -970,7 +1070,9 @@ def get_download_priority_key(symbol: str) -> Tuple[int, float]:
         return (2, 0.0)
     if sec == "smallcap400":
         return (3, 0.0)
-    return (4, 0.0)
+    if sec == "cash":
+        return (4, 0.0)
+    return (5, 0.0)
 
 
 def get_company_name(symbol: str) -> str:
@@ -1014,9 +1116,10 @@ def passes_section_eligibility(
     seen_canon: Optional[Set[str]] = None,
 ) -> Tuple[bool, Optional[str]]:
     """
-    Enforces curated universe membership & canonical NSE-symbol deduplication within each scan:
+    Enforces strict non-overlapping priority & canonical NSE-symbol deduplication across sections:
       - Nifty 500 ('nifty500', 'nifty100', 'nifty50'): completely preserved untouched.
-      - Smallcap 400 ('smallcap400'): all 400 symbols from niftymidsmall400.txt, canonically deduplicated.
+      - Smallcap 400 ('smallcap400'): niftymidsmall400.txt strictly excluding Nifty 500 & aliases.
+      - Cash Stocks ('cash'): liquid NSE EQ stocks strictly excluding Nifty 500 & Smallcap 400.
 
     Does NOT reject stocks based on Market Capitalization or extra share-volume cutoffs.
     """
@@ -1024,15 +1127,21 @@ def passes_section_eligibility(
     sym_upper = (symbol or "").strip().upper()
     canon = canonical_symbol(sym_upper)
 
-    if norm != "smallcap400":
+    if norm not in ("smallcap400", "cash"):
         if seen_canon is not None:
             if canon in seen_canon:
                 return False, "Duplicate symbol."
             seen_canon.add(canon)
         return True, None
 
+    # Strict Priority 1 Guard: Nifty 500 stocks NEVER repeat in Smallcap 400 or Cash Stocks
+    if sym_upper in _NIFTY500_RAW_SET or canon in _NIFTY500_CANON_SET:
+        return False, "Excluded: belongs to Nifty 500 (Priority 1)."
+
     with _meta_lock:
-        allowed_set = _smallcap400_canon_set
+        if norm == "cash" and canon in _smallcap400_canon_set:
+            return False, "Excluded: belongs to Smallcap 400 (Priority 2)."
+        allowed_set = _smallcap400_canon_set if norm == "smallcap400" else _cash_canon_set
 
     if canon not in allowed_set:
         return False, f"Excluded: symbol not in curated {norm} universe."
@@ -1052,6 +1161,8 @@ def get_metadata_summary() -> Dict[str, Any]:
         return {
             "nifty500_count": len(UNIVERSE_NIFTY500),
             "smallcap400_count": len(_classified_smallcap400),
+            "cash_count": len(_classified_cash),
+            "cash_discovered": _cash_discovery_done,
             "total_tracked_symbols": len(_all_tracked_symbols),
             "total_nse_symbols": total_known,
             "mcap_known_count": mcap_known,

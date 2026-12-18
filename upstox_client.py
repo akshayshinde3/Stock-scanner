@@ -35,6 +35,8 @@ _INSTRUMENTS_TTL_SEC = 86400.0  # Refresh instrument master once every 24h
 _inst_lock = threading.Lock()
 _inst_download_lock = threading.Lock()
 _eq_key_map: Dict[str, str] = {}
+_eq_type_map: Dict[str, str] = {}
+_eq_name_map: Dict[str, str] = {}
 _index_nifty_key: str = NIFTY50_INDEX_KEY
 _instruments_loaded_at: float = 0.0
 
@@ -399,11 +401,32 @@ class _PeekByteStream:
         return self._stream.read() if (n is None or n < 0) else self._stream.read(n)
 
 
+_NON_CASH_SUFFIXES = ("-RE", "-SG", "-GS", "-BL", "-SM", "-ST", "BEES", "ETF", "IETF")
+_NON_CASH_NAME_KEYWORDS = (
+    "ETF", "EXCHANGE TRADED", "MUTUAL FUND", "SOVEREIGN GOLD",
+    "GOVERNMENT OF INDIA", "G-SEC", "TREASURY BILL", "INDEX FUND",
+)
+
+
+def _format_nse_company_name(raw_name: Any) -> str:
+    txt = re.sub(r"\s+", " ", str(raw_name or "").strip())
+    if not txt:
+        return ""
+    if txt.isupper():
+        titled = txt.title()
+        titled = re.sub(r"\b(Ltd|Pvt|Ind|Corp|Mfg|Co|Hsg|Fin)\b", lambda m: m.group(1), titled)
+        titled = titled.replace(" Limited", " Ltd.")
+        return titled
+    return txt
+
+
 def _ingest_instrument_item(
     item: Any,
     eq_map: Dict[str, str],
     eq_priority: Dict[str, int],
     nifty_key: str,
+    eq_types: Optional[Dict[str, str]] = None,
+    eq_names: Optional[Dict[str, str]] = None,
 ) -> str:
     if not isinstance(item, dict):
         return nifty_key
@@ -421,6 +444,12 @@ def _ingest_instrument_item(
         if tsym not in eq_map or prio > eq_priority.get(tsym, -1):
             eq_map[tsym] = str(ikey)
             eq_priority[tsym] = prio
+            if eq_types is not None and itype:
+                eq_types[tsym] = itype
+            if eq_names is not None:
+                cname = _format_nse_company_name(item.get("name"))
+                if cname:
+                    eq_names[tsym] = cname
     elif seg == "NSE_INDEX":
         name_u = str(item.get("name") or item.get("trading_symbol") or "").strip().upper()
         if name_u == "NIFTY 50":
@@ -428,20 +457,24 @@ def _ingest_instrument_item(
     return nifty_key
 
 
-def _parse_instruments_stream(byte_stream) -> Tuple[Dict[str, str], str]:
+def _parse_instruments_stream_full(
+    byte_stream,
+) -> Tuple[Dict[str, str], Dict[str, str], Dict[str, str], str]:
     """
-    Streaming parser extracting compact symbol -> instrument_key mapping in <3 MB RAM
+    Streaming parser extracting compact symbol -> instrument_key/type/name maps in <4 MB RAM
     instead of decompressing the full ~100 MB NSE.json master into memory at once.
-    Supports both Upstox's full JSON array and our compact_v1 gzipped cache.
+    Supports Upstox's full JSON array plus our compact_v1 / compact_v2 gzipped caches.
     """
     magic = byte_stream.read(2)
     if not magic:
-        return {}, NIFTY50_INDEX_KEY
+        return {}, {}, {}, NIFTY50_INDEX_KEY
     full_stream = _PeekByteStream(byte_stream, magic)
     raw_reader = gzip.GzipFile(fileobj=full_stream) if magic == b"\x1f\x8b" else full_stream
     text_stream = io.TextIOWrapper(raw_reader, encoding="utf-8", errors="replace")
 
     eq_map: Dict[str, str] = {}
+    eq_types: Dict[str, str] = {}
+    eq_names: Dict[str, str] = {}
     eq_priority: Dict[str, int] = {}
     nifty_key = NIFTY50_INDEX_KEY
     decoder = json.JSONDecoder()
@@ -468,9 +501,13 @@ def _parse_instruments_stream(byte_stream) -> Tuple[Dict[str, str], str]:
                     compact = json.loads(rest)
                     if isinstance(compact, dict) and isinstance(compact.get("eq"), dict):
                         parsed_eq = {str(k).upper(): str(v) for k, v in compact["eq"].items() if k and v}
+                        raw_t = compact.get("types")
+                        parsed_t = {str(k).upper(): str(v).upper() for k, v in raw_t.items() if k and v} if isinstance(raw_t, dict) else {}
+                        raw_n = compact.get("names")
+                        parsed_n = {str(k).upper(): str(v) for k, v in raw_n.items() if k and v} if isinstance(raw_n, dict) else {}
                         parsed_nifty = str(compact.get("nifty") or NIFTY50_INDEX_KEY)
-                        return parsed_eq, parsed_nifty
-                    return eq_map, nifty_key
+                        return parsed_eq, parsed_t, parsed_n, parsed_nifty
+                    return eq_map, eq_types, eq_names, nifty_key
                 if ch == "[":
                     started_array = True
                     pos += 1
@@ -489,7 +526,9 @@ def _parse_instruments_stream(byte_stream) -> Tuple[Dict[str, str], str]:
             try:
                 item, next_pos = decoder.raw_decode(buf, pos)
                 pos = next_pos
-                nifty_key = _ingest_instrument_item(item, eq_map, eq_priority, nifty_key)
+                nifty_key = _ingest_instrument_item(
+                    item, eq_map, eq_priority, nifty_key, eq_types=eq_types, eq_names=eq_names
+                )
                 if pos > 32768:
                     buf = buf[pos:]
                     pos = 0
@@ -510,6 +549,12 @@ def _parse_instruments_stream(byte_stream) -> Tuple[Dict[str, str], str]:
             except Exception:
                 pass
 
+    return eq_map, eq_types, eq_names, nifty_key
+
+
+def _parse_instruments_stream(byte_stream) -> Tuple[Dict[str, str], str]:
+    """Compatibility wrapper returning (symbol -> instrument_key map, nifty50_key)."""
+    eq_map, _, _, nifty_key = _parse_instruments_stream_full(byte_stream)
     return eq_map, nifty_key
 
 
@@ -521,9 +566,9 @@ def _parse_instruments_payload(raw_bytes: bytes) -> Tuple[Dict[str, str], str]:
 def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = False) -> bool:
     """
     Loads Upstox NSE instrument mapping into compact memory from disk cache (<24h)
-    or streams NSE.json.gz in 64 KB chunks via single-flight locking (<3 MB peak RAM).
+    or streams NSE.json.gz in 64 KB chunks via single-flight locking (<4 MB peak RAM).
     """
-    global _eq_key_map, _index_nifty_key, _instruments_loaded_at
+    global _eq_key_map, _eq_type_map, _eq_name_map, _index_nifty_key, _instruments_loaded_at
 
     now_ts = time.time()
     with _inst_lock:
@@ -542,10 +587,12 @@ def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = Fal
                 age = now_ts - os.path.getmtime(disk_path)
                 if age < _INSTRUMENTS_TTL_SEC:
                     with open(disk_path, "rb") as f:
-                        eq_map, nifty_k = _parse_instruments_stream(f)
-                    if eq_map:
+                        eq_map, eq_types, eq_names, nifty_k = _parse_instruments_stream_full(f)
+                    if eq_map and eq_types:
                         with _inst_lock:
                             _eq_key_map = eq_map
+                            _eq_type_map = eq_types
+                            _eq_name_map = eq_names
                             _index_nifty_key = nifty_k
                             _instruments_loaded_at = now_ts
                         return True
@@ -556,7 +603,7 @@ def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = Fal
             resp = _get_session().get(UPSTOX_INSTRUMENTS_URL, timeout=25, stream=True)
             if resp.status_code == 200:
                 try:
-                    eq_map, nifty_k = _parse_instruments_stream(
+                    eq_map, eq_types, eq_names, nifty_k = _parse_instruments_stream_full(
                         _IterByteStream(resp.iter_content(chunk_size=262144))
                     )
                 finally:
@@ -564,6 +611,8 @@ def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = Fal
                 if eq_map:
                     with _inst_lock:
                         _eq_key_map = eq_map
+                        _eq_type_map = eq_types
+                        _eq_name_map = eq_names
                         _index_nifty_key = nifty_k
                         _instruments_loaded_at = time.time()
                     print(f"Upstox NSE instrument master loaded ({len(eq_map)} equity keys).")
@@ -571,7 +620,13 @@ def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = Fal
                         try:
                             tmp_path = f"{disk_path}.tmp"
                             compact_payload = json.dumps(
-                                {"schema": "compact_v1", "eq": eq_map, "nifty": nifty_k},
+                                {
+                                    "schema": "compact_v2",
+                                    "eq": eq_map,
+                                    "types": eq_types,
+                                    "names": eq_names,
+                                    "nifty": nifty_k,
+                                },
                                 separators=(",", ":"),
                             ).encode("utf-8")
                             with gzip.open(tmp_path, "wb", compresslevel=1) as wf:
@@ -587,10 +642,12 @@ def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = Fal
         if disk_path and os.path.exists(disk_path):
             try:
                 with open(disk_path, "rb") as f:
-                    eq_map, nifty_k = _parse_instruments_stream(f)
+                    eq_map, eq_types, eq_names, nifty_k = _parse_instruments_stream_full(f)
                 if eq_map:
                     with _inst_lock:
                         _eq_key_map = eq_map
+                        _eq_type_map = eq_types
+                        _eq_name_map = eq_names
                         _index_nifty_key = nifty_k
                         _instruments_loaded_at = time.time()
                     print(f"Upstox NSE instrument master loaded ({len(eq_map)} equity keys).")
@@ -598,6 +655,41 @@ def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = Fal
             except Exception:
                 pass
         return False
+
+
+def get_nse_eq_candidates() -> List[str]:
+    """
+    Returns clean NSE mainboard cash-segment Equity tickers (`instrument_type == 'EQ'`,
+    excluding bonds, sovereign gold bonds, rights entitlements, and obvious index ETFs).
+    """
+    with _inst_lock:
+        keys = list(_eq_key_map.keys())
+        types_snap = dict(_eq_type_map)
+        names_snap = dict(_eq_name_map)
+
+    candidates: List[str] = []
+    has_types = bool(types_snap)
+    for sym in sorted(keys):
+        if has_types and types_snap.get(sym) != "EQ":
+            continue
+        if not sym or not sym[0].isalpha() or len(sym) > 16:
+            continue
+        if sym.endswith(_NON_CASH_SUFFIXES):
+            continue
+        cname_u = (names_snap.get(sym) or "").upper()
+        if cname_u and any(kw in cname_u for kw in _NON_CASH_NAME_KEYWORDS):
+            continue
+        candidates.append(sym)
+    return candidates
+
+
+def get_instrument_company_name(symbol: str) -> Optional[str]:
+    """Returns clean NSE equity company name from Upstox instrument master if loaded."""
+    sym_u = (symbol or "").strip().upper()
+    if sym_u.endswith(".NS"):
+        sym_u = sym_u[:-3]
+    with _inst_lock:
+        return _eq_name_map.get(sym_u)
 
 
 def resolve_instrument_key(symbol: str, symbol_map: Optional[Dict[str, str]] = None) -> Optional[str]:
