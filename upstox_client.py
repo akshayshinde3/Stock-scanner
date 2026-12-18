@@ -39,6 +39,16 @@ _auth_lock = threading.Lock()
 _invalid_token_seen: Optional[str] = None
 _token_error_logged: bool = False
 
+_stats_lock = threading.Lock()
+_stats = {
+    "batch_ohlc_calls": 0,
+    "batch_ohlc_symbols": 0,
+    "hist_calls": 0,
+    "hist_hits": 0,
+    "rate_limit_429": 0,
+    "last_error": None,
+}
+
 _hist_rate_lock = threading.Lock()
 _last_hist_req_ts: float = 0.0
 _HIST_MIN_INTERVAL_SEC = 0.14  # ~7 req/s (~420 req/min, safely under Upstox 500/min)
@@ -68,6 +78,26 @@ def _mark_token_invalid(tok: str, reason: str = "") -> None:
         if not _token_error_logged:
             print(f"Upstox Analytics token disabled ({reason or '401 Unauthorized'}); falling back to Yahoo Finance.")
             _token_error_logged = True
+    with _stats_lock:
+        _stats["last_error"] = reason or "401 Unauthorized"
+
+
+def _inc_stat(key: str, delta: int = 1, last_error: Optional[str] = None) -> None:
+    with _stats_lock:
+        _stats[key] = _stats.get(key, 0) + delta
+        if last_error is not None:
+            _stats["last_error"] = last_error
+
+
+def get_stats() -> Dict[str, Any]:
+    """Returns live Upstox client telemetry for /api/cache-status verification."""
+    with _inst_lock:
+        inst_cnt = len(_eq_key_map)
+    with _stats_lock:
+        snap = dict(_stats)
+    snap["instruments_count"] = inst_cnt
+    snap["enabled"] = is_enabled()
+    return snap
 
 
 def _get_session() -> requests.Session:
@@ -316,6 +346,7 @@ def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = Fal
                         _eq_key_map = eq_map
                         _index_nifty_key = nifty_k
                         _instruments_loaded_at = time.time()
+                    print(f"Upstox NSE instrument master loaded ({len(eq_map)} equity keys).")
                     if disk_path:
                         try:
                             tmp_path = f"{disk_path}.tmp"
@@ -342,6 +373,7 @@ def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = Fal
                         _eq_key_map = eq_map
                         _index_nifty_key = nifty_k
                         _instruments_loaded_at = time.time()
+                    print(f"Upstox NSE instrument master loaded ({len(eq_map)} equity keys).")
                     return True
             except Exception:
                 pass
@@ -433,22 +465,32 @@ def fetch_batch_ohlc(
             break
         batch_keys = unique_keys[start : start + MAX_BATCH_INSTRUMENTS]
         try:
+            _inc_stat("batch_ohlc_calls", 1)
             resp = sess.get(
                 UPSTOX_V3_OHLC_URL,
                 params={"instrument_key": ",".join(batch_keys), "interval": "1d"},
                 headers=headers,
                 timeout=8,
             )
-            if resp.status_code == 401:
+            try:
+                status_code = resp.status_code
+                payload = resp.json() if status_code == 200 else None
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+            if status_code == 401:
                 _mark_token_invalid(tok, "HTTP 401 on OHLC quote")
                 break
-            if resp.status_code == 429:
+            if status_code == 429:
+                _inc_stat("rate_limit_429", 1, last_error="HTTP 429 on OHLC quote")
                 time.sleep(0.4)
                 continue
-            if resp.status_code != 200:
+            if status_code != 200 or payload is None:
+                _inc_stat("batch_ohlc_calls", 0, last_error=f"HTTP {status_code} on OHLC quote")
                 continue
 
-            payload = resp.json()
             data_map = payload.get("data") if isinstance(payload, dict) else None
             if not isinstance(data_map, dict):
                 continue
@@ -478,7 +520,9 @@ def fetch_batch_ohlc(
                     sorted_bars = [by_date[d] for d in sorted(by_date)]
                     for orig_sym in matched_syms:
                         results[orig_sym] = [list(b) for b in sorted_bars]
-        except Exception:
+                        _inc_stat("batch_ohlc_symbols", 1)
+        except Exception as exc:
+            _inc_stat("batch_ohlc_calls", 0, last_error=str(exc))
             continue
 
     return results
@@ -524,6 +568,7 @@ def fetch_historical_daily(
 
     url = f"{UPSTOX_V3_HIST_URL}/{quote(ikey, safe='')}/days/1/{to_date}/{from_date}"
     try:
+        _inc_stat("hist_calls", 1)
         resp = _get_session().get(
             url,
             headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
@@ -540,7 +585,11 @@ def fetch_historical_daily(
         if status_code == 401:
             _mark_token_invalid(tok, "HTTP 401 on historical-candle")
             return None, "transient"
-        if status_code == 429 or status_code >= 500:
+        if status_code == 429:
+            _inc_stat("rate_limit_429", 1, last_error="HTTP 429 on historical-candle")
+            return None, "transient"
+        if status_code >= 500:
+            _inc_stat("hist_calls", 0, last_error=f"HTTP {status_code} on historical-candle")
             return None, "transient"
         if status_code in (400, 404):
             return None, "perm"
@@ -572,6 +621,8 @@ def fetch_historical_daily(
             return None, "perm"
 
         daily = [by_date[d] for d in sorted(by_date)]
+        _inc_stat("hist_hits", 1)
         return daily, None
-    except Exception:
+    except Exception as exc:
+        _inc_stat("hist_calls", 0, last_error=str(exc))
         return None, "transient"

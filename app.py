@@ -132,6 +132,7 @@ _TRANSIENT_RETRY_COOLDOWN = 180.0  # 3 minutes retry for Yahoo 429 rate-limits /
 _daily_cache: Dict[str, list] = {}
 _weekly_cache: Dict[str, list] = {}
 _daily_fetched_at: Dict[str, float] = {}
+_symbol_feed: Dict[str, str] = {}
 _adhoc_cache: Dict[str, Tuple[list, list]] = {}
 _cache_lock = threading.Lock()
 _batch_lock = threading.Lock()
@@ -403,11 +404,14 @@ def _record_cache_success(
     w_candles: list,
     now_ts: float,
     touched_sections: set,
+    source: Optional[str] = None,
 ) -> None:
     with _cache_lock:
         _daily_cache[sym] = d_candles
         _weekly_cache[sym] = w_candles
         _daily_fetched_at[sym] = now_ts
+        if source:
+            _symbol_feed[sym] = source
         _perm_failed_symbols.discard(sym)
         _failed_at.pop(sym, None)
         _transient_failed_at.pop(sym, None)
@@ -421,16 +425,15 @@ def _record_cache_success(
             touched_sections.add("midsmall400")
 
 
-def _fetch_stock_candles_yf_status(
+def _fetch_stock_candles_with_source(
     symbol: str,
     existing_daily: Optional[list] = None,
     existing_weekly: Optional[list] = None,
-) -> Tuple[Optional[list], Optional[list], Optional[str]]:
+    fetch_live_ohlc: bool = True,
+) -> Tuple[Optional[list], Optional[list], Optional[str], Optional[str]]:
     """
-    Hybrid Upstox Analytics + Yahoo Finance loader optimized for Render 512MB / 0.1-vCPU:
-      - Uses Upstox v3 OHLC / historical candles when UPSTOX_ANALYTICS_TOKEN is configured.
-      - Automatically falls back to Yahoo Finance if Upstox token is missing, invalid, or lacks a ticker.
-      - Trims daily RAM to DAILY_CACHE_MAX_BARS while preserving WEEKLY_CACHE_MAX_BARS (~5y weekly).
+    Hybrid Upstox Analytics + Yahoo Finance loader returning (daily, weekly, err_kind, source).
+    Set fetch_live_ohlc=False inside batch loops so live quotes can be fetched in one batch call.
     """
     sym_upper = symbol.upper()
     has_warm_hist = bool(existing_daily and len(existing_daily) >= 60 and existing_weekly and len(existing_weekly) >= 95)
@@ -450,7 +453,7 @@ def _fetch_stock_candles_yf_status(
                     max_weekly_bars=WEEKLY_CACHE_MAX_BARS,
                 )
                 if merged is not None:
-                    return merged[0], merged[1], None
+                    return merged[0], merged[1], None, "upstox"
                 # Merge returned None (split/adjustment divergence) -> fall through to full history
         u_daily, _ = upstox_client.fetch_historical_daily(
             sym_upper, days=1120, symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
@@ -458,27 +461,28 @@ def _fetch_stock_candles_yf_status(
         if u_daily and len(u_daily) >= 45:
             u_weekly = resample_to_weekly(u_daily)[-WEEKLY_CACHE_MAX_BARS:]
             u_daily_trimmed = u_daily[-DAILY_CACHE_MAX_BARS:]
-            ist_now = get_current_ist_time()
-            today_str = ist_now.date().isoformat()
-            if (
-                is_nse_trading_day(ist_now.date())
-                and (ist_now.hour * 60 + ist_now.minute) >= (9 * 60 + 15)
-                and str(u_daily_trimmed[-1][0])[:10] < today_str
-            ):
-                u_live = upstox_client.fetch_batch_ohlc(
-                    [sym_upper], symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
-                ).get(sym_upper)
-                if u_live:
-                    merged_u = merge_daily_and_weekly_delta(
-                        u_daily_trimmed,
-                        u_weekly,
-                        u_live,
-                        max_daily_bars=DAILY_CACHE_MAX_BARS,
-                        max_weekly_bars=WEEKLY_CACHE_MAX_BARS,
-                    )
-                    if merged_u is not None:
-                        return merged_u[0], merged_u[1], None
-            return u_daily_trimmed, u_weekly, None
+            if fetch_live_ohlc:
+                ist_now = get_current_ist_time()
+                today_str = ist_now.date().isoformat()
+                if (
+                    is_nse_trading_day(ist_now.date())
+                    and (ist_now.hour * 60 + ist_now.minute) >= (9 * 60 + 15)
+                    and str(u_daily_trimmed[-1][0])[:10] < today_str
+                ):
+                    u_live = upstox_client.fetch_batch_ohlc(
+                        [sym_upper], symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
+                    ).get(sym_upper)
+                    if u_live:
+                        merged_u = merge_daily_and_weekly_delta(
+                            u_daily_trimmed,
+                            u_weekly,
+                            u_live,
+                            max_daily_bars=DAILY_CACHE_MAX_BARS,
+                            max_weekly_bars=WEEKLY_CACHE_MAX_BARS,
+                        )
+                        if merged_u is not None:
+                            return merged_u[0], merged_u[1], None, "upstox"
+            return u_daily_trimmed, u_weekly, None, "upstox"
 
     if sym_upper.startswith("^"):
         ticker_sym = sym_upper
@@ -497,20 +501,34 @@ def _fetch_stock_candles_yf_status(
                 max_weekly_bars=WEEKLY_CACHE_MAX_BARS,
             )
             if merged is not None:
-                return merged[0], merged[1], None
+                return merged[0], merged[1], None, "yahoo"
         elif delta_err == "perm":
-            return None, None, "perm"
+            return None, None, "perm", None
         elif delta_err == "transient":
-            return None, None, "transient"
+            return None, None, "transient", None
 
     daily, err_kind = _fetch_yahoo_chart_bars(ticker_sym, "3y")
     if err_kind is not None:
-        return None, None, err_kind
+        return None, None, err_kind, None
     if daily and len(daily) >= 45:
         weekly = resample_to_weekly(daily)[-WEEKLY_CACHE_MAX_BARS:]
         daily_trimmed = daily[-DAILY_CACHE_MAX_BARS:]
-        return daily_trimmed, weekly, None
-    return None, None, "perm"
+        return daily_trimmed, weekly, None, "yahoo"
+    return None, None, "perm", None
+
+
+def _fetch_stock_candles_yf_status(
+    symbol: str,
+    existing_daily: Optional[list] = None,
+    existing_weekly: Optional[list] = None,
+) -> Tuple[Optional[list], Optional[list], Optional[str]]:
+    """
+    Hybrid Upstox Analytics + Yahoo Finance loader optimized for Render 512MB / 0.1-vCPU.
+    """
+    d_c, w_c, err_k, _ = _fetch_stock_candles_with_source(
+        symbol, existing_daily=existing_daily, existing_weekly=existing_weekly, fetch_live_ohlc=True
+    )
+    return d_c, w_c, err_k
 
 
 def fetch_stock_candles_yf(symbol: str) -> tuple:
@@ -623,10 +641,10 @@ def _fetch_symbols_batch_stats(
                     max_weekly_bars=WEEKLY_CACHE_MAX_BARS,
                 )
                 if merged is not None:
-                    _record_cache_success(s, merged[0], merged[1], now_ts, touched_sections)
+                    _record_cache_success(s, merged[0], merged[1], now_ts, touched_sections, source="upstox")
                     new_count += 1
                 else:
-                    # Split/corporate-action divergence: force full 5y re-sync in fallback pool
+                    # Split/corporate-action divergence: force full re-sync in fallback pool
                     existing_snap[s] = (None, None)
                     fallback_syms.append(s)
     else:
@@ -637,18 +655,31 @@ def _fetch_symbols_batch_stats(
 
     def _fetch_one(s: str):
         ex_d, ex_w = existing_snap.get(s, (None, None))
-        d, w, err_kind = _fetch_stock_candles_yf_status(s, existing_daily=ex_d, existing_weekly=ex_w)
-        return s, d, w, err_kind
+        d, w, err_kind, src = _fetch_stock_candles_with_source(
+            s, existing_daily=ex_d, existing_weekly=ex_w, fetch_live_ohlc=False
+        )
+        return s, d, w, err_kind, src
+
+    cold_upstox_live: Dict[str, Tuple[list, list]] = {}
+    ist_now = get_current_ist_time()
+    today_str = ist_now.date().isoformat()
+    check_live_batch = (
+        upstox_client.is_enabled()
+        and is_nse_trading_day(ist_now.date())
+        and (ist_now.hour * 60 + ist_now.minute) >= (9 * 60 + 15)
+    )
 
     eff_workers = max(1, min(max_workers, 3 if _IS_RENDER else 6))
     with ThreadPoolExecutor(max_workers=eff_workers) as executor:
         for fut in as_completed({executor.submit(_fetch_one, s): s for s in fallback_syms}):
             try:
-                s, d_candles, w_candles, err_kind = fut.result()
+                s, d_candles, w_candles, err_kind, src = fut.result()
                 now_ts = time.time()
                 if d_candles and w_candles:
-                    _record_cache_success(s, d_candles, w_candles, now_ts, touched_sections)
+                    _record_cache_success(s, d_candles, w_candles, now_ts, touched_sections, source=src)
                     new_count += 1
+                    if check_live_batch and src == "upstox" and str(d_candles[-1][0])[:10] < today_str:
+                        cold_upstox_live[s] = (d_candles, w_candles)
                 elif err_kind == "perm":
                     with _cache_lock:
                         _perm_failed_symbols.add(s)
@@ -660,6 +691,26 @@ def _fetch_symbols_batch_stats(
                     transient_hits += 1
             except Exception:
                 pass
+
+    if cold_upstox_live and upstox_client.is_enabled():
+        live_map = upstox_client.fetch_batch_ohlc(
+            list(cold_upstox_live.keys()), symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
+        )
+        now_ts = time.time()
+        for sym_u, (base_d, base_w) in cold_upstox_live.items():
+            delta_u = live_map.get(sym_u)
+            if not delta_u:
+                continue
+            merged_u = merge_daily_and_weekly_delta(
+                base_d,
+                base_w,
+                delta_u,
+                max_daily_bars=DAILY_CACHE_MAX_BARS,
+                max_weekly_bars=WEEKLY_CACHE_MAX_BARS,
+            )
+            if merged_u is not None:
+                _record_cache_success(sym_u, merged_u[0], merged_u[1], now_ts, touched_sections, source="upstox")
+
     return new_count, transient_hits, touched_sections
 
 
@@ -1013,11 +1064,18 @@ def _build_cache_status_dict(index_param: str) -> dict:
     total = len(universe)
     with _cache_lock:
         cached = 0
+        upstox_cnt = 0
+        yahoo_cnt = 0
         perm_list = []
         transient_cnt = 0
         for sym in universe:
             if sym in _daily_cache:
                 cached += 1
+                src_k = _symbol_feed.get(sym)
+                if src_k == "upstox":
+                    upstox_cnt += 1
+                elif src_k == "yahoo":
+                    yahoo_cnt += 1
             elif sym in _perm_failed_symbols:
                 perm_list.append(sym)
             elif sym in _transient_failed_at:
@@ -1025,6 +1083,7 @@ def _build_cache_status_dict(index_param: str) -> dict:
     with _scan_cache_lock:
         funnel = dict(_SCAN_FUNNEL_CACHE.get(f"{norm_idx}_daily") or _SCAN_FUNNEL_CACHE.get(f"{norm_idx}_weekly") or {})
     meta_summary = universe_manager.get_metadata_summary()
+    u_stats = upstox_client.get_stats()
     attempted_done = cached + len(perm_list)
     sec_ready = (attempted_done >= total * 0.9) if total > 0 else True
     sec_bg_active = bool(_bg_fetch_active) and not sec_ready
@@ -1041,6 +1100,12 @@ def _build_cache_status_dict(index_param: str) -> dict:
         "liq_eligible": funnel.get("liq_eligible"),
         "upstox_enabled": upstox_client.is_enabled(),
         "data_feed": "Upstox + Yahoo" if upstox_client.is_enabled() else "Yahoo Finance",
+        "feed_breakdown": {
+            "upstox": upstox_cnt,
+            "yahoo": yahoo_cnt,
+            "disk": max(0, cached - upstox_cnt - yahoo_cnt),
+        },
+        "upstox_stats": u_stats,
         "meta_ready": True,
         "meta_bg_active": False,
         "mcap_known_count": meta_summary.get("mcap_known_count"),

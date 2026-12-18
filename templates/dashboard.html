@@ -1053,10 +1053,19 @@
           const failCnt = (res.perm_failed || 0) + (res.transient_failed || 0);
           const parts = [`Loaded: ${res.cached}/${res.total}`];
           if (res.liq_eligible != null) parts.push(`Eligible: ${res.liq_eligible}`);
-          if (res.upstox_enabled) parts.push(`Feed: Upstox`);
+          const uLive = (res.feed_breakdown && res.feed_breakdown.upstox) ? res.feed_breakdown.upstox : 0;
+          const yLive = (res.feed_breakdown && res.feed_breakdown.yahoo) ? res.feed_breakdown.yahoo : 0;
+          if (res.upstox_enabled) {
+            parts.push(uLive > 0 ? `Feed: Upstox (${uLive})` : `Feed: Upstox`);
+          } else {
+            parts.push(`Feed: Yahoo`);
+          }
           if (failCnt > 0) parts.push(`Failed/Retry: ${failCnt}`);
           funnelEl.textContent = parts.join(" • ");
-          const feedNote = res.data_feed ? ` | Feed: ${res.data_feed}` : "";
+          const feedStats = res.upstox_stats || {};
+          const feedNote = res.data_feed
+            ? ` | Feed: ${res.data_feed} (Upstox=${uLive}, Yahoo=${yLive}, OHLC batches=${feedStats.batch_ohlc_calls || 0}, Hist hits=${feedStats.hist_hits || 0}, Keys=${feedStats.instruments_count || 0})`
+            : "";
           if (res.perm_failed_sample && res.perm_failed_sample.length > 0) {
             funnelEl.title = `Sample no-data tickers: ${res.perm_failed_sample.join(", ")}${feedNote}`;
           } else {
