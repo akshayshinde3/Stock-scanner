@@ -544,7 +544,12 @@ def detect_ascending_triangle(
 
                 retest_low = min(window_lows[prior_idx + 1 :])
                 touched_res = retest_low <= (res_level + tolerance)
-                held_support = (min(window_closes[prior_idx + 1 :]) >= max(res_level * 0.990, lower_now))
+                max_retest_dip = max(tolerance * 1.5, res_level * 0.015)
+                held_support = (
+                    min(window_closes[prior_idx + 1 :]) >= max(res_level * 0.990, lower_now)
+                    and retest_low >= (res_level - max_retest_dip)
+                    and retest_low >= (res_level - 0.50 * max(0.0, res_level - lower_now))
+                )
                 in_retest_band = (res_level * 0.998) <= cur_close <= (res_level * (1.0 + ASC_MAX_CHASE_PCT))
                 cur_rng = max(1e-9, cur_high - cur_low)
                 bullish_hold = (cur_close >= cur_open) or ((min(cur_open, cur_close) - cur_low) / cur_rng >= 0.35)

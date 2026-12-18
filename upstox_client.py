@@ -10,6 +10,7 @@ Uses Upstox's long-lived (1-year, read-only, zero daily OAuth) Analytics Token:
     continues seamlessly without interrupting scanner availability.
 """
 
+import io
 import os
 import gzip
 import json
@@ -29,6 +30,7 @@ MAX_BATCH_INSTRUMENTS = 450  # Upstox allows 500 per request; keep safety margin
 _INSTRUMENTS_TTL_SEC = 86400.0  # Refresh instrument master once every 24h
 
 _inst_lock = threading.Lock()
+_inst_download_lock = threading.Lock()
 _eq_key_map: Dict[str, str] = {}
 _index_nifty_key: str = NIFTY50_INDEX_KEY
 _instruments_loaded_at: float = 0.0
@@ -97,43 +99,179 @@ def _current_ist_date_str() -> str:
     return (utc_now + dt.timedelta(hours=5, minutes=30)).strftime("%Y-%m-%d")
 
 
-def _parse_instruments_payload(raw_bytes: bytes) -> Tuple[Dict[str, str], str]:
-    """Extracts compact symbol -> instrument_key mapping for NSE equities + Nifty 50."""
-    text = gzip.decompress(raw_bytes).decode("utf-8")
-    items = json.loads(text)
+class _IterByteStream:
+    """Adapts a requests.iter_content chunk iterator into a buffered read() stream for gzip."""
+
+    def __init__(self, chunk_iter):
+        self._iter = iter(chunk_iter)
+        self._buf = bytearray()
+
+    def read(self, n: int = -1) -> bytes:
+        if n is None or n < 0:
+            parts = [bytes(self._buf)]
+            self._buf.clear()
+            for ch in self._iter:
+                if ch:
+                    parts.append(ch)
+            return b"".join(parts)
+
+        while len(self._buf) < n:
+            try:
+                ch = next(self._iter)
+                if ch:
+                    self._buf.extend(ch)
+            except StopIteration:
+                break
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+
+class _PeekByteStream:
+    """Lightweight prefix-preserving byte stream to auto-detect gzip vs plain JSON."""
+
+    def __init__(self, stream, prefix: bytes):
+        self._stream = stream
+        self._prefix = prefix
+
+    def read(self, n: int = -1) -> bytes:
+        if self._prefix:
+            if n is None or n < 0:
+                rest = self._stream.read()
+                out = self._prefix + rest
+                self._prefix = b""
+                return out
+            take = self._prefix[:n]
+            self._prefix = self._prefix[n:]
+            if len(take) < n:
+                return take + self._stream.read(n - len(take))
+            return take
+        return self._stream.read() if (n is None or n < 0) else self._stream.read(n)
+
+
+def _ingest_instrument_item(
+    item: Any,
+    eq_map: Dict[str, str],
+    eq_priority: Dict[str, int],
+    nifty_key: str,
+) -> str:
+    if not isinstance(item, dict):
+        return nifty_key
+    seg = item.get("segment")
+    ikey = item.get("instrument_key")
+    if not ikey:
+        return nifty_key
+
+    if seg == "NSE_EQ":
+        tsym = str(item.get("trading_symbol") or item.get("symbol") or "").strip().upper()
+        if not tsym:
+            return nifty_key
+        itype = str(item.get("instrument_type") or "").strip().upper()
+        prio = 2 if itype == "EQ" else (1 if itype in ("BE", "SM") else 0)
+        if tsym not in eq_map or prio > eq_priority.get(tsym, -1):
+            eq_map[tsym] = str(ikey)
+            eq_priority[tsym] = prio
+    elif seg == "NSE_INDEX":
+        name_u = str(item.get("name") or item.get("trading_symbol") or "").strip().upper()
+        if name_u == "NIFTY 50":
+            return str(ikey)
+    return nifty_key
+
+
+def _parse_instruments_stream(byte_stream) -> Tuple[Dict[str, str], str]:
+    """
+    Streaming parser extracting compact symbol -> instrument_key mapping in <3 MB RAM
+    instead of decompressing the full ~100 MB NSE.json master into memory at once.
+    Supports both Upstox's full JSON array and our compact_v1 gzipped cache.
+    """
+    magic = byte_stream.read(2)
+    if not magic:
+        return {}, NIFTY50_INDEX_KEY
+    full_stream = _PeekByteStream(byte_stream, magic)
+    raw_reader = gzip.GzipFile(fileobj=full_stream) if magic == b"\x1f\x8b" else full_stream
+    text_stream = io.TextIOWrapper(raw_reader, encoding="utf-8", errors="replace")
+
     eq_map: Dict[str, str] = {}
     eq_priority: Dict[str, int] = {}
     nifty_key = NIFTY50_INDEX_KEY
+    decoder = json.JSONDecoder()
+    buf = ""
+    pos = 0
+    started_array = False
 
-    for item in items:
-        if not isinstance(item, dict):
-            continue
-        seg = item.get("segment")
-        ikey = item.get("instrument_key")
-        if not ikey:
-            continue
-
-        if seg == "NSE_EQ":
-            tsym = str(item.get("trading_symbol") or item.get("symbol") or "").strip().upper()
-            if not tsym:
+    try:
+        while True:
+            while pos < len(buf) and buf[pos] in " \t\r\n,":
+                pos += 1
+            if pos >= len(buf):
+                more = text_stream.read(65536)
+                buf = more
+                pos = 0
+                if not buf:
+                    break
                 continue
-            itype = str(item.get("instrument_type") or "").strip().upper()
-            prio = 2 if itype == "EQ" else (1 if itype in ("BE", "SM") else 0)
-            if tsym not in eq_map or prio > eq_priority.get(tsym, -1):
-                eq_map[tsym] = str(ikey)
-                eq_priority[tsym] = prio
-        elif seg == "NSE_INDEX":
-            name_u = str(item.get("name") or item.get("trading_symbol") or "").strip().upper()
-            if name_u == "NIFTY 50":
-                nifty_key = str(ikey)
+
+            if not started_array:
+                ch = buf[pos]
+                if ch == "{":
+                    rest = buf[pos:] + text_stream.read()
+                    compact = json.loads(rest)
+                    if isinstance(compact, dict) and isinstance(compact.get("eq"), dict):
+                        parsed_eq = {str(k).upper(): str(v) for k, v in compact["eq"].items() if k and v}
+                        parsed_nifty = str(compact.get("nifty") or NIFTY50_INDEX_KEY)
+                        return parsed_eq, parsed_nifty
+                    return eq_map, nifty_key
+                if ch == "[":
+                    started_array = True
+                    pos += 1
+                    continue
+                break
+
+            if buf[pos] == "]":
+                break
+
+            if (len(buf) - pos) < 8192:
+                more = text_stream.read(65536)
+                if more:
+                    buf = buf[pos:] + more
+                    pos = 0
+
+            try:
+                item, next_pos = decoder.raw_decode(buf, pos)
+                pos = next_pos
+                nifty_key = _ingest_instrument_item(item, eq_map, eq_priority, nifty_key)
+                if pos > 32768:
+                    buf = buf[pos:]
+                    pos = 0
+            except json.JSONDecodeError:
+                more = text_stream.read(65536)
+                if not more:
+                    break
+                buf = buf[pos:] + more
+                pos = 0
+    finally:
+        try:
+            text_stream.detach()
+        except Exception:
+            pass
+        if isinstance(raw_reader, gzip.GzipFile):
+            try:
+                raw_reader.close()
+            except Exception:
+                pass
 
     return eq_map, nifty_key
+
+
+def _parse_instruments_payload(raw_bytes: bytes) -> Tuple[Dict[str, str], str]:
+    """Extracts compact symbol -> instrument_key mapping for NSE equities + Nifty 50."""
+    return _parse_instruments_stream(io.BytesIO(raw_bytes))
 
 
 def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = False) -> bool:
     """
     Loads Upstox NSE instrument mapping into compact memory from disk cache (<24h)
-    or downloads NSE.json.gz once. Memory footprint is <300 KB.
+    or streams NSE.json.gz in 64 KB chunks via single-flight locking (<3 MB peak RAM).
     """
     global _eq_key_map, _index_nifty_key, _instruments_loaded_at
 
@@ -142,59 +280,72 @@ def ensure_instruments_loaded(cache_dir: Optional[str] = None, force: bool = Fal
         if not force and _eq_key_map and (now_ts - _instruments_loaded_at) < _INSTRUMENTS_TTL_SEC:
             return True
 
-    disk_path = os.path.join(cache_dir, "upstox_nse_instruments.json.gz") if cache_dir else None
-    if not force and disk_path and os.path.exists(disk_path):
+    with _inst_download_lock:
+        now_ts = time.time()
+        with _inst_lock:
+            if not force and _eq_key_map and (now_ts - _instruments_loaded_at) < _INSTRUMENTS_TTL_SEC:
+                return True
+
+        disk_path = os.path.join(cache_dir, "upstox_nse_instruments.json.gz") if cache_dir else None
+        if not force and disk_path and os.path.exists(disk_path):
+            try:
+                age = now_ts - os.path.getmtime(disk_path)
+                if age < _INSTRUMENTS_TTL_SEC:
+                    with open(disk_path, "rb") as f:
+                        eq_map, nifty_k = _parse_instruments_stream(f)
+                    if eq_map:
+                        with _inst_lock:
+                            _eq_key_map = eq_map
+                            _index_nifty_key = nifty_k
+                            _instruments_loaded_at = now_ts
+                        return True
+            except Exception as exc:
+                print(f"Upstox instrument disk cache warning: {exc}")
+
         try:
-            age = now_ts - os.path.getmtime(disk_path)
-            if age < _INSTRUMENTS_TTL_SEC:
-                with open(disk_path, "rb") as f:
-                    raw_disk = f.read()
-                eq_map, nifty_k = _parse_instruments_payload(raw_disk)
+            resp = _get_session().get(UPSTOX_INSTRUMENTS_URL, timeout=25, stream=True)
+            if resp.status_code == 200:
+                try:
+                    eq_map, nifty_k = _parse_instruments_stream(
+                        _IterByteStream(resp.iter_content(chunk_size=65536))
+                    )
+                finally:
+                    resp.close()
                 if eq_map:
                     with _inst_lock:
                         _eq_key_map = eq_map
                         _index_nifty_key = nifty_k
-                        _instruments_loaded_at = now_ts
+                        _instruments_loaded_at = time.time()
+                    if disk_path:
+                        try:
+                            tmp_path = f"{disk_path}.tmp"
+                            compact_payload = json.dumps(
+                                {"schema": "compact_v1", "eq": eq_map, "nifty": nifty_k},
+                                separators=(",", ":"),
+                            ).encode("utf-8")
+                            with gzip.open(tmp_path, "wb", compresslevel=1) as wf:
+                                wf.write(compact_payload)
+                            os.replace(tmp_path, disk_path)
+                        except Exception:
+                            pass
                     return True
         except Exception as exc:
-            print(f"Upstox instrument disk cache warning: {exc}")
+            print(f"Upstox instrument master download warning: {exc}")
 
-    try:
-        resp = _get_session().get(UPSTOX_INSTRUMENTS_URL, timeout=20)
-        if resp.status_code == 200 and resp.content:
-            raw_net = resp.content
-            eq_map, nifty_k = _parse_instruments_payload(raw_net)
-            if eq_map:
-                with _inst_lock:
-                    _eq_key_map = eq_map
-                    _index_nifty_key = nifty_k
-                    _instruments_loaded_at = time.time()
-                if disk_path:
-                    try:
-                        tmp_path = f"{disk_path}.tmp"
-                        with open(tmp_path, "wb") as wf:
-                            wf.write(raw_net)
-                        os.replace(tmp_path, disk_path)
-                    except Exception:
-                        pass
-                return True
-    except Exception as exc:
-        print(f"Upstox instrument master download warning: {exc}")
-
-    # Stale disk fallback if live CDN fails
-    if disk_path and os.path.exists(disk_path):
-        try:
-            with open(disk_path, "rb") as f:
-                eq_map, nifty_k = _parse_instruments_payload(f.read())
-            if eq_map:
-                with _inst_lock:
-                    _eq_key_map = eq_map
-                    _index_nifty_key = nifty_k
-                    _instruments_loaded_at = time.time()
-                return True
-        except Exception:
-            pass
-    return False
+        # Stale disk fallback if live CDN fails
+        if disk_path and os.path.exists(disk_path):
+            try:
+                with open(disk_path, "rb") as f:
+                    eq_map, nifty_k = _parse_instruments_stream(f)
+                if eq_map:
+                    with _inst_lock:
+                        _eq_key_map = eq_map
+                        _index_nifty_key = nifty_k
+                        _instruments_loaded_at = time.time()
+                    return True
+            except Exception:
+                pass
+        return False
 
 
 def resolve_instrument_key(symbol: str, symbol_map: Optional[Dict[str, str]] = None) -> Optional[str]:
@@ -378,17 +529,24 @@ def fetch_historical_daily(
             headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
             timeout=8,
         )
-        if resp.status_code == 401:
+        try:
+            status_code = resp.status_code
+            payload = resp.json() if status_code == 200 else None
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+        if status_code == 401:
             _mark_token_invalid(tok, "HTTP 401 on historical-candle")
             return None, "transient"
-        if resp.status_code == 429 or resp.status_code >= 500:
+        if status_code == 429 or status_code >= 500:
             return None, "transient"
-        if resp.status_code in (400, 404):
+        if status_code in (400, 404):
             return None, "perm"
-        if resp.status_code != 200:
+        if status_code != 200 or payload is None:
             return None, "transient"
 
-        payload = resp.json()
         raw_candles = (payload.get("data") or {}).get("candles") if isinstance(payload, dict) else None
         if not raw_candles:
             return None, "perm"

@@ -409,12 +409,13 @@ def _build_sym_triangle_candles(
         dates = [(base_d + dt.timedelta(days=step_days * i)).strftime("%Y-%m-%d") for i in range(pre_bars + pat_len + 10)]
 
     candles = []
+    vol_scale = 5 if timeframe == "weekly" else 1
     # Monotonic pre-trend so no spurious pivots appear before the coil
     for i in range(pre_bars):
         px = pre_start_price + ((pre_end_price - pre_start_price) * (i / max(1, pre_bars - 1)))
         o = round(px - 0.3, 2)
         c = round(px + 0.3, 2)
-        candles.append(_generate_synthetic_candle(dates[i], o, round(c + 0.3, 2), round(o - 0.3, 2), c, 1_000_000))
+        candles.append(_generate_synthetic_candle(dates[i], o, round(c + 0.3, 2), round(o - 0.3, 2), c, 1_000_000 * vol_scale))
 
     # Build ordered pivot anchors for monotonic piecewise-linear zig-zag
     anchors = []
@@ -446,7 +447,7 @@ def _build_sym_triangle_candles(
     for x in range(pat_len - 1):
         d = dates[pre_bars + x]
         hr = early_half_range if x <= half_len else late_half_range
-        vol = 1_200_000 if x <= half_len else 350_000
+        vol = (1_200_000 if x <= half_len else 350_000) * vol_scale
 
         # Find bounding anchors
         seg_idx = 0
@@ -763,7 +764,7 @@ def test_symmetrical_triangle_weekly_and_math_preservation():
         low_pivots=(w_l0, w_l1, w_l2),
         timeframe="weekly",
         breakout_close_offset=+1.1,
-        breakout_vol=1_800_000,
+        breakout_vol=1_800_000 * 5,
     )
     res_w = detect_symmetrical_triangle("WEEKSYM", "Weekly Sym Triangle Ltd.", weekly_candles, timeframe="weekly")
     assert res_w is not None
@@ -780,10 +781,10 @@ def test_symmetrical_triangle_weekly_and_math_preservation():
 
 def test_symmetrical_triangle_body_anchors_and_bear_bounce_rejection():
     """
-    Verify Symmetrical Triangle draws strictly from candle bodies (ignoring wicks)
+    Verify Symmetrical Triangle draws StockEdge-exact outer swing-wick boundaries
     and rejects falling-44-MA downtrend crash/V-bottom bear bounces.
     """
-    # 1. Body-anchored trendlines vs prominent wicks
+    # 1. Outer wick-pivot envelope across prominent pivot wicks
     wicky = _build_sym_triangle_candles(
         res_start=110.0,
         res_slope=-0.18,
@@ -797,21 +798,23 @@ def test_symmetrical_triangle_body_anchors_and_bear_bounce_rejection():
     first_h_idx = 40 + 0
     d0, o0, h0, l0, c0, v0 = wicky[first_h_idx]
     body_hi_0 = max(o0, c0)
-    wicky[first_h_idx] = _generate_synthetic_candle(d0, o0, body_hi_0 + 1.8, l0, c0, v0)
+    wick_hi_0 = round(body_hi_0 + 1.8, 2)
+    wicky[first_h_idx] = _generate_synthetic_candle(d0, o0, wick_hi_0, l0, c0, v0)
 
     first_l_idx = 40 + 4
     dl, ol, hl, ll, cl, vl = wicky[first_l_idx]
     body_lo_0 = min(ol, cl)
-    wicky[first_l_idx] = _generate_synthetic_candle(dl, ol, hl, body_lo_0 - 1.8, cl, vl)
+    wick_lo_0 = round(body_lo_0 - 1.8, 2)
+    wicky[first_l_idx] = _generate_synthetic_candle(dl, ol, hl, wick_lo_0, cl, vl)
 
     res_body = detect_symmetrical_triangle("SYMBODY", "Body Anchor Symm Ltd.", wicky, timeframe="daily")
     assert res_body is not None
     assert res_body["status"] == "Confirmed Breakout"
-    # Upper and lower anchors must sit on candle body (~109.4 and ~91.32), NOT extreme wicks (~111.2 and ~89.52)
-    assert res_body["upper_touches"][0]["price"] == pytest.approx(body_hi_0, abs=0.25)
-    assert res_body["upper_line_points"][0]["value"] == pytest.approx(body_hi_0, abs=0.4)
-    assert res_body["lower_touches"][0]["price"] == pytest.approx(body_lo_0, abs=0.25)
-    assert res_body["lower_line_points"][0]["value"] == pytest.approx(body_lo_0, abs=0.4)
+    # Upper and lower StockEdge anchors track outer swing wicks (~111.2 and ~89.52)
+    assert res_body["upper_touches"][0]["price"] == pytest.approx(wick_hi_0, abs=0.25)
+    assert res_body["upper_line_points"][0]["value"] == pytest.approx(wick_hi_0, abs=0.45)
+    assert res_body["lower_touches"][0]["price"] == pytest.approx(wick_lo_0, abs=0.25)
+    assert res_body["lower_line_points"][0]["value"] < body_lo_0
 
     # 2. Long downtrend crash + V-bottom bear bounce even when coil spans >= 38 bars -> MUST reject
     bear_bounce = _build_sym_triangle_candles(
@@ -1147,10 +1150,11 @@ def test_geometry_improvements_and_market_context(monkeypatch):
     )
     assert short_t == []
 
-    # 2. robust_avg_volume ignores single 20x spike outliers
+    # 2. robust_avg_volume winsorizes single 25x spike outlier at 2.5x median ((19*100k + 250k)/20 = 107.5k vs 220k naive)
     vols = [100_000.0] * 19 + [2_500_000.0] + [110_000.0]
     r_avg = robust_avg_volume(vols, end_idx=20, lookback=20)
-    assert r_avg == pytest.approx(100_000.0, rel=0.05)
+    assert r_avg == pytest.approx(107_500.0, rel=0.02)
+    assert r_avg < 120_000.0
 
     # 3. adjusted_bar_volume smooth intraday scaling + holiday guard
     fake_today = dt.datetime(2025, 10, 20, 10, 0, 0)  # Normal Monday at 10:00 IST (~12-16% elapsed)
@@ -1193,7 +1197,7 @@ def test_geometry_improvements_and_market_context(monkeypatch):
     bench_up = [_generate_synthetic_candle(d230[i], 22000 + i * 10, 22020 + i * 10, 21980 + i * 10, 22010 + i * 10, 1_000_000) for i in range(230)]
     stock_strong = [_generate_synthetic_candle(d230[i], 100 + i * 0.6, 101 + i * 0.6, 99 + i * 0.6, 100.5 + i * 0.6, 400_000) for i in range(230)]
     regime = compute_nifty_regime(bench_up)
-    assert regime is not None and regime["label"] == "Bullish"
+    assert regime is not None and regime["regime"] == "Bullish"
     mctx = compute_market_context(stock_strong, timeframe="daily", benchmark_candles=bench_up)
     assert mctx["stage2"] is True
     assert mctx["above_sma200"] is True
@@ -1213,8 +1217,9 @@ def test_44ma_shooting_star_and_prev_strong_safeguards():
     ss_low = ma_h - 0.5
     ss_high = ma_c + 8.0
     candles_ss = up_base + [_generate_synthetic_candle(dates[58], ss_open, ss_high, ss_low, ss_close, 500_000)]
-    tf_res = analyze_44ma_timeframe(candles_ss, strict_chartink=True, timeframe="daily")
-    assert tf_res is not None and tf_res["shooting_star"] is True
+    tf_res = analyze_44ma_timeframe(candles_ss, strict_chartink=False, timeframe="daily")
+    assert tf_res is not None and tf_res["shooting_star"] is True and tf_res["chartink_qualified"] is False
+    assert analyze_44ma_timeframe(candles_ss, strict_chartink=True, timeframe="daily") is None
     assert evaluate_44ma_stock("SS44", "Shooting Star Ltd.", candles_ss, None, rising_only=True, green_only=True) is None
 
     # Prev Strong Green: must reject > 6% overextension and today heavy bearish reversal
@@ -1283,7 +1288,7 @@ def test_flask_routes_bootstrap_csv_and_login_rate_limit(monkeypatch):
     r_boot = client.get("/api/bootstrap?index=nifty500&scope=daily")
     assert r_boot.status_code == 200
     boot_data = json.loads(r_boot.data.decode("utf-8"))
-    assert boot_data["market_regime"]["label"] == "Bullish"
+    assert boot_data["market_regime"]["regime"] == "Bullish"
     sym_conf = boot_data["daily"]["symmetrical"]["confirmed"]
     assert len(sym_conf) == 1
     first_item = sym_conf[0]

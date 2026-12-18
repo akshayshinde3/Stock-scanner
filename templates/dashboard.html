@@ -782,11 +782,11 @@
       function renderMarketRegime(regime) {
         const el = document.getElementById("niftyRegimeBadge");
         if (!el) return;
-        if (!regime || !regime.label) {
+        const lbl = regime ? (regime.regime || regime.label || "") : "";
+        if (!regime || !lbl) {
           el.style.display = "none";
           return;
         }
-        const lbl = regime.label;
         let bg = "#fff4e5", fg = "#b45309", border = "#fde68a";
         if (lbl === "Bullish") {
           bg = "var(--tv-green-soft)"; fg = "var(--tv-green)"; border = "#a7f3d0";
@@ -799,7 +799,7 @@
         el.style.borderColor = border;
         const cmpStr = regime.cmp != null ? `Nifty ${Number(regime.cmp).toLocaleString("en-IN")}` : "Nifty 50";
         el.textContent = `${cmpStr} \u2022 ${lbl}`;
-        el.title = `Nifty 50 Regime: ${lbl} | 20 SMA: ${regime.sma20 ?? '—'} | 50 SMA: ${regime.sma50 ?? '—'} | 200 SMA: ${regime.sma200 ?? '—'}`;
+        el.title = `Nifty 50 Regime: ${lbl} | 20 EMA: ${regime.ema20 ?? regime.sma20 ?? '—'} | 50 SMA: ${regime.sma50 ?? '—'}`;
       }
 
       const AVATAR_PALETTE = [

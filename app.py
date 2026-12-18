@@ -122,8 +122,9 @@ CACHE_JSON_FILE = os.path.join(PERSISTENT_DIR, "eod_cache.json")
 
 SYMBOL_MAP = universe_manager.SYMBOL_MAP
 
-DAILY_CACHE_MAX_BARS = 320   # ~15.5 months daily (bounds RAM for Render 512MB while covering 200B bases + context)
-WEEKLY_CACHE_MAX_BARS = 260  # ~5 years weekly
+_IS_RENDER = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
+DAILY_CACHE_MAX_BARS = 280   # ~13.5 months daily (bounds RAM for Render 512MB while covering 200B bases + 80B context)
+WEEKLY_CACHE_MAX_BARS = 160  # ~3.1 years weekly (covers 100B weekly structures + prior context cleanly)
 BENCHMARK_SYMBOL = "^NSEI"
 _PERM_RETRY_COOLDOWN = 21600.0  # 6 hours backoff only for true HTTP 404 / delisted tickers
 _TRANSIENT_RETRY_COOLDOWN = 180.0  # 3 minutes retry for Yahoo 429 rate-limits / network glitches
@@ -263,22 +264,38 @@ def _do_save_disk_cache():
     try:
         ist_now = get_current_ist_time()
         with _cache_lock:
-            daily_snap = dict(_daily_cache)
-            weekly_snap = dict(_weekly_cache)
-        sym_count = len(daily_snap)
-        data = {
-            "schema_v": 3,
-            "date": ist_now.date().isoformat(),
-            "saved_at_epoch": time.time(),
-            "daily": daily_snap,
-            "weekly": weekly_snap,
-        }
+            daily_items = list(_daily_cache.items())
+            weekly_items = list(_weekly_cache.items())
+        sym_count = len(daily_items)
 
         target_path = CACHE_GZ_FILE if os.path.isdir(PERSISTENT_DIR) else FALLBACK_GZ_FILE
         tmp_path = target_path + ".tmp"
         try:
+            # Stream symbol-by-symbol into gzip so serialization never duplicates cache dicts in RAM
             with gzip.open(tmp_path, "wt", compresslevel=1, encoding="utf-8") as f:
-                json.dump(data, f, separators=(",", ":"))
+                f.write('{"schema_v":3,"date":')
+                f.write(json.dumps(ist_now.date().isoformat()))
+                f.write(f',"saved_at_epoch":{time.time():.3f},"daily":{{')
+                first = True
+                for k, v in daily_items:
+                    if not first:
+                        f.write(",")
+                    f.write(json.dumps(k))
+                    f.write(":")
+                    f.write(json.dumps(v, separators=(",", ":")))
+                    first = False
+                daily_items.clear()
+                f.write('},"weekly":{')
+                first = True
+                for k, v in weekly_items:
+                    if not first:
+                        f.write(",")
+                    f.write(json.dumps(k))
+                    f.write(":")
+                    f.write(json.dumps(v, separators=(",", ":")))
+                    first = False
+                weekly_items.clear()
+                f.write("}}")
             if os.path.exists(target_path):
                 os.replace(tmp_path, target_path)
             else:
@@ -290,7 +307,6 @@ def _do_save_disk_cache():
                     os.remove(tmp_path)
                 except Exception:
                     pass
-            del data, daily_snap, weekly_snap
             gc.collect()
     except Exception as e:
         print(f"Warning: Could not save disk cache: {e}")
@@ -320,8 +336,12 @@ def _fetch_yahoo_chart_bars(ticker_sym: str, range_str: str) -> Tuple[Optional[l
         url = f"https://{host}/v8/finance/chart/{ticker_sym}?range={range_str}&interval=1d"
         try:
             resp = sess.get(url, timeout=6)
-            if resp.status_code == 200:
-                data = resp.json()
+            try:
+                status_code = resp.status_code
+                data = resp.json() if status_code == 200 else None
+            finally:
+                resp.close()
+            if status_code == 200 and data is not None:
                 res_list = data.get("chart", {}).get("result")
                 if not res_list:
                     saw_perm_not_found = True
@@ -356,14 +376,14 @@ def _fetch_yahoo_chart_bars(ticker_sym: str, range_str: str) -> Tuple[Optional[l
                         seen_dates[d_str] = len(daily)
                         daily.append(bar)
                 return daily, None
-            elif resp.status_code == 404:
+            elif status_code == 404:
                 return None, "perm"
-            elif resp.status_code == 429:
+            elif status_code == 429:
                 if attempt == 0:
                     time.sleep(0.65 + random.uniform(0.15, 0.45))
                     continue
                 return None, "transient"
-            elif resp.status_code in (500, 502, 503, 504):
+            elif status_code in (500, 502, 503, 504):
                 if attempt == 0:
                     time.sleep(0.35 + random.uniform(0.1, 0.3))
                     continue
@@ -431,9 +451,9 @@ def _fetch_stock_candles_yf_status(
                 )
                 if merged is not None:
                     return merged[0], merged[1], None
-                # Merge returned None (split/adjustment divergence) -> fall through to full 5y history
+                # Merge returned None (split/adjustment divergence) -> fall through to full history
         u_daily, _ = upstox_client.fetch_historical_daily(
-            sym_upper, days=1860, symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
+            sym_upper, days=1120, symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
         )
         if u_daily and len(u_daily) >= 45:
             u_weekly = resample_to_weekly(u_daily)[-WEEKLY_CACHE_MAX_BARS:]
@@ -483,7 +503,7 @@ def _fetch_stock_candles_yf_status(
         elif delta_err == "transient":
             return None, None, "transient"
 
-    daily, err_kind = _fetch_yahoo_chart_bars(ticker_sym, "5y")
+    daily, err_kind = _fetch_yahoo_chart_bars(ticker_sym, "3y")
     if err_kind is not None:
         return None, None, err_kind
     if daily and len(daily) >= 45:
@@ -620,7 +640,8 @@ def _fetch_symbols_batch_stats(
         d, w, err_kind = _fetch_stock_candles_yf_status(s, existing_daily=ex_d, existing_weekly=ex_w)
         return s, d, w, err_kind
 
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+    eff_workers = max(1, min(max_workers, 3 if _IS_RENDER else 6))
+    with ThreadPoolExecutor(max_workers=eff_workers) as executor:
         for fut in as_completed({executor.submit(_fetch_one, s): s for s in fallback_syms}):
             try:
                 s, d_candles, w_candles, err_kind = fut.result()
@@ -779,7 +800,8 @@ def ensure_universe_cached(
                             head_sym = base_queue[base_idx]
                         with _cache_lock:
                             head_is_warm = bool(head_sym and head_sym in _daily_cache)
-                        chunk_limit = upstox_client.MAX_BATCH_INSTRUMENTS if (upstox_client.is_enabled() and head_is_warm) else 32
+                        cold_chunk_lim = 12 if _IS_RENDER else 20
+                        chunk_limit = upstox_client.MAX_BATCH_INSTRUMENTS if (upstox_client.is_enabled() and head_is_warm) else cold_chunk_lim
 
                         with _priority_fetch_lock:
                             while _priority_fetch_queue and len(chunk) < chunk_limit:
@@ -816,9 +838,12 @@ def ensure_universe_cached(
                             except Exception:
                                 pass
 
-                        if unsaved_new >= 160:
-                            save_disk_cache()
+                        if unsaved_new >= 240:
+                            # Synchronous streaming save avoids overlapping download & gzip heap spikes
+                            _do_save_disk_cache()
                             unsaved_new = 0
+                        elif not head_is_warm:
+                            gc.collect()
 
                         if transient_hits > 0:
                             time.sleep(0.25)
@@ -826,7 +851,7 @@ def ensure_universe_cached(
                     if total_new > 0:
                         if not preserve_scans or on_complete is None:
                             clear_scan_caches()
-                        save_disk_cache()
+                        _do_save_disk_cache()
                     gc.collect()
             finally:
                 with _bg_fetch_lock:
@@ -844,7 +869,7 @@ def ensure_universe_cached(
         t0 = time.time()
         new_count = _fetch_symbols_batch(symbols_to_fetch, max_workers=max_workers, full_reload=full_reload)
         t1 = time.time()
-        print(f"Parallel fetch ({'5y full' if full_reload else '5d delta'}): {new_count}/{len(symbols_to_fetch)} cached in {t1 - t0:.2f}s")
+        print(f"Parallel fetch ({'3y full' if full_reload else '5d delta'}): {new_count}/{len(symbols_to_fetch)} cached in {t1 - t0:.2f}s")
         if new_count > 0:
             clear_scan_caches()
             save_disk_cache()
@@ -854,8 +879,6 @@ def ensure_universe_cached(
 def background_cache_warmup():
     print("Background candle warmup starting...")
     _sync_universe_globals()
-    # Non-blocking background enrichment for UI display MCap column (never blocks scanners)
-    universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
 
     with _cache_lock:
         cached_count = len(_daily_cache)
@@ -866,17 +889,25 @@ def background_cache_warmup():
         _ensure_tf_scans_computed("nifty500", "weekly")
 
     tracked = universe_manager.get_all_tracked_symbols()
+    warm_workers = 4 if _IS_RENDER else 8
+    cold_workers = 3 if _IS_RENDER else 5
+
     if _is_candle_cache_warm():
+        universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
         print(f"All curated universes ready ({len(_daily_cache)} symbols in memory).")
         warm_all_scanners()
-        ensure_universe_cached(tracked, force_refresh=False, max_workers=10, on_complete=warm_all_scanners)
+        ensure_universe_cached(tracked, force_refresh=False, max_workers=warm_workers, on_complete=warm_all_scanners)
         return
+
+    def _on_cold_warmup_complete():
+        warm_all_scanners()
+        universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
 
     ensure_universe_cached(
         tracked,
         force_refresh=False,
-        max_workers=10,
-        on_complete=warm_all_scanners,
+        max_workers=cold_workers,
+        on_complete=_on_cold_warmup_complete,
     )
 
 
@@ -889,7 +920,7 @@ def _background_scan_loop():
             ensure_universe_cached(
                 universe_manager.get_all_tracked_symbols(),
                 force_refresh=False,
-                max_workers=10,
+                max_workers=4 if _IS_RENDER else 8,
                 on_complete=warm_all_scanners,
             )
         except Exception:

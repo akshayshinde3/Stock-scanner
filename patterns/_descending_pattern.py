@@ -129,6 +129,14 @@ def _validate_descending_touches(
     if r_end <= s_start or s_end <= r_start:
         return False, "Swing highs and lows do not overlap into a single structure."
 
+    span_bars = max(1, check_end - min(r_start, s_start))
+    max_start_lag = max(6, int(span_bars * 0.28))
+    if abs(r_start - s_start) > max_start_lag:
+        return False, "Upper and lower boundaries start too far apart for a cohesive structure."
+    min_wall_span = max(6, int(span_bars * 0.40))
+    if (r_end - r_start) < min_wall_span or (s_end - s_start) < min_wall_span:
+        return False, "Trendline touches cover too little of pattern width."
+
     has_mid_s = any(r_start < sx < r_end for sx, _ in s_touches)
     has_mid_r = any(s_start < rx < s_end for rx, _ in r_touches)
     if not (has_mid_s or has_mid_r):
@@ -580,10 +588,18 @@ def detect_descending_pattern(
                     window_lows[m] <= (line_value(res_slope, res_intercept, m) + tolerance)
                     for m in range(prior_idx + 1, pat_len)
                 )
-                held_res = all(
-                    window_closes[m] >= (line_value(res_slope, res_intercept, m) * 0.995)
-                    for m in range(prior_idx + 1, pat_len)
-                )
+                held_res = True
+                for m in range(prior_idx + 1, pat_len):
+                    u_m = line_value(res_slope, res_intercept, m)
+                    l_m = line_value(sup_slope, sup_intercept, m)
+                    max_retest_dip = max(tolerance * 1.5, u_m * 0.015)
+                    if (
+                        window_closes[m] < (u_m * 0.995)
+                        or window_lows[m] < (u_m - max_retest_dip)
+                        or window_lows[m] < (u_m - 0.50 * max(0.0, u_m - l_m))
+                    ):
+                        held_res = False
+                        break
                 cur_rng = max(1e-9, cur_high - cur_low)
                 cur_lwick = min(cur_open, cur_close) - cur_low
                 bullish_hold = (cur_close >= cur_open) or ((cur_lwick / cur_rng) >= 0.35)
@@ -666,10 +682,12 @@ def detect_descending_pattern(
         conf_score = 72
         if len(res_touches) >= 3:
             conf_score += 8
+            if res_r2 >= 0.70:
+                conf_score += 3
         if len(sup_touches) >= 3:
             conf_score += 8
-        if ((res_r2 + sup_r2) / 2.0) >= 0.70:
-            conf_score += 6
+            if sup_r2 >= 0.70:
+                conf_score += 3
         if is_wedge and (width_now / base_height) <= 0.50:
             conf_score += 3
         if (not is_wedge) and (0.78 <= (width_now / base_height) <= 1.10):

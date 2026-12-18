@@ -566,10 +566,18 @@ def detect_symmetrical_triangle(
                         window_lows[m] <= (line_value(res_slope, res_intercept, m) + tolerance)
                         for m in range(prior_idx + 1, pat_len)
                     )
-                    held_res = all(
-                        window_closes[m] >= (line_value(res_slope, res_intercept, m) * 0.995)
-                        for m in range(prior_idx + 1, pat_len)
-                    )
+                    held_res = True
+                    for m in range(prior_idx + 1, pat_len):
+                        u_m = line_value(res_slope, res_intercept, m)
+                        l_m = line_value(sup_slope, sup_intercept, m)
+                        max_retest_dip = max(tolerance * 1.5, u_m * 0.015)
+                        if (
+                            window_closes[m] < (u_m * 0.995)
+                            or window_lows[m] < (u_m - max_retest_dip)
+                            or window_lows[m] < (u_m - 0.50 * max(0.0, u_m - l_m))
+                        ):
+                            held_res = False
+                            break
                     if touched_res and held_res and cur_close >= (upper_now * 0.998) and cur_close <= (p_upper * (1.0 + SYM_MAX_CHASE_PCT)):
                         cur_rng = max(1e-9, cur_high - cur_low)
                         cur_lower_wick = min(cur_open, cur_close) - cur_low
