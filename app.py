@@ -98,8 +98,6 @@ _NIFTY500_SET = universe_manager._NIFTY500_RAW_SET
 UNIVERSE_NIFTY50 = universe_manager.UNIVERSE_NIFTY50
 UNIVERSE_NIFTY100 = universe_manager.UNIVERSE_NIFTY100
 UNIVERSE_MIDCAP = universe_manager.get_universe("midcap")
-UNIVERSE_SMALLCAP = universe_manager.get_universe("smallcap")
-UNIVERSE_MIDSMALL400 = universe_manager.get_universe("midsmall400")
 ALL_TRACKED_SYMBOLS: List[str] = universe_manager.get_all_tracked_symbols()
 
 
@@ -280,13 +278,11 @@ def _record_cache_success(
         _failed_at.pop(sym, None)
         _transient_failed_at.pop(sym, None)
     if sym == BENCHMARK_SYMBOL:
-        touched_sections.update(("nifty500", "midcap", "smallcap", "midsmall400"))
+        touched_sections.update(("nifty500", "midcap"))
     else:
         sec = universe_manager.get_symbol_section(sym)
-        if sec in ("nifty500", "midcap", "smallcap", "midsmall400"):
+        if sec in ("nifty500", "midcap"):
             touched_sections.add(sec)
-        if sec in ("midcap", "smallcap"):
-            touched_sections.add("midsmall400")
 
 
 def _has_usable_warm_hist(ex_d: Optional[list], ex_w: Optional[list]) -> bool:
@@ -644,15 +640,13 @@ def _fetch_symbols_batch(
 
 def _sync_universe_globals() -> None:
     """Refreshes module-level universe exports."""
-    global UNIVERSE_MIDCAP, UNIVERSE_SMALLCAP, UNIVERSE_MIDSMALL400, ALL_TRACKED_SYMBOLS
+    global UNIVERSE_MIDCAP, ALL_TRACKED_SYMBOLS
     UNIVERSE_MIDCAP = universe_manager.get_universe("midcap")
-    UNIVERSE_SMALLCAP = universe_manager.get_universe("smallcap")
-    UNIVERSE_MIDSMALL400 = universe_manager.get_universe("midsmall400")
     ALL_TRACKED_SYMBOLS = universe_manager.get_all_tracked_symbols()
 
 
 def _on_metadata_ready() -> None:
-    clear_scan_caches_for_sections(("nifty500", "midcap", "smallcap", "midsmall400"))
+    clear_scan_caches_for_sections(("nifty500", "midcap"))
 
 
 def _is_candle_cache_warm() -> bool:
@@ -1079,8 +1073,6 @@ def _build_cache_status_dict(index_param: str) -> dict:
         "universe_counts": {
             "nifty500": meta_summary.get("nifty500_count", len(UNIVERSE_NIFTY500)),
             "midcap": meta_summary.get("midcap_count", 0),
-            "smallcap": meta_summary.get("smallcap_count", 0),
-            "midsmall400": meta_summary.get("midsmall400_count", 0),
         },
     }
 
@@ -1405,7 +1397,7 @@ def run_scan_44ma(
             if cached is not None:
                 return cached
 
-        if norm_idx in ("midcap", "smallcap", "midsmall400"):
+        if norm_idx == "midcap":
             _sync_universe_globals()
 
         universe = get_universe(norm_idx)
@@ -1532,7 +1524,7 @@ def run_scan_44ma(
             }
         }
 
-        if universe or norm_idx not in ("midcap", "smallcap", "midsmall400"):
+        if universe or norm_idx != "midcap":
             with _scan_cache_lock:
                 _SCAN_44MA_CACHE[cache_key] = payload
                 _LAST_SCAN_TIME[f"44ma_{cache_key}"] = time.time()
@@ -1589,7 +1581,7 @@ def _ensure_tf_scans_computed(
             if cached_tuple is not None:
                 return cached_tuple
 
-        if norm_idx in ("midcap", "smallcap", "midsmall400"):
+        if norm_idx == "midcap":
             _sync_universe_globals()
 
         universe = get_universe(norm_idx)
@@ -1774,7 +1766,7 @@ def _ensure_tf_scans_computed(
             "counts": {"total": len(flag_all), "confirmed": len(flag_conf), "pre_breakout": len(flag_form)},
         }
 
-        if universe or norm_idx not in ("midcap", "smallcap", "midsmall400"):
+        if universe or norm_idx != "midcap":
             with _scan_cache_lock:
                 _SCAN_FUNNEL_CACHE[cache_key] = funnel_info
                 _SCAN_TRIANGLES_CACHE[cache_key] = tri_payload
@@ -1872,11 +1864,11 @@ def run_scan_pole_and_flag(
 def warm_all_scanners(bypass_scan_cache: bool = False):
     """
     Pre-computes Daily pattern scans, 44 MA, and Weekly pattern scans across
-    Nifty 500, Midcap 150, Smallcap 250, and MidSmallcap 400.
+    Nifty 500 and Midcap 150.
     When bypass_scan_cache=True, overwrites existing caches in place so users never see an empty state.
     """
     try:
-        curated_secs = ("nifty500", "midcap", "smallcap", "midsmall400")
+        curated_secs = ("nifty500", "midcap")
         for sec in curated_secs:
             if sec != "nifty500" and not get_universe(sec):
                 continue

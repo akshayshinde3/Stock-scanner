@@ -1,15 +1,13 @@
 """
 universe_manager.py — Fast Curated Index, Deduplication & Display Metadata Manager
 ===================================================================================
-Manages the four scanner universes strictly from the curated local NSE index files:
-  1. Nifty 500        (nifty500.txt — Priority 1, preserved completely untouched)
+Manages the active scanner universes strictly from the curated local NSE index files:
+  1. Nifty 500        (nifty500.txt — Priority 1, preserved completely untouched; plus nifty50/nifty100 aliases)
   2. Midcap 150       (niftymidcap.txt — Priority 2, excludes Nifty 500)
-  3. Smallcap 250     (niftysmallcap.txt — Priority 3, excludes Nifty 500 & Midcap 150)
-  4. MidSmallcap 400  (niftymidsmall400.txt — Non-Nifty 500 union of Midcap 150 + Smallcap 250)
 
 Notes:
   - Uses ONLY local constituent lists (zero 2,200-stock NSE EQUITY_L.csv download).
-  - Applies NO extra Market Cap or minimum share-volume rejection filters in Midcap/Smallcap/400;
+  - Applies NO extra Market Cap or minimum share-volume rejection filters in Midcap 150;
     all existing scanner liquidity & strategy rules run unchanged.
   - Background Yahoo Finance v7 quote lookup is disabled/commented out (Upstox-only mode;
     no universe_meta_cache.json.gz disk cache reads/writes).
@@ -586,23 +584,13 @@ def canonical_symbol(symbol: str) -> str:
 
 
 def normalize_index_param(index_param: str) -> str:
-    """Normalizes UI/API universe names to 'nifty500', 'midcap', 'smallcap', or 'midsmall400'."""
+    """Normalizes UI/API universe names to 'nifty500', 'midcap', 'nifty100', or 'nifty50'."""
     val = (index_param or "nifty500").strip().lower()
     if val in (
         "midcap", "all_midcap", "all-midcap", "all mid-cap", "all mid-cap stocks",
         "midcap150", "midcap 150", "midcap_150", "nifty midcap 150",
     ):
         return "midcap"
-    if val in (
-        "smallcap", "all_smallcap", "all-smallcap", "all small-cap", "all small-cap stocks",
-        "smallcap250", "smallcap 250", "smallcap_250", "nifty smallcap 250",
-    ):
-        return "smallcap"
-    if val in (
-        "midsmall400", "midsmallcap400", "mid_small_400", "midsmall 400", "mid-small 400",
-        "nifty midsmallcap 400", "microcap400", "microcap", "microcap 400",
-    ):
-        return "midsmall400"
     if val in ("nifty50", "nifty100", "nifty500"):
         return val
     return "nifty500"
@@ -626,12 +614,8 @@ if len(UNIVERSE_NIFTY100) < 100:
         if len(UNIVERSE_NIFTY100) >= 100:
             break
 
-# Exact user-specified Midcap 150, Smallcap 250, and MidSmallcap 400 lists
+# Exact user-specified Midcap 150 list
 _MIDCAP_150_SYMBOLS: List[str] = load_symbol_file("niftymidcap.txt")
-_SMALLCAP_250_SYMBOLS: List[str] = load_symbol_file("niftysmallcap.txt")
-_MIDSMALL_400_SYMBOLS: List[str] = load_symbol_file("niftymidsmall400.txt") or (
-    _MIDCAP_150_SYMBOLS + _SMALLCAP_250_SYMBOLS
-)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # Shared In-Memory Metadata, Deduplicated Sections & Optional Display Cache
@@ -650,18 +634,14 @@ _symbol_meta: Dict[str, Dict[str, Any]] = {}
 
 # Deduplicated section lists
 _classified_midcap: List[str] = []
-_classified_smallcap: List[str] = []
-_classified_midsmall400: List[str] = []
 _midcap_canon_set: Set[str] = set()
-_smallcap_canon_set: Set[str] = set()
-_midsmall400_canon_set: Set[str] = set()
 _all_tracked_symbols: List[str] = []
 
 
 def _seed_initial_symbols() -> None:
     """Seeds symbol metadata with local constituent files so everything is ready on boot."""
     with _meta_lock:
-        for sym in UNIVERSE_NIFTY500 + _MIDCAP_150_SYMBOLS + _SMALLCAP_250_SYMBOLS + _MIDSMALL_400_SYMBOLS:
+        for sym in UNIVERSE_NIFTY500 + _MIDCAP_150_SYMBOLS:
             canon = canonical_symbol(sym)
             if canon not in _symbol_meta:
                 _symbol_meta[canon] = {
@@ -680,13 +660,10 @@ def rebuild_classifications() -> None:
     Partitions the curated NSE lists strictly by priority & canonical deduplication:
       - Priority 1: Nifty 500        (nifty500.txt — completely untouched)
       - Priority 2: Midcap 150       (niftymidcap.txt minus Nifty 500)
-      - Priority 3: Smallcap 250     (niftysmallcap.txt minus Nifty 500 & Midcap 150)
-      - Section 4:  MidSmallcap 400  (niftymidsmall400.txt minus Nifty 500)
 
-    No Market Cap or Avg Volume rejection filters are applied to Midcap/Smallcap/400.
+    No Market Cap or Avg Volume rejection filters are applied to Midcap 150.
     """
-    global _classified_midcap, _classified_smallcap, _classified_midsmall400
-    global _midcap_canon_set, _smallcap_canon_set, _midsmall400_canon_set, _all_tracked_symbols
+    global _classified_midcap, _midcap_canon_set, _all_tracked_symbols
 
     with _meta_lock:
         # Priority 1: Nifty 500 owns all of its tickers and canonical aliases
@@ -703,38 +680,13 @@ def rebuild_classifications() -> None:
             midcap_set.add(canon)
             midcap_list.append(sym)
 
-        # Priority 3: Smallcap 250 (excluding Nifty 500 and Midcap 150)
-        smallcap_list: List[str] = []
-        smallcap_set: Set[str] = set()
-        for sym in _SMALLCAP_250_SYMBOLS:
-            canon = canonical_symbol(sym)
-            if not canon or sym in _NIFTY500_RAW_SET or canon in assigned_canon:
-                continue
-            assigned_canon.add(canon)
-            smallcap_set.add(canon)
-            smallcap_list.append(sym)
-
-        # Section 4: MidSmallcap 400 (all non-Nifty-500 symbols from the curated 400 list)
-        midsmall400_list: List[str] = []
-        midsmall400_set: Set[str] = set()
-        for sym in _MIDSMALL_400_SYMBOLS:
-            canon = canonical_symbol(sym)
-            if not canon or sym in _NIFTY500_RAW_SET or canon in _NIFTY500_CANON_SET or canon in midsmall400_set:
-                continue
-            midsmall400_set.add(canon)
-            midsmall400_list.append(sym)
-
         _classified_midcap = midcap_list
-        _classified_smallcap = smallcap_list
-        _classified_midsmall400 = midsmall400_list
         _midcap_canon_set = midcap_set
-        _smallcap_canon_set = smallcap_set
-        _midsmall400_canon_set = midsmall400_set
 
-        # Combined tracked universe for candle caching (only ~575-590 total unique tickers!)
+        # Combined tracked universe for candle caching (Nifty 500 + Midcap 150)
         tracked: List[str] = []
         seen_tracked: Set[str] = set()
-        for sym in UNIVERSE_NIFTY500 + midcap_list + smallcap_list + midsmall400_list:
+        for sym in UNIVERSE_NIFTY500 + midcap_list:
             if sym not in seen_tracked:
                 seen_tracked.add(sym)
                 tracked.append(sym)
@@ -972,21 +924,17 @@ def get_universe(index_param: str) -> List[str]:
             return list(UNIVERSE_NIFTY100)
         if norm == "midcap":
             return list(_classified_midcap)
-        if norm == "smallcap":
-            return list(_classified_smallcap)
-        if norm == "midsmall400":
-            return list(_classified_midsmall400)
         return list(UNIVERSE_NIFTY500)
 
 
 def get_all_tracked_symbols() -> List[str]:
-    """Returns deduplicated union of Nifty 500 + curated Midcap 150 / Smallcap 250 / MidSmallcap 400."""
+    """Returns deduplicated union of Nifty 500 + curated Midcap 150."""
     with _meta_lock:
         return list(_all_tracked_symbols)
 
 
 def get_symbol_section(symbol: str) -> str:
-    """Returns canonical priority section ('nifty500', 'midcap', 'smallcap', 'midsmall400', or 'other')."""
+    """Returns canonical priority section ('nifty500', 'midcap', or 'other')."""
     sym_u = (symbol or "").strip().upper()
     canon = canonical_symbol(sym_u)
     if sym_u in _NIFTY500_RAW_SET or canon in _NIFTY500_CANON_SET:
@@ -994,10 +942,6 @@ def get_symbol_section(symbol: str) -> str:
     with _meta_lock:
         if canon in _midcap_canon_set:
             return "midcap"
-        if canon in _smallcap_canon_set:
-            return "smallcap"
-        if canon in _midsmall400_canon_set:
-            return "midsmall400"
     return "other"
 
 
@@ -1005,7 +949,7 @@ def get_download_priority_key(symbol: str) -> Tuple[int, float]:
     """
     Orders cold startup backfill so the landing Nifty 500 section completes its >=90%
     threshold in a single Upstox 1-minute burst (Nifty 50 -> Nifty 100 -> Nifty 500),
-    followed by Midcap / Smallcap / MidSmall400 (which also preempt immediately on tab switch).
+    followed by Midcap 150 (which also preempts immediately on tab switch).
     """
     sym_u = (symbol or "").strip().upper()
     if sym_u in UNIVERSE_NIFTY50:
@@ -1017,9 +961,7 @@ def get_download_priority_key(symbol: str) -> Tuple[int, float]:
         return (2, 0.0)
     if sec == "midcap":
         return (3, 0.0)
-    if sec in ("smallcap", "midsmall400"):
-        return (4, 0.0)
-    return (5, 0.0)
+    return (4, 0.0)
 
 
 def get_company_name(symbol: str) -> str:
@@ -1066,8 +1008,6 @@ def passes_section_eligibility(
     Enforces strict section priority & canonical NSE-symbol deduplication across sections:
       - Nifty 500 ('nifty500', 'nifty100', 'nifty50'): completely preserved untouched.
       - Midcap 150 ('midcap'): excludes Nifty 500 & canonical aliases.
-      - Smallcap 250 ('smallcap'): excludes Nifty 500 & Midcap 150 & canonical aliases.
-      - MidSmallcap 400 ('midsmall400'): non-Nifty-500 subset of curated 400 list, canonically deduplicated.
 
     Does NOT reject stocks based on Market Capitalization or extra share-volume cutoffs.
     """
@@ -1075,24 +1015,19 @@ def passes_section_eligibility(
     sym_upper = (symbol or "").strip().upper()
     canon = canonical_symbol(sym_upper)
 
-    if norm not in ("midcap", "smallcap", "midsmall400"):
+    if norm != "midcap":
         if seen_canon is not None:
             if canon in seen_canon:
                 return False, "Duplicate symbol."
             seen_canon.add(canon)
         return True, None
 
-    # 1. Strict Priority 1 Guard: Nifty 500 stocks NEVER appear in Midcap/Smallcap/400
+    # Strict Priority 1 Guard: Nifty 500 stocks NEVER appear in Midcap 150
     if sym_upper in _NIFTY500_RAW_SET or canon in _NIFTY500_CANON_SET:
         return False, "Excluded: belongs to Nifty 500 (Priority 1)."
 
     with _meta_lock:
-        if norm == "smallcap" and canon in _midcap_canon_set:
-            return False, "Excluded: belongs to Midcap 150 (Priority 2)."
-        allowed_set = (
-            _midcap_canon_set if norm == "midcap"
-            else (_smallcap_canon_set if norm == "smallcap" else _midsmall400_canon_set)
-        )
+        allowed_set = _midcap_canon_set
 
     if canon not in allowed_set:
         return False, f"Excluded: symbol not in curated {norm} universe."
@@ -1112,8 +1047,6 @@ def get_metadata_summary() -> Dict[str, Any]:
         return {
             "nifty500_count": len(UNIVERSE_NIFTY500),
             "midcap_count": len(_classified_midcap),
-            "smallcap_count": len(_classified_smallcap),
-            "midsmall400_count": len(_classified_midsmall400),
             "total_tracked_symbols": len(_all_tracked_symbols),
             "total_nse_symbols": total_known,
             "mcap_known_count": mcap_known,

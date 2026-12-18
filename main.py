@@ -99,9 +99,7 @@ def load_symbol_file(filename):
 UNIVERSE_500 = universe_manager.UNIVERSE_NIFTY500
 UNIVERSE_100 = universe_manager.UNIVERSE_NIFTY100
 UNIVERSE_50  = universe_manager.UNIVERSE_NIFTY50
-UNIVERSE_MIDCAP      = universe_manager.get_universe("midcap")
-UNIVERSE_SMALLCAP    = universe_manager.get_universe("smallcap")
-UNIVERSE_MIDSMALL400 = universe_manager.get_universe("midsmall400")
+UNIVERSE_MIDCAP = universe_manager.get_universe("midcap")
 
 
 def get_universe(index_param: str):
@@ -344,7 +342,7 @@ async def scan_44ma(
         d_c, w_c = fetch_candles(sym, fetch_if_missing=False)
         if not d_c:
             continue
-        if norm_idx in ("midcap", "smallcap", "midsmall400"):
+        if norm_idx == "midcap":
             elig_ok, _ = universe_manager.passes_section_eligibility(sym, norm_idx, d_c, seen_canon=seen_canon)
             if not elig_ok:
                 continue
@@ -458,7 +456,7 @@ async def scan_triangles(index: str = "nifty500", timeframe: str = "daily", refr
         d_c, w_c = fetch_candles(sym, fetch_if_missing=False)
         if not d_c:
             continue
-        if norm_idx in ("midcap", "smallcap", "midsmall400"):
+        if norm_idx == "midcap":
             elig_ok, _ = universe_manager.passes_section_eligibility(sym, norm_idx, d_c, seen_canon=seen_canon)
             if not elig_ok:
                 continue
@@ -548,7 +546,7 @@ async def scan_pole_and_flag(index: str = "nifty500", timeframe: str = "daily", 
         d_c, w_c = fetch_candles(sym, fetch_if_missing=False)
         if not d_c:
             continue
-        if norm_idx in ("midcap", "smallcap", "midsmall400"):
+        if norm_idx == "midcap":
             elig_ok, _ = universe_manager.passes_section_eligibility(sym, norm_idx, d_c, seen_canon=seen_canon)
             if not elig_ok:
                 continue

@@ -1,6 +1,6 @@
 # Swing Stock Screener — Indian Stocks (NSE / Nifty 500)
 
-A stock screener and technical breakout engine for NSE stocks scanning Nifty 500, Nifty 100, Nifty 50, Midcap, and Smallcap universes.
+A stock screener and technical breakout engine for NSE stocks scanning Nifty 500, Nifty 100, Nifty 50, and Midcap 150 universes.
 
 Includes 4 swing trading engines:
 1. **Ascending Triangle Pattern** (Breakout & Retest with uninflated 1:3 R:R)
@@ -22,7 +22,7 @@ Scans for liquid stocks trading within **-1.0% to +3.0%** of an active, **rising
   3. **Near Below (−1–0%)**: `Close < MA44` and `Distance % >= -1.0%`.
 - **Chartink Filter Support (`swing-trade-by-pmpatil`)**: Tags stocks meeting all 5 Chartink rules with **`PMPatil`**.
 - **Timeframe Tabs**: **Both** (Daily + Weekly), **Daily**, **Weekly**.
-- **Interactive Chart & Diagnostics**: Plots 44 MA Close, 44 MA High band, trendlines, and touch pivots, plus rule-by-rule diagnostics (`/api/debug/<symbol>`).
+- **Interactive Chart & Diagnostics**: Plots 44 MA Close, trendlines, and touch pivots, plus rule-by-rule diagnostics (`/api/debug/<symbol>`).
 
 ---
 
