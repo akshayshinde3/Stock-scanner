@@ -12,9 +12,11 @@ Uses Upstox's long-lived (1-year, read-only, zero daily OAuth) Analytics Token:
 
 import io
 import os
+import re
 import gzip
 import json
 import time
+import base64
 import threading
 import datetime as dt
 from urllib.parse import quote
@@ -51,24 +53,234 @@ _stats = {
 
 _hist_rate_lock = threading.Lock()
 _last_hist_req_ts: float = 0.0
-_HIST_MIN_INTERVAL_SEC = 0.14  # ~7 req/s (~420 req/min, safely under Upstox 500/min)
+_HIST_MIN_INTERVAL_SEC = 0.125  # 8 req/s (480 req/min, safely under Upstox 500/min)
 
 _thread_local = threading.local()
 
 
-def get_analytics_token() -> str:
-    """Returns configured Upstox Analytics (or manual access) token, stripped cleanly."""
-    tok = os.environ.get("UPSTOX_ANALYTICS_TOKEN") or os.environ.get("UPSTOX_ACCESS_TOKEN") or ""
+_TOKEN_ENV_KEYS = (
+    "UPSTOX_ANALYTICS_TOKEN",
+    "UPSTOX_ACCESS_TOKEN",
+    "UPSTOX_API_TOKEN",
+    "UPSTOX_TOKEN",
+    "UPSTOX_AUTH_TOKEN",
+)
+_UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.IGNORECASE)
+
+
+def _clean_token_value(raw: str) -> str:
+    """Normalizes pasted tokens: strips whitespace, enclosing quotes, and accidental 'Bearer ' prefix."""
+    tok = (raw or "").strip()
+    while len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
+        tok = tok[1:-1].strip()
+    while tok.lower().startswith("bearer "):
+        tok = tok[7:].strip()
+    while len(tok) >= 2 and ((tok[0] == '"' and tok[-1] == '"') or (tok[0] == "'" and tok[-1] == "'")):
+        tok = tok[1:-1].strip()
     return tok.strip()
 
 
+def _find_configured_token() -> Tuple[str, Optional[str]]:
+    """Returns (cleaned_token, env_var_name) checking canonical & common Upstox token env keys."""
+    for key in _TOKEN_ENV_KEYS:
+        val = _clean_token_value(os.environ.get(key) or "")
+        if val:
+            return val, key
+    # Handle accidental leading/trailing whitespace or lowercase env key names on hosting dashboards
+    wanted = {k: k for k in _TOKEN_ENV_KEYS}
+    for env_k, env_v in os.environ.items():
+        norm_k = str(env_k or "").strip().upper()
+        if norm_k in wanted:
+            val = _clean_token_value(env_v or "")
+            if val:
+                return val, env_k
+    return "", None
+
+
+def get_analytics_token() -> str:
+    """Returns configured Upstox Analytics (or manual access) token, cleaned safely."""
+    tok, _ = _find_configured_token()
+    return tok
+
+
+def _inspect_token_shape(tok: str) -> Dict[str, Any]:
+    """Safely inspects JWT expiry/format locally without exposing secret characters."""
+    if not tok:
+        return {"looks_like_jwt": False, "looks_like_uuid": False, "expired": None, "expires_at_ist": None}
+    looks_like_uuid = bool(_UUID_RE.match(tok))
+    parts = tok.split(".")
+    if len(parts) != 3 or not all(parts):
+        return {
+            "looks_like_jwt": False,
+            "looks_like_uuid": looks_like_uuid,
+            "expired": None,
+            "expires_at_ist": None,
+        }
+    try:
+        b64 = parts[1] + ("=" * ((4 - len(parts[1]) % 4) % 4))
+        payload = json.loads(base64.urlsafe_b64decode(b64.encode("ascii")).decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("JWT payload not object")
+        exp_ts = payload.get("exp")
+        if exp_ts is not None:
+            exp_f = float(exp_ts)
+            exp_ist = (
+                dt.datetime.fromtimestamp(exp_f, tz=dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)
+            ).strftime("%Y-%m-%d %H:%M IST")
+            return {
+                "looks_like_jwt": True,
+                "looks_like_uuid": False,
+                "expired": time.time() >= exp_f,
+                "expires_at_ist": exp_ist,
+            }
+        return {"looks_like_jwt": True, "looks_like_uuid": False, "expired": False, "expires_at_ist": None}
+    except Exception:
+        return {"looks_like_jwt": False, "looks_like_uuid": looks_like_uuid, "expired": None, "expires_at_ist": None}
+
+
 def is_enabled() -> bool:
-    """True when an Upstox token is configured and has not been rejected with 401."""
+    """True when an Upstox token is configured, structurally valid/unexpired, and not rejected with 401."""
     tok = get_analytics_token()
     if not tok:
         return False
+    meta = _inspect_token_shape(tok)
+    if meta["looks_like_uuid"] or meta["expired"] is True:
+        return False
     with _auth_lock:
         return _invalid_token_seen != tok
+
+
+def _extract_upstox_error(resp, default_msg: str) -> str:
+    """Extracts concise Upstox error detail from HTTP JSON body when available."""
+    try:
+        body = resp.json()
+        if isinstance(body, dict):
+            errs = body.get("errors")
+            if isinstance(errs, list) and errs:
+                first = errs[0]
+                if isinstance(first, dict):
+                    msg = first.get("message") or first.get("errorCode")
+                    if msg:
+                        return f"{default_msg}: {msg}"
+            msg = body.get("message") or body.get("error")
+            if msg:
+                return f"{default_msg}: {msg}"
+    except Exception:
+        pass
+    return default_msg
+
+
+def probe_token() -> Tuple[bool, str]:
+    """Performs a single lightweight OHLC check to validate the configured token against Upstox API v3."""
+    global _invalid_token_seen, _token_error_logged
+    tok, env_key = _find_configured_token()
+    if not tok:
+        return False, "Token not found in environment."
+    meta = _inspect_token_shape(tok)
+    if meta["looks_like_uuid"]:
+        return False, f"{env_key or 'UPSTOX_ANALYTICS_TOKEN'} contains an API Key UUID instead of a JWT Access/Analytics Token."
+    if meta["expired"] is True:
+        return False, f"Token in {env_key or 'UPSTOX_ANALYTICS_TOKEN'} expired on {meta['expires_at_ist']}."
+
+    try:
+        resp = _get_session().get(
+            UPSTOX_V3_OHLC_URL,
+            params={"instrument_key": NIFTY50_INDEX_KEY, "interval": "1d"},
+            headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
+            timeout=6,
+        )
+        try:
+            code = resp.status_code
+            err_msg = _extract_upstox_error(resp, f"HTTP {code} on Upstox quote probe") if code != 200 else ""
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                close_fn()
+
+        if code == 200:
+            with _auth_lock:
+                if _invalid_token_seen == tok:
+                    _invalid_token_seen = None
+                _token_error_logged = False
+            with _stats_lock:
+                _stats["last_error"] = None
+            return True, "OK"
+        if code == 401:
+            _mark_token_invalid(tok, err_msg)
+            return False, err_msg
+        return False, err_msg or f"HTTP {code} during Upstox verification."
+    except Exception as exc:
+        return False, f"Network error verifying Upstox token: {exc}"
+
+
+def get_token_diagnostics(reprobe_if_invalid: bool = False) -> Dict[str, Any]:
+    """Returns safe non-secret token diagnostics + actionable fix instructions."""
+    tok, env_key = _find_configured_token()
+    meta = _inspect_token_shape(tok)
+    api_key_set = bool((os.environ.get("UPSTOX_API_KEY") or "").strip())
+
+    if reprobe_if_invalid and tok and not meta["looks_like_uuid"] and meta["expired"] is not True:
+        with _auth_lock:
+            was_invalid = (_invalid_token_seen == tok)
+        if was_invalid:
+            probe_token()
+
+    with _auth_lock:
+        invalid_seen = bool(tok and _invalid_token_seen == tok)
+    with _stats_lock:
+        last_err = _stats.get("last_error")
+
+    enabled = is_enabled()
+    if enabled:
+        msg = f"Upstox token active ({env_key or 'UPSTOX_ANALYTICS_TOKEN'}" + (
+            f", expires {meta['expires_at_ist']})" if meta.get("expires_at_ist") else ")"
+        )
+    elif not tok:
+        if api_key_set:
+            msg = (
+                "Found UPSTOX_API_KEY, but UPSTOX_ANALYTICS_TOKEN is missing on Render. "
+                "Generate the Analytics Token in Upstox Developer Apps -> Analytics tab, set UPSTOX_ANALYTICS_TOKEN in Render Environment, "
+                "and click Save, rebuild, and deploy."
+            )
+        else:
+            msg = (
+                "UPSTOX_ANALYTICS_TOKEN is not present in the running Render container. "
+                "Check the variable name is UPSTOX_ANALYTICS_TOKEN in Render Environment, click 'Save, rebuild, and deploy', "
+                "wait for 'Your service is live', and refresh."
+            )
+    elif meta["looks_like_uuid"]:
+        msg = (
+            f"{env_key or 'UPSTOX_ANALYTICS_TOKEN'} contains a 36-char API Key (UUID) instead of a token. "
+            "Open Upstox Developer Apps -> 'Analytics' tab (or Algo Trading -> 'Generate' Access Token), copy the long 'eyJ...' token, "
+            "update UPSTOX_ANALYTICS_TOKEN on Render, and redeploy."
+        )
+    elif meta["expired"] is True:
+        msg = (
+            f"Upstox token in {env_key or 'UPSTOX_ANALYTICS_TOKEN'} expired at {meta['expires_at_ist']}. "
+            "Daily Algo Trading tokens expire at 03:30 AM IST — generate a 1-year token under Upstox Developer Apps -> 'Analytics' tab "
+            "and update UPSTOX_ANALYTICS_TOKEN on Render."
+        )
+    else:
+        detail = f" ({last_err})" if last_err else ""
+        msg = (
+            f"Upstox rejected {env_key or 'UPSTOX_ANALYTICS_TOKEN'} with HTTP 401{detail}. "
+            "Verify you copied the live 'eyJ...' token from Upstox Apps -> 'Analytics' tab (not API Secret and not Sandbox), "
+            "update UPSTOX_ANALYTICS_TOKEN on Render, and redeploy."
+        )
+
+    return {
+        "enabled": enabled,
+        "configured": bool(tok),
+        "env_var": env_key,
+        "token_length": len(tok),
+        "looks_like_jwt": meta["looks_like_jwt"],
+        "looks_like_uuid": meta["looks_like_uuid"],
+        "expired": meta["expired"],
+        "expires_at_ist": meta["expires_at_ist"],
+        "rejected_401": invalid_seen,
+        "last_error": last_err,
+        "message": msg,
+    }
 
 
 def _mark_token_invalid(tok: str, reason: str = "") -> None:
@@ -475,13 +687,14 @@ def fetch_batch_ohlc(
             try:
                 status_code = resp.status_code
                 payload = resp.json() if status_code == 200 else None
+                err_401 = _extract_upstox_error(resp, "HTTP 401 on OHLC quote") if status_code == 401 else None
             finally:
                 close_fn = getattr(resp, "close", None)
                 if callable(close_fn):
                     close_fn()
 
             if status_code == 401:
-                _mark_token_invalid(tok, "HTTP 401 on OHLC quote")
+                _mark_token_invalid(tok, err_401 or "HTTP 401 on OHLC quote")
                 break
             if status_code == 429:
                 _inc_stat("rate_limit_429", 1, last_error="HTTP 429 on OHLC quote")
@@ -577,13 +790,14 @@ def fetch_historical_daily(
         try:
             status_code = resp.status_code
             payload = resp.json() if status_code == 200 else None
+            err_401 = _extract_upstox_error(resp, "HTTP 401 on historical-candle") if status_code == 401 else None
         finally:
             close_fn = getattr(resp, "close", None)
             if callable(close_fn):
                 close_fn()
 
         if status_code == 401:
-            _mark_token_invalid(tok, "HTTP 401 on historical-candle")
+            _mark_token_invalid(tok, err_401 or "HTTP 401 on historical-candle")
             return None, "transient"
         if status_code == 429:
             _inc_stat("rate_limit_429", 1, last_error="HTTP 429 on historical-candle")

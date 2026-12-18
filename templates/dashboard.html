@@ -1080,9 +1080,10 @@
           upBtn.classList.toggle("active", upActive);
           upBtn.setAttribute("aria-selected", upActive ? "true" : "false");
           upBtn.classList.toggle("opacity-50", !upstoxAvailable);
+          const diagMsg = (res.upstox_diag && res.upstox_diag.message) ? res.upstox_diag.message : "";
           upBtn.title = upstoxAvailable
             ? "Fetch quotes & candles via Upstox API v3 and scan stocks"
-            : "Upstox token not configured on server (UPSTOX_ANALYTICS_TOKEN missing or invalid)";
+            : (diagMsg || "Upstox token not configured or invalid on server (click to inspect)");
         }
         if (yfBtn) {
           yfBtn.classList.toggle("active", yfActive);
@@ -1094,10 +1095,6 @@
         const norm = String(target || "").trim().toLowerCase();
         if (norm !== "upstox" && norm !== "yfinance") return;
         if (isSwitchingFeed) return;
-        if (norm === "upstox" && !upstoxAvailable) {
-          alert("Upstox API token is not configured or invalid on the server. Set UPSTOX_ANALYTICS_TOKEN in Render Environment to use Upstox.");
-          return;
-        }
 
         const prevSource = activeDataSource;
         const idxKey = currentIndex;

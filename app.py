@@ -200,7 +200,9 @@ def set_active_data_source(target: Optional[str], reset_caches: bool = True) -> 
     if not norm:
         return False, "Unsupported data source (expected 'upstox' or 'yfinance')."
     if norm == "upstox" and not upstox_client.is_enabled():
-        return False, "UPSTOX_ANALYTICS_TOKEN is not configured or invalid on the server."
+        diag = upstox_client.get_token_diagnostics(reprobe_if_invalid=True)
+        if not diag.get("enabled"):
+            return False, diag.get("message") or "UPSTOX_ANALYTICS_TOKEN is not configured or invalid on the server."
     with _data_source_lock:
         changed = (_active_data_source != norm)
         _active_data_source = norm
@@ -990,6 +992,7 @@ def ensure_universe_cached(
 
 def background_cache_warmup():
     print("Background candle warmup starting...")
+    print(f"Feed status: {upstox_client.get_token_diagnostics().get('message')}")
     _sync_universe_globals()
 
     with _cache_lock:
@@ -1162,6 +1165,7 @@ def _build_cache_status_dict(index_param: str) -> dict:
         "upstox_available": upstox_client.is_enabled(),
         "upstox_enabled": use_upstox_feed(),
         "active_source": get_active_data_source(),
+        "upstox_diag": upstox_client.get_token_diagnostics(reprobe_if_invalid=False),
         "data_feed": "Upstox + Yahoo" if use_upstox_feed() else "Yahoo Finance",
         "feed_breakdown": {
             "upstox": upstox_cnt,
@@ -1189,7 +1193,8 @@ def _apply_source_arg_if_present() -> Optional[str]:
         return None
     norm = _normalize_data_source(raw_src)
     if norm == "upstox" and not upstox_client.is_enabled():
-        return "UPSTOX_ANALYTICS_TOKEN is not configured or invalid on the server."
+        diag = upstox_client.get_token_diagnostics(reprobe_if_invalid=False)
+        return diag.get("message") or "UPSTOX_ANALYTICS_TOKEN is not configured or invalid on the server."
     if norm in ("upstox", "yfinance"):
         ok, err = set_active_data_source(norm, reset_caches=True)
         if not ok:
@@ -1214,6 +1219,7 @@ def api_data_source():
             "error": err or "Unsupported data source.",
             "active_source": get_active_data_source(),
             "upstox_available": upstox_client.is_enabled(),
+            "upstox_diag": upstox_client.get_token_diagnostics(reprobe_if_invalid=False),
         }), 400
 
     clear_scan_caches()
