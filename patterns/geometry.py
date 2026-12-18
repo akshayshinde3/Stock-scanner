@@ -21,12 +21,45 @@ from patterns.config import (
     MIN_SCAN_PRICE,
     MIN_AVG_DAILY_TURNOVER_INR,
     MIN_ACTIVE_VOL_BARS_RATIO,
+    NSE_MARKET_HOLIDAYS,
 )
 
 
 def current_ist_dt() -> dt.datetime:
     """Returns current timezone-naive IST datetime (UTC + 05:30)."""
     return dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)
+
+
+def is_nse_trading_day(d: dt.date) -> bool:
+    """Returns True if date is Mon-Fri and not a listed NSE market holiday."""
+    return d.weekday() < 5 and d.isoformat() not in NSE_MARKET_HOLIDAYS
+
+
+def latest_nse_trading_date(ref_date: dt.date) -> dt.date:
+    """Returns the most recent NSE trading date on or before ref_date."""
+    cur = ref_date
+    for _ in range(10):
+        if is_nse_trading_day(cur):
+            return cur
+        cur -= dt.timedelta(days=1)
+    return ref_date
+
+
+def _nse_expected_volume_fraction(elapsed_mins: float) -> float:
+    """
+    Smooth piecewise-linear NSE intraday cumulative volume profile (0..375 mins):
+      - 09:15–10:15 (0..60m): ~24% of daily volume (opening institutional rush)
+      - 10:15–14:30 (60..315m): ~51% steadily across midday (~0.20%/min)
+      - 14:30–15:30 (315..375m): ~25% closing surge
+    Eliminates step discontinuities while remaining conservative via a 0.42 floor.
+    """
+    if elapsed_mins <= 60.0:
+        frac = 0.24 * (max(0.0, elapsed_mins) / 60.0)
+    elif elapsed_mins <= 315.0:
+        frac = 0.24 + 0.51 * ((elapsed_mins - 60.0) / 255.0)
+    else:
+        frac = 0.75 + 0.25 * min(1.0, (elapsed_mins - 315.0) / 60.0)
+    return max(0.42, min(1.0, frac))
 
 
 def adjusted_bar_volume(
@@ -37,18 +70,19 @@ def adjusted_bar_volume(
 ) -> float:
     """
     Conservative live-session volume normalization:
-      - Daily (09:15–15:30 IST): avoids extrapolating early-session noise (< 35% elapsed),
-        and caps mid/late-session projection at max 2.0x.
+      - Daily (09:15–15:30 IST on NSE trading days): leaves opening 15m auction noise
+        (09:15–09:30) unscaled, then smoothly projects volume using the NSE U-shaped
+        cumulative profile capped at ~2.38x (never a discontinuous step cliff).
       - Weekly (unfinished Mon–Fri week): avoids extrapolating Mon–Tue bars so early-week
-        volume cannot spoof a Weekly breakout, and caps Wed–Fri projection at ~1.8x.
-      - Historical closed bars are returned verbatim.
+        volume cannot spoof a Weekly breakout, and caps Wed–Fri projection at ~1.82x.
+      - Holidays, weekends, and historical closed bars are returned verbatim.
     """
     raw_vol = float(vol)
     if raw_vol <= 0 or not bar_date_str:
         return raw_vol
 
     ist = now_ist if now_ist is not None else current_ist_dt()
-    if ist.weekday() >= 5:
+    if not is_nse_trading_day(ist.date()):
         return raw_vol
 
     try:
@@ -63,10 +97,10 @@ def adjusted_bar_volume(
 
     if tf_norm == "daily":
         if bar_d == ist.date() and open_mins <= now_mins < close_mins:
-            elapsed_frac = (now_mins - open_mins) / 375.0
-            if elapsed_frac < 0.35:
+            elapsed_mins = float(now_mins - open_mins)
+            if elapsed_mins < 15.0:
                 return raw_vol
-            return raw_vol / max(elapsed_frac, 0.50)
+            return raw_vol / _nse_expected_volume_fraction(elapsed_mins)
         return raw_vol
 
     if tf_norm == "weekly":
@@ -78,7 +112,7 @@ def adjusted_bar_volume(
                 if now_mins < open_mins:
                     day_frac = 0.0
                 elif now_mins < close_mins:
-                    day_frac = (now_mins - open_mins) / 375.0
+                    day_frac = _nse_expected_volume_fraction(float(now_mins - open_mins)) if now_mins >= open_mins + 15 else 0.0
                 else:
                     day_frac = 1.0
                 week_elapsed_days = ist.weekday() + day_frac
@@ -87,6 +121,34 @@ def adjusted_bar_volume(
         return raw_vol
 
     return raw_vol
+
+
+def robust_avg_volume(
+    volumes: List[float],
+    end_idx: Optional[int] = None,
+    lookback: int = 20,
+) -> float:
+    """
+    Winsorized trailing baseline volume over `lookback` bars before `end_idx`:
+    caps single-session block-deal/expiry volume spikes at 2.5x the window median
+    so outlier spikes don't mask genuine breakout volume surges.
+    """
+    if not volumes:
+        return 0.0
+    hi = len(volumes) if end_idx is None else max(0, min(len(volumes), end_idx))
+    lo = max(0, hi - lookback)
+    hist = [float(v) for v in volumes[lo:hi] if float(v) > 0]
+    if not hist:
+        return 0.0
+    if len(hist) < 5:
+        return sum(hist) / len(hist)
+    sorted_h = sorted(hist)
+    mid = len(sorted_h) // 2
+    med = sorted_h[mid] if (len(sorted_h) % 2 == 1) else 0.5 * (sorted_h[mid - 1] + sorted_h[mid])
+    cap = med * 2.5
+    if cap <= 0:
+        return sum(hist) / len(hist)
+    return sum(v if v <= cap else cap for v in hist) / len(hist)
 
 
 def get_prev_day_volume(daily_candles: list) -> int:
@@ -121,6 +183,7 @@ def passes_basic_liquidity(
       - Minimum CMP price (default ₹30)
       - Active non-zero latest volume (allowing brief 09:15–09:45 IST feed lag when 20D history is liquid)
       - 20-bar trailing average daily traded value >= min_daily_turnover (default ₹2 Cr/day)
+      - Uses daily_candles directly when supplied for Weekly scans (avoids holiday-week 5-day distortion)
       - Consistent non-zero volume & non-frozen sessions (excludes illiquid/circuit junk).
     """
     if not candles:
@@ -131,24 +194,27 @@ def passes_basic_liquidity(
     if min_price > 0 and cmp_price < min_price:
         return False, f"Filtered out: CMP ₹{cmp_price:.2f} below ₹{min_price:.0f} minimum."
 
-    n = len(candles)
     tf_norm = timeframe.lower().strip()
     is_weekly = (tf_norm == "weekly")
+    src = daily_candles if (is_weekly and daily_candles) else candles
+    src_is_weekly = is_weekly and (src is candles)
+    n = len(src)
+    src_last = src[-1]
 
-    cur_vol = float(last_bar[5])
+    cur_vol = float(src_last[5])
     if cur_vol <= 0:
         ist = current_ist_dt()
         now_mins = ist.hour * 60 + ist.minute
         in_early_open = (
-            ist.weekday() < 5
+            is_nse_trading_day(ist.date())
             and (9 * 60 + 15) <= now_mins < (9 * 60 + 45)
-            and str(last_bar[0])[:10] == ist.date().isoformat()
+            and str(src_last[0])[:10] == ist.date().isoformat()
             and n >= 21
         )
         if not in_early_open:
             return False, "Filtered out: zero latest trading volume."
 
-    hist = candles[-21:-1] if n >= 21 else candles
+    hist = src[-21:-1] if n >= 21 else src
     win_len = len(hist)
 
     tv_sum = 0.0
@@ -163,7 +229,7 @@ def passes_basic_liquidity(
             zero_rng_bars += 1
 
     avg_bar_tv = tv_sum / max(1, win_len)
-    avg_daily_tv = (avg_bar_tv / 5.0) if is_weekly else avg_bar_tv
+    avg_daily_tv = (avg_bar_tv / 5.0) if src_is_weekly else avg_bar_tv
 
     if min_daily_turnover > 0 and avg_daily_tv < min_daily_turnover:
         return (
@@ -485,32 +551,54 @@ def select_boundary_pivots(
     """
     Fits the dominant outer boundary trendline through confirmed pivots while filtering out
     minor interior swings that do not touch the boundary.
+    Validates close/wick envelope containment for BOTH upper and lower boundaries before returning.
     Returns (slope, intercept, r2, is_valid, boundary_touches).
     """
     n = len(pivots)
-    check_closes = window_closes if line_type == "lower" else None
-    check_type = "lower" if line_type == "lower" else None
-
-    base_slope, base_int, base_r2, base_valid = fit_line_through_pivots(
-        pivots, window_closes=check_closes, tolerance=tolerance, line_type=check_type
-    )
-    base_touches = touches_on_line(pivots, base_slope, base_int, tolerance)
-    base_slope_ok = (min_slope is None or base_slope >= min_slope) and (max_slope is None or base_slope <= max_slope)
-
-    if (n <= 2 and base_slope_ok) or (base_valid and base_slope_ok and (min_r2 <= 0.0 or base_r2 >= 0.65) and len(base_touches) == n):
-        return base_slope, base_int, base_r2, base_valid, base_touches
+    if n < 2:
+        val = pivots[0][1] if pivots else 0.0
+        return 0.0, float(val), 0.0, False, []
 
     tol = float(tolerance)
     wick_tol = tol * 1.45
     close_end = len(window_closes) if upper_close_limit_idx is None else min(len(window_closes), upper_close_limit_idx)
+    check_closes = window_closes[:close_end] if line_type == "upper" else window_closes
+    check_type = "upper" if line_type == "upper" else "lower"
 
-    best_score = (-1, -1, -1.0)
-    best_fit = (base_slope, base_int, base_r2, base_valid, base_touches) if base_slope_ok else (0.0, pivots[0][1] if pivots else 0.0, 0.0, False, [])
+    base_slope, base_int, base_r2, base_valid = fit_line_through_pivots(
+        pivots, window_closes=check_closes, tolerance=tol, line_type=check_type
+    )
+    if base_valid:
+        if line_type == "upper":
+            if any(px < close_end and py > (base_slope * px + base_int + wick_tol) for px, py in pivots):
+                base_valid = False
+        else:
+            if any(py < (base_slope * px + base_int - wick_tol) for px, py in pivots):
+                base_valid = False
 
-    if base_valid and base_slope_ok and len(base_touches) >= 2 and base_r2 >= min_r2:
-        span_b = base_touches[-1][0] - base_touches[0][0]
-        if span_b >= min_span:
-            best_score = (len(base_touches), span_b, base_r2)
+    base_touches = touches_on_line(pivots, base_slope, base_int, tol)
+    base_slope_ok = (min_slope is None or base_slope >= min_slope) and (max_slope is None or base_slope <= max_slope)
+    base_span = (base_touches[-1][0] - base_touches[0][0]) if len(base_touches) >= 2 else 0
+
+    if (
+        base_valid
+        and base_slope_ok
+        and base_span >= min_span
+        and len(base_touches) == n
+        and (min_r2 <= 0.0 or base_r2 >= 0.65)
+    ):
+        return base_slope, base_int, base_r2, base_valid, base_touches
+
+    best_score = (-1, -1, -1.0, -999.0)
+    best_fit = (
+        (base_slope, base_int, base_r2, base_valid, base_touches)
+        if (base_valid and base_slope_ok and base_span >= min_span)
+        else (0.0, float(pivots[0][1]), 0.0, False, [])
+    )
+
+    if base_valid and base_slope_ok and len(base_touches) >= 2 and base_r2 >= min_r2 and base_span >= min_span:
+        avg_err = sum(abs(py - (base_slope * px + base_int)) for px, py in base_touches) / len(base_touches)
+        best_score = (len(base_touches), base_span, base_r2, -(avg_err / max(1e-9, tol)))
 
     for i in range(n - 1):
         xi, yi = pivots[i]
@@ -562,8 +650,6 @@ def select_boundary_pivots(
                 continue
 
             if line_type == "upper":
-                if any(window_closes[k] > (r_s * k + r_b + tol) for k in range(close_end)):
-                    continue
                 if any(px < close_end and py > (r_s * px + r_b + wick_tol) for px, py in pivots):
                     continue
             else:
@@ -578,7 +664,8 @@ def select_boundary_pivots(
             if span < min_span:
                 continue
 
-            score = (len(refit_touches), span, r_r2)
+            avg_err = sum(abs(py - (r_s * px + r_b)) for px, py in refit_touches) / len(refit_touches)
+            score = (len(refit_touches), span, r_r2, -(avg_err / max(1e-9, tol)))
             if score > best_score:
                 best_score = score
                 best_fit = (r_s, r_b, r_r2, r_valid, refit_touches)
@@ -718,12 +805,14 @@ def merge_daily_and_weekly_delta(
     existing_daily: list,
     existing_weekly: list,
     delta_bars: list,
-    max_daily_bars: int = 300,
+    max_daily_bars: int = 320,
     max_weekly_bars: int = 260,
 ) -> Optional[Tuple[list, list]]:
     """
     Incrementally merges a tiny Yahoo range=5d delta onto cached daily & weekly bars.
-    Returns None if a split/bonus adjustment (>12% close jump on overlapping date) is detected
+    Returns None if a split/bonus/demerger adjustment is detected on overlapping bars:
+      - > 1.5% close divergence on completed prior bars (catches 1:10 bonuses, rights, splits)
+      - > 8.0% close divergence on the very latest bar
     so callers cleanly fall back to full adjusted history fetch.
     """
     if not existing_daily or not existing_weekly or not delta_bars:
@@ -731,6 +820,7 @@ def merge_daily_and_weekly_delta(
 
     delta_sorted = sorted(delta_bars, key=lambda r: str(r[0])[:10])
     daily = [list(r) for r in existing_daily]
+    last_existing_date = str(daily[-1][0])[:10]
     tail_map: Dict[str, int] = {
         str(daily[idx][0])[:10]: idx
         for idx in range(max(0, len(daily) - 25), len(daily))
@@ -743,7 +833,8 @@ def merge_daily_and_weekly_delta(
             idx = tail_map[d_str]
             old_c = float(daily[idx][4])
             new_c = float(bar[4])
-            if old_c > 0 and abs(new_c - old_c) / old_c > 0.12:
+            tol_jump = 0.08 if d_str == last_existing_date else 0.015
+            if old_c > 0 and abs(new_c - old_c) / old_c > tol_jump:
                 return None
             daily[idx] = bar
         elif not daily or d_str > str(daily[-1][0])[:10]:
@@ -763,3 +854,186 @@ def merge_daily_and_weekly_delta(
     tail_weekly = _resample_sorted_weekly(tail_daily) if tail_daily else []
     merged_weekly = (prefix_weekly + tail_weekly)[-max_weekly_bars:]
     return merged_daily, merged_weekly
+
+
+def _date_lookup_close(candles: list, target_date: str) -> Optional[float]:
+    """Finds close price on target_date or nearest preceding bar using binary search."""
+    if not candles or not target_date:
+        return None
+    lo, hi = 0, len(candles) - 1
+    best_idx = -1
+    while lo <= hi:
+        mid = (lo + hi) // 2
+        d_mid = str(candles[mid][0])[:10]
+        if d_mid == target_date:
+            return float(candles[mid][4])
+        if d_mid < target_date:
+            best_idx = mid
+            lo = mid + 1
+        else:
+            hi = mid - 1
+    return float(candles[best_idx][4]) if best_idx >= 0 else None
+
+
+def compute_nifty_regime(nifty_daily_candles: Optional[list]) -> Optional[Dict[str, Any]]:
+    """
+    Computes lightweight Nifty 50 benchmark regime summary from ^NSEI daily bars:
+      - 'Bullish': Close > 20 EMA > 50 SMA and 20 EMA >= 5 bars ago
+      - 'Caution': Close < 50 SMA and 20 EMA falling
+      - 'Neutral': Transitional / choppy
+    """
+    if not nifty_daily_candles or len(nifty_daily_candles) < 55:
+        return None
+    closes = [float(c[4]) for c in nifty_daily_candles[-120:]]
+    cmp_px = closes[-1]
+    sma50 = sum(closes[-50:]) / 50.0
+    sma50_prev = sum(closes[-55:-5]) / 50.0
+
+    # 20-period EMA
+    k20 = 2.0 / 21.0
+    ema20 = sum(closes[:20]) / 20.0
+    ema20_5ago = ema20
+    for idx in range(20, len(closes)):
+        ema20 = closes[idx] * k20 + ema20 * (1.0 - k20)
+        if idx == len(closes) - 6:
+            ema20_5ago = ema20
+
+    above_20ema = cmp_px >= ema20
+    above_50sma = cmp_px >= sma50
+    ema20_rising = ema20 >= ema20_5ago
+    sma50_rising = sma50 >= sma50_prev
+
+    if above_20ema and above_50sma and ema20_rising:
+        label = "Bullish"
+    elif (not above_50sma) and (not ema20_rising):
+        label = "Caution"
+    else:
+        label = "Neutral"
+
+    return {
+        "symbol": "NIFTY 50",
+        "cmp": round(cmp_px, 2),
+        "ema20": round(ema20, 2),
+        "sma50": round(sma50, 2),
+        "above_20ema": above_20ema,
+        "above_50sma": above_50sma,
+        "sma50_rising": sma50_rising,
+        "regime": label,
+        "as_of": str(nifty_daily_candles[-1][0])[:10],
+    }
+
+
+def compute_market_context(
+    candles: list,
+    timeframe: str = "daily",
+    benchmark_candles: Optional[list] = None,
+) -> Dict[str, Any]:
+    """
+    Computes pure trend, volatility contraction, accumulation, and relative-strength
+    context for a stock (no trade-plan SL/Target/R:R computation):
+      - stage2: Close > SMA50 > SMA200 (or Weekly 10W/40W equivalent) & long MA rising
+      - vcp_tight: short-term volatility contracted vs medium-term (ATR10/ATR40 < 0.78)
+      - accumulation_ratio: 20-bar up-close volume / down-close volume
+      - rs_60d / rs_20d: relative return % vs Nifty 50 benchmark over ~60 / ~20 trading days
+    """
+    ctx: Dict[str, Any] = {
+        "stage2": False,
+        "above_sma50": None,
+        "above_sma200": None,
+        "vcp_tight": False,
+        "accumulation_ratio": 1.0,
+        "rs_60d": None,
+        "rs_20d": None,
+    }
+    if not candles or len(candles) < 25:
+        return ctx
+
+    tf_norm = timeframe.lower().strip()
+    is_weekly = (tf_norm == "weekly")
+    fast_p = 10 if is_weekly else 50
+    slow_p = 40 if is_weekly else 200
+    slope_lag = 4 if is_weekly else 10
+
+    closes = [float(c[4]) for c in candles]
+    highs = [float(c[2]) for c in candles]
+    lows = [float(c[3]) for c in candles]
+    vols = [float(c[5]) for c in candles]
+    n = len(closes)
+    cmp_px = closes[-1]
+
+    above_fast = None
+    above_slow = None
+    fast_val = None
+    slow_val = None
+    slow_rising = False
+
+    if n >= fast_p:
+        fast_val = sum(closes[-fast_p:]) / fast_p
+        above_fast = cmp_px > fast_val
+    if n >= slow_p + slope_lag:
+        slow_val = sum(closes[-slow_p:]) / slow_p
+        slow_prev = sum(closes[-(slow_p + slope_lag) : -slope_lag]) / slow_p
+        above_slow = cmp_px > slow_val
+        slow_rising = slow_val >= (slow_prev * 0.998)
+    elif n >= slow_p:
+        slow_val = sum(closes[-slow_p:]) / slow_p
+        above_slow = cmp_px > slow_val
+        slow_rising = True
+
+    ctx["above_sma50"] = above_fast
+    ctx["above_sma200"] = above_slow
+    if fast_val is not None and slow_val is not None:
+        ctx["stage2"] = bool(above_fast and above_slow and fast_val > slow_val and slow_rising)
+    elif fast_val is not None:
+        fast_prev = sum(closes[-(fast_p + min(slope_lag, n - fast_p)) : -min(slope_lag, n - fast_p)]) / fast_p if n > fast_p else fast_val
+        ctx["stage2"] = bool(above_fast and fast_val >= fast_prev)
+
+    # Volatility contraction (VCP tightness): 10-bar mean true range vs 40-bar
+    if n >= 41:
+        trs = []
+        for i in range(n - 40, n):
+            prev_c = closes[i - 1]
+            trs.append(max(highs[i] - lows[i], abs(highs[i] - prev_c), abs(lows[i] - prev_c)))
+        atr40 = sum(trs) / len(trs)
+        atr10 = sum(trs[-10:]) / 10.0
+        if atr40 > 0 and (atr10 / atr40) < 0.78:
+            ctx["vcp_tight"] = True
+
+    # 20-bar Accumulation / Distribution Volume Ratio
+    start_v = max(1, n - 20)
+    up_v = 0.0
+    dn_v = 0.0
+    for i in range(start_v, n):
+        if closes[i] >= closes[i - 1]:
+            up_v += vols[i]
+        else:
+            dn_v += vols[i]
+    if dn_v > 0:
+        ctx["accumulation_ratio"] = round(min(9.99, up_v / dn_v), 2)
+    elif up_v > 0:
+        ctx["accumulation_ratio"] = 2.5
+
+    # Benchmark Relative Strength vs Nifty 50
+    if benchmark_candles and len(benchmark_candles) >= 25:
+        b_last_px = float(benchmark_candles[-1][4])
+        if b_last_px > 0:
+            lb_60 = 12 if is_weekly else 60
+            lb_20 = 4 if is_weekly else 20
+            if n > lb_60:
+                ref_d60 = str(candles[-1 - lb_60][0])[:10]
+                s60 = closes[-1 - lb_60]
+                b60 = _date_lookup_close(benchmark_candles, ref_d60)
+                if s60 > 0 and b60 and b60 > 0:
+                    s_ret = (cmp_px - s60) / s60
+                    b_ret = (b_last_px - b60) / b60
+                    ctx["rs_60d"] = round((s_ret - b_ret) * 100.0, 2)
+            if n > lb_20:
+                ref_d20 = str(candles[-1 - lb_20][0])[:10]
+                s20 = closes[-1 - lb_20]
+                b20 = _date_lookup_close(benchmark_candles, ref_d20)
+                if s20 > 0 and b20 and b20 > 0:
+                    s_ret = (cmp_px - s20) / s20
+                    b_ret = (b_last_px - b20) / b20
+                    ctx["rs_20d"] = round((s_ret - b_ret) * 100.0, 2)
+
+    return ctx

@@ -29,6 +29,25 @@ MIN_AVG_DAILY_TURNOVER_INR = 20_000_000.0  # ₹2.0 Crore 20D avg daily traded v
 MIN_ACTIVE_VOL_BARS_RATIO = 0.85           # >= 85% active non-zero volume sessions
 MAX_BREAKOUT_GAP_OPEN_PCT = 0.040          # Reject > 4.0% gap-up exhaustion above trigger
 
+# Shared Breakout Candle Quality Thresholds
+BREAKOUT_MIN_BODY_RATIO = 0.42             # Minimum (Close - Open) / (High - Low)
+BREAKOUT_MIN_CLOSE_POS = 0.60              # Close in top 40% of bar (curbs bull-trap wicks)
+
+# 44 MA Quality & Prev Strong Green Thresholds
+MA44_MIN_CLOSE_POS = 0.35                  # Reject extreme shooting stars on bounce bar
+MA44_PREV_STRONG_MAX_DIST_PCT = 6.0        # Cap Prev Strong Green extension above 44 MA
+
+# NSE Weekday Market Holidays (YYYY-MM-DD) — prevents stale-cache re-fetches & bad intraday vol scaling
+NSE_MARKET_HOLIDAYS = frozenset({
+    "2025-01-26", "2025-02-26", "2025-03-14", "2025-03-31", "2025-04-10",
+    "2025-04-14", "2025-04-18", "2025-05-01", "2025-08-15", "2025-08-27",
+    "2025-10-02", "2025-10-21", "2025-10-22", "2025-11-05", "2025-12-25",
+    "2026-01-15", "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31",
+    "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26",
+    "2026-09-14", "2026-10-02", "2026-10-20", "2026-11-10", "2026-11-24",
+    "2026-12-25",
+})
+
 # ═══════════════════════════════════════════════════════════════════════════
 # 2. SHARED GEOMETRY CONSTANTS
 # ═══════════════════════════════════════════════════════════════════════════
@@ -107,7 +126,7 @@ SYM_MIN_BASE_HEIGHT_PCT = 0.045
 
 # Status & Breakout parameters (limited, high-conviction breakouts & near-breakouts)
 SYM_BREAKOUT_PRICE_BUFFER = 0.002 # Close > Upper line * (1 + 0.2%)
-SYM_BREAKOUT_VOL_MULT = 1.25      # Volume >= 1.25 * 20-bar avg volume
+SYM_BREAKOUT_VOL_MULT = 1.30      # Volume >= 1.30 * robust 20-bar avg volume
 SYM_MAX_CHASE_PCT = 0.050         # Close <= Upper line * 1.05
 SYM_RETEST_LOOKBACK_MIN = 2
 SYM_RETEST_LOOKBACK_MAX = 8
@@ -123,6 +142,7 @@ FLAG_DAILY_POLE_MIN_BARS = 2
 FLAG_DAILY_POLE_MAX_BARS = 10
 FLAG_POLE_GREEN_RATIO = 0.60       # >= 60% green bars
 FLAG_POLE_VOL_MULT = 1.30          # Volume >= 1.3 * 20-bar avg before pole
+FLAG_POLE_MIN_ATR_MULT = 2.60      # Pole height >= 2.6 * ATR (filters volatile drift noise)
 
 FLAG_DAILY_FLAG_MIN_BARS = 5
 FLAG_DAILY_FLAG_MAX_BARS = 20
@@ -137,11 +157,12 @@ FLAG_MAX_SLOPE_DIFF_NORM = 0.0012  # Strict parallel check: difference <= 0.12% 
 
 FLAG_VOL_CONTRACTION_MAX = 0.85    # Flag consolidation avg vol < 85% of pole avg vol
 FLAG_BREAKOUT_PRICE_BUFFER = 0.002 # Close > upper line * 1.002
-FLAG_BREAKOUT_VOL_MULT = 1.30      # Volume >= 1.3 * 20-bar avg
+FLAG_BREAKOUT_VOL_MULT = 1.30      # Volume >= 1.3 * robust 20-bar avg
 FLAG_MAX_CHASE_PCT = 0.03          # Close <= upper line * 1.03
 FLAG_RETEST_LOOKBACK_MIN = 2
 FLAG_RETEST_LOOKBACK_MAX = 8
 FLAG_FORMING_BAND_PCT = 0.020      # Within 2% below upper flag line
+FLAG_FORMING_MIN_CONFIDENCE = 78   # Quality gate for Pole & Flag Forming watchlist
 
 # Weekly parameters
 FLAG_WEEKLY_POLE_MIN_RISE = 0.15   # >= 15% rise
@@ -161,7 +182,7 @@ FW_MAX_WEEKLY_BARS = 95
 FW_RES_SLOPE_NORM_MIN = -0.0085             # Steepest upper descending wall (-0.85% / bar)
 FW_RES_SLOPE_NORM_MAX = -0.0008             # Minimum upper downward slope (-0.08% / bar)
 FW_SUP_SLOPE_NORM_MIN = -0.0045             # Lower support downward slope bound
-FW_SUP_SLOPE_NORM_MAX = 0.0002              # Near-flat or gently descending lower support
+FW_SUP_SLOPE_NORM_MAX = -0.00018            # Strictly descending lower wall (excludes flat Descending Triangles)
 FW_MIN_SLOPE_CONV_DIFF = 0.0007             # Lower slope must exceed upper slope by >= +0.07%/bar
 FW_MIN_R2 = 0.50
 
@@ -172,7 +193,7 @@ FW_MAX_END_HEIGHT_RATIO = 0.66              # Must clearly converge <= 66% of in
 FW_RANGE_CONTRACTION_MAX = 0.90             # Late wedge volatility narrowing vs early wedge
 
 FW_BREAKOUT_PRICE_BUFFER = 0.002            # Close > upper line * 1.002
-FW_BREAKOUT_VOL_MULT = 1.25                 # Volume >= 1.25x 20-bar avg
+FW_BREAKOUT_VOL_MULT = 1.30                 # Volume >= 1.30x robust 20-bar avg
 FW_MAX_CHASE_PCT = 0.055                    # Max +5.5% extension above breakout line
 FW_RETEST_LOOKBACK_MIN = 2
 FW_RETEST_LOOKBACK_MAX = 10
@@ -200,7 +221,7 @@ DC_MIN_WIDTH_RATIO = 0.68                   # Disjoint from Falling Wedge (<= 0.
 DC_MAX_WIDTH_RATIO = 1.28                   # Prevents diverging broadening megaphones
 
 DC_BREAKOUT_PRICE_BUFFER = 0.002            # Close > upper channel * 1.002
-DC_BREAKOUT_VOL_MULT = 1.25                 # Volume >= 1.25x 20-bar avg
+DC_BREAKOUT_VOL_MULT = 1.30                 # Volume >= 1.30x robust 20-bar avg
 DC_MAX_CHASE_PCT = 0.055                    # Max +5.5% extension above breakout line
 DC_RETEST_LOOKBACK_MIN = 2
 DC_RETEST_LOOKBACK_MAX = 10

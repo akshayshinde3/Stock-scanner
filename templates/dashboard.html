@@ -505,7 +505,7 @@
           Why Rejected?
         </button>
 
-        <button id="btnRefresh" class="tv-btn tv-btn-primary">
+        <button id="btnRefresh" class="tv-btn tv-btn-primary" title="Incremental 5-day refresh (Shift+Click for full 5-year reload)">
           Refresh
         </button>
 
@@ -549,14 +549,50 @@
           MidSmallcap 400 <span id="u-cnt-midsmall400" class="font-mono" style="opacity:0.75;">(—)</span>
         </button>
       </div>
-      <span id="universeEligibilityNote" style="font-size:0.75rem;color:var(--tv-muted);">
-        Priority 1: Nifty 500 Constituents
-      </span>
+      <div class="flex flex-wrap items-center gap-2">
+        <span id="niftyRegimeBadge" style="display:none;padding:2px 10px;border-radius:9999px;font-size:0.75rem;font-weight:600;border:1px solid var(--tv-border);"></span>
+        <span id="universeEligibilityNote" style="font-size:0.75rem;color:var(--tv-muted);">
+          Priority 1: Nifty 500 Constituents
+        </span>
+      </div>
     </div>
 
-    <!-- Daily & Weekly Switch + Formation Count -->
+    <!-- Daily & Weekly Switch + Filters + Formation Count -->
     <div class="tv-toolbar">
       <div class="flex flex-wrap items-center gap-2" id="childTabsContainer"></div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <label class="tv-select-pill" style="padding:2px 8px;">
+          <select id="filterVol" aria-label="Minimum volume ratio" style="font-size:0.75rem;background:transparent;outline:none;cursor:pointer;">
+            <option value="0">Vol: Any</option>
+            <option value="1.3">Vol &ge; 1.3x</option>
+            <option value="1.5">Vol &ge; 1.5x</option>
+            <option value="2">Vol &ge; 2.0x</option>
+          </select>
+        </label>
+        <label class="tv-select-pill" style="padding:2px 8px;">
+          <select id="filterConf" aria-label="Minimum confidence" style="font-size:0.75rem;background:transparent;outline:none;cursor:pointer;">
+            <option value="0">Conf: Any</option>
+            <option value="75">Conf &ge; 75%</option>
+            <option value="80">Conf &ge; 80%</option>
+            <option value="85">Conf &ge; 85%</option>
+          </select>
+        </label>
+        <label class="tv-select-pill" style="padding:2px 8px;">
+          <select id="filterTrend" aria-label="Trend context filter" style="font-size:0.75rem;background:transparent;outline:none;cursor:pointer;">
+            <option value="all">Trend: All</option>
+            <option value="stage2">Stage-2 Only</option>
+            <option value="rs_pos">RS+ vs Nifty</option>
+            <option value="vcp">VCP Tight</option>
+          </select>
+        </label>
+        <button id="btnCopyTv" type="button" onclick="copyTvWatchlist()" class="tv-btn tv-btn-soft" style="padding:0.3rem 0.65rem;font-size:0.75rem;" title="Copy visible symbols as NSE:SYMBOL list for TradingView import">
+          Copy TV
+        </button>
+        <button id="btnExportCsv" type="button" onclick="exportCsvView()" class="tv-btn tv-btn-soft" style="padding:0.3rem 0.65rem;font-size:0.75rem;" title="Download visible view as CSV">
+          CSV
+        </button>
+      </div>
 
       <div class="flex flex-wrap items-center gap-3" style="font-size:0.75rem;color:var(--tv-muted);">
         <span id="strategyDescription">Loading strategy rules...</span>
@@ -622,6 +658,10 @@
         </div>
 
         <div class="flex items-center gap-2">
+          <div class="tv-seg-control" title="Cycle charts with keyboard (K / Up = Prev, J / Down = Next)">
+            <button id="btnModalPrev" type="button" class="tv-seg-btn" title="Previous chart (K / ↑)">&#8593;</button>
+            <button id="btnModalNext" type="button" class="tv-seg-btn" title="Next chart (J / ↓)">&#8595;</button>
+          </div>
           <button id="btnInspectRejection" class="tv-btn tv-btn-soft">
             Diagnostics
           </button>
@@ -699,6 +739,7 @@
       let showWatchlist = true;
       let sectionMode = "all"; // "all" | "breakout" | "formation"
       let currentModalStrategy = null;
+      let currentModalTf = "daily";
 
       let currentIndex = "nifty500";
       let chartInstance = null;
@@ -716,14 +757,50 @@
         ma44: { daily: [], weekly: [], prev_strong_daily: [], prev_strong_weekly: [], totalUnique: 0 }
       });
       let store = createEmptyStore();
-      const sectionCache = {}; // idxKey -> { store, loadedKeys, lastUpdated, ready }
+      const sectionCache = {}; // idxKey -> { store, loadedKeys, lastUpdated, ready, loadedAt, marketRegime }
       let bootstrapAbortCtrl = null;
       let isBootstrapInFlight = false;
       let lastMetaReady = false;
+      let lastMarketRegime = null;
 
       let searchQuery = "";
+      let filterMinVol = 0;
+      let filterMinConf = 0;
+      let filterTrend = "all";
       let sortField = "default";
       let sortAsc = true;
+      let currentVisibleSymbols = [];
+      let currentModalRowList = [];
+
+      const escHtml = (s) => String(s == null ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+
+      function renderMarketRegime(regime) {
+        const el = document.getElementById("niftyRegimeBadge");
+        if (!el) return;
+        if (!regime || !regime.label) {
+          el.style.display = "none";
+          return;
+        }
+        const lbl = regime.label;
+        let bg = "#fff4e5", fg = "#b45309", border = "#fde68a";
+        if (lbl === "Bullish") {
+          bg = "var(--tv-green-soft)"; fg = "var(--tv-green)"; border = "#a7f3d0";
+        } else if (lbl === "Caution") {
+          bg = "#fdebee"; fg = "var(--tv-red)"; border = "#fecaca";
+        }
+        el.style.display = "inline-flex";
+        el.style.background = bg;
+        el.style.color = fg;
+        el.style.borderColor = border;
+        const cmpStr = regime.cmp != null ? `Nifty ${Number(regime.cmp).toLocaleString("en-IN")}` : "Nifty 50";
+        el.textContent = `${cmpStr} \u2022 ${lbl}`;
+        el.title = `Nifty 50 Regime: ${lbl} | 20 SMA: ${regime.sma20 ?? '—'} | 50 SMA: ${regime.sma50 ?? '—'} | 200 SMA: ${regime.sma200 ?? '—'}`;
+      }
 
       const AVATAR_PALETTE = [
         { bg: "#eef4ff", fg: "#2962ff" },
@@ -905,6 +982,8 @@
           loadedKeys: new Set(loadedKeys),
           lastUpdated: document.getElementById("lastUpdatedText")?.textContent || "—",
           ready: !isCacheWarming,
+          loadedAt: sectionCache[prevIdx]?.loadedAt || Date.now(),
+          marketRegime: lastMarketRegime,
         };
         currentIndex = idxVal;
         lastObservedCached = -1;
@@ -915,14 +994,19 @@
         syncUniverseUi();
 
         const snap = sectionCache[currentIndex];
+        const ageMs = snap && snap.loadedAt ? (Date.now() - snap.loadedAt) : Infinity;
         if (snap && snap.loadedKeys && snap.loadedKeys.size > 0) {
           store = snap.store;
           loadedKeys = snap.loadedKeys;
+          if (snap.marketRegime) {
+            lastMarketRegime = snap.marketRegime;
+            renderMarketRegime(lastMarketRegime);
+          }
           const ut = document.getElementById("lastUpdatedText");
           if (ut && snap.lastUpdated) ut.textContent = snap.lastUpdated;
           updateMainBadges();
           scheduleRenderView();
-          if (snap.ready) {
+          if (snap.ready && ageMs < 300000) {
             checkCacheProgress(false);
             return;
           }
@@ -969,12 +1053,14 @@
           const failCnt = (res.perm_failed || 0) + (res.transient_failed || 0);
           const parts = [`Loaded: ${res.cached}/${res.total}`];
           if (res.liq_eligible != null) parts.push(`Eligible: ${res.liq_eligible}`);
+          if (res.upstox_enabled) parts.push(`Feed: Upstox`);
           if (failCnt > 0) parts.push(`Failed/Retry: ${failCnt}`);
           funnelEl.textContent = parts.join(" • ");
+          const feedNote = res.data_feed ? ` | Feed: ${res.data_feed}` : "";
           if (res.perm_failed_sample && res.perm_failed_sample.length > 0) {
-            funnelEl.title = `Sample Yahoo 404/no-data tickers: ${res.perm_failed_sample.join(", ")}`;
+            funnelEl.title = `Sample no-data tickers: ${res.perm_failed_sample.join(", ")}${feedNote}`;
           } else {
-            funnelEl.title = "NSE stocks cached & eligible after scanner strategy & liquidity rules (CMP ≥ ₹30 and 20D avg turnover ≥ ₹2 Cr)";
+            funnelEl.title = `NSE stocks cached & eligible after scanner strategy & liquidity rules (CMP >= ₹30 and 20D avg turnover >= ₹2 Cr)${feedNote}`;
           }
         }
       }
@@ -1050,6 +1136,10 @@
       function applyBootstrapPayload(res, idxKey) {
         if (!res) return;
         const updateText = document.getElementById("lastUpdatedText");
+        if (res.market_regime) {
+          lastMarketRegime = res.market_regime;
+          renderMarketRegime(res.market_regime);
+        }
         if (res.daily) applyBootstrapTf("daily", res.daily, idxKey);
         if (res.weekly) applyBootstrapTf("weekly", res.weekly, idxKey);
         if (res.ma44) {
@@ -1155,11 +1245,11 @@
         }
       }
 
-      async function loadAllData(forceRefresh = false) {
+      async function loadAllData(forceRefresh = false, fullReload = false) {
         const myPreloadVer = ++preloadVersion;
         const idxKey = currentIndex;
         const firstScope = (activeTimeframe === "weekly") ? "all" : "daily";
-        const refreshParam = forceRefresh ? "&refresh=1" : "";
+        const refreshParam = forceRefresh ? (fullReload ? "&refresh=1&full=1" : "&refresh=1") : "";
 
         if (bootstrapAbortCtrl) {
           try { bootstrapAbortCtrl.abort(); } catch (e) {}
@@ -1170,8 +1260,6 @@
 
         if (forceRefresh) {
           Object.keys(sectionCache).forEach(k => delete sectionCache[k]);
-          store = createEmptyStore();
-          loadedKeys.clear();
           chartCache.clear();
         }
 
@@ -1184,10 +1272,10 @@
           topBar.classList.remove("opacity-0");
           topBar.classList.add("opacity-100");
         }
-        if (updateText) updateText.textContent = forceRefresh ? "Refreshing..." : "Loading...";
+        if (updateText) updateText.textContent = forceRefresh ? (fullReload ? "Reloading 5y..." : "Refreshing...") : "Loading...";
         if (refreshBtn && forceRefresh) {
           refreshBtn.classList.add("opacity-50", "pointer-events-none");
-          refreshBtn.textContent = "Refreshing...";
+          refreshBtn.textContent = fullReload ? "Reloading..." : "Refreshing...";
         }
         if (tbody && loadedKeys.size === 0 && !tbody.querySelector("tr[onclick]")) {
           tbody.innerHTML = `<tr><td colspan="13" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Scanning ${getSectionTitle(idxKey)} universe...</span></td></tr>`;
@@ -1196,12 +1284,18 @@
         try {
           const res = await fetch(`/api/bootstrap?index=${idxKey}&scope=${firstScope}${refreshParam}`, { signal: sig }).then(r => r.json());
           if (myPreloadVer !== preloadVersion || idxKey !== currentIndex) return;
+          if (forceRefresh) {
+            store = createEmptyStore();
+            loadedKeys.clear();
+          }
           applyBootstrapPayload(res, idxKey);
           sectionCache[idxKey] = {
             store,
             loadedKeys,
             lastUpdated: res?.last_updated || document.getElementById("lastUpdatedText")?.textContent || "—",
             ready: Boolean(res?.cache_status?.ready && !res?.cache_status?.bg_active),
+            loadedAt: Date.now(),
+            marketRegime: res?.market_regime || lastMarketRegime,
           };
           updateMainBadges();
           scheduleRenderView();
@@ -1255,6 +1349,19 @@
             (it.company && it.company.toLowerCase().includes(q))
           );
         }
+        if (filterMinVol > 0) {
+          items = items.filter(it => Number(it.vol_ratio || 0) >= filterMinVol);
+        }
+        if (filterMinConf > 0) {
+          items = items.filter(it => Number(it.confidence || 0) >= filterMinConf);
+        }
+        if (filterTrend === "stage2") {
+          items = items.filter(it => Boolean(it.stage2));
+        } else if (filterTrend === "rs_pos") {
+          items = items.filter(it => it.rs_60d != null && Number(it.rs_60d) > 0);
+        } else if (filterTrend === "vcp") {
+          items = items.filter(it => Boolean(it.vcp_tight));
+        }
 
         if (sortField === "default") return items;
 
@@ -1272,6 +1379,71 @@
         });
         return items;
       }
+
+      function renderContextBadges(item) {
+        const pills = [];
+        if (item.stage2) {
+          pills.push(`<span title="Stage-2 Uptrend (Above rising 200 SMA & 50>150>200)" style="padding:0 4px;border-radius:3px;font-size:0.6rem;font-weight:700;background:var(--tv-green-soft);color:var(--tv-green);">S2</span>`);
+        }
+        if (item.rs_60d != null && !isNaN(item.rs_60d)) {
+          const rs = Number(item.rs_60d);
+          const pos = rs >= 0;
+          const strong = rs >= 5;
+          const bg = strong ? "#eef4ff" : (pos ? "#f3f4f6" : "#fdebee");
+          const fg = strong ? "var(--tv-blue)" : (pos ? "var(--tv-muted)" : "var(--tv-red)");
+          pills.push(`<span title="60-bar Relative Strength vs Nifty 50" style="padding:0 4px;border-radius:3px;font-size:0.6rem;font-weight:600;background:${bg};color:${fg};">RS ${pos ? '+' : ''}${rs.toFixed(1)}%</span>`);
+        }
+        if (item.vcp_tight) {
+          pills.push(`<span title="VCP volatility contraction in right half of base" style="padding:0 4px;border-radius:3px;font-size:0.6rem;font-weight:700;background:#f3eefe;color:#6d28d9;">VCP</span>`);
+        }
+        if (pills.length === 0) return "";
+        return `<div class="flex items-center flex-wrap gap-1" style="margin-top:2px;">${pills.join("")}</div>`;
+      }
+
+      window.copyTvWatchlist = async function() {
+        const btn = document.getElementById("btnCopyTv");
+        const seen = new Set();
+        const tvSymbols = [];
+        for (const sym of currentVisibleSymbols) {
+          const clean = String(sym || "").replace(/\.NS$/i, "").trim().toUpperCase();
+          if (clean && !seen.has(clean)) {
+            seen.add(clean);
+            tvSymbols.push(`NSE:${clean}`);
+          }
+        }
+        if (tvSymbols.length === 0) {
+          if (btn) {
+            const orig = btn.textContent;
+            btn.textContent = "Empty";
+            setTimeout(() => { btn.textContent = orig; }, 1200);
+          }
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(tvSymbols.join(","));
+          if (btn) {
+            btn.textContent = `Copied ${tvSymbols.length}`;
+            setTimeout(() => { btn.textContent = "Copy TV"; }, 1600);
+          }
+        } catch (err) {
+          window.prompt("Copy TradingView Watchlist:", tvSymbols.join(","));
+        }
+      };
+
+      window.exportCsvView = function() {
+        const tf = getSectionTimeframe();
+        let fParam = "all";
+        if (activeSection === "ma44") {
+          if (sectionMode === "prev_strong") fParam = `prev_strong_${tf}`;
+          else if (sectionMode === "breakout" || sectionMode === "formation") fParam = sectionMode;
+          else fParam = tf;
+        } else {
+          if (sectionMode === "breakout") fParam = "confirmed";
+          else if (sectionMode === "formation") fParam = "forming";
+        }
+        const url = `/api/export/csv?index=${encodeURIComponent(currentIndex)}&strategy=${encodeURIComponent(activeSection)}&timeframe=${encodeURIComponent(tf)}&filter=${encodeURIComponent(fParam)}&min_vol=${encodeURIComponent(filterMinVol)}&min_conf=${encodeURIComponent(filterMinConf)}&trend=${encodeURIComponent(filterTrend)}`;
+        window.location.href = url;
+      };
 
       function syncMainHeadingStyles() {
         document.querySelectorAll(".tv-nav-btn").forEach(btn => {
@@ -1457,6 +1629,8 @@
             maFiltered = rawMa.filter(it => !(it.status || "").includes("Above"));
           }
           const list = filterAndSort(maFiltered);
+          currentVisibleSymbols = list.map(it => it.symbol);
+          currentModalRowList = currentVisibleSymbols;
           renderChildBar(maFormCnt, maBreakoutCnt);
           countText.textContent = list.length;
           bannerDesc.innerHTML = sectionMode === "prev_strong"
@@ -1469,6 +1643,14 @@
         const secData = store[activeSection];
         const confirmedList = filterAndSort(secData[tf].confirmed || []);
         const formingList = filterAndSort(secData[tf].forming || []);
+        if (sectionMode === "formation") {
+          currentVisibleSymbols = formingList.map(it => it.symbol);
+        } else if (sectionMode === "breakout") {
+          currentVisibleSymbols = confirmedList.map(it => it.symbol);
+        } else {
+          currentVisibleSymbols = confirmedList.concat(formingList).map(it => it.symbol);
+        }
+        currentModalRowList = currentVisibleSymbols;
 
         renderChildBar(formingList.length, confirmedList.length);
         countText.textContent =
@@ -1561,21 +1743,28 @@
           const prevStr = fmtVolIn(item.prev_day_volume);
           const avgVolStr = fmtVolIn(item.avg_daily_volume);
           const mcapStr = fmtMcapCr(item.market_cap_cr);
+          const ohHtml = (item.overhead_resistance != null && item.overhead_gap_pct != null)
+            ? `<div title="Nearest prior resistance above BO (+${item.overhead_gap_pct}% headroom)" style="font-size:0.62rem;color:${item.overhead_gap_pct < 3.0 ? 'var(--tv-red)' : 'var(--tv-muted)'};">OH: &#8377;${fmt(item.overhead_resistance)} (+${item.overhead_gap_pct}%)</div>`
+            : "";
 
           return `
-            <tr class="cursor-pointer" onclick="openChartModal('${item.symbol}', '${tfArg}')">
+            <tr class="cursor-pointer" onclick="openChartModal('${escHtml(item.symbol)}', '${tfArg}')">
               <td>
                 <div class="flex items-center gap-2">
-                  <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${item.symbol.slice(0, 2)}</div>
+                  <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${escHtml(item.symbol.slice(0, 2))}</div>
                   <div>
-                    <div style="font-weight:700;color:var(--tv-ink);">${item.symbol}</div>
-                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${item.company}</div>
+                    <div style="font-weight:700;color:var(--tv-ink);">${escHtml(item.symbol)}</div>
+                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(item.company)}</div>
+                    ${renderContextBadges(item)}
                   </div>
                 </div>
               </td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:var(--tv-ink);">&#8377;${fmt(item.cmp)}</td>
               <td class="font-mono" style="text-align:right;font-size:0.75rem;color:var(--tv-muted);">${mcapStr}</td>
-              <td class="font-mono" style="text-align:right;color:var(--tv-blue);font-weight:600;">&#8377;${fmt(item.resistance_level)}</td>
+              <td class="font-mono" style="text-align:right;">
+                <div style="color:var(--tv-blue);font-weight:600;">&#8377;${fmt(item.resistance_level)}</div>
+                ${ohHtml}
+              </td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:${(item.distance_pct || 0) >= 0 ? 'var(--tv-green)' : 'var(--tv-muted)'};">${item.distance_pct > 0 ? '+' : ''}${Number(item.distance_pct || 0).toFixed(2)}%</td>
               <td class="font-mono" style="text-align:center;">
                 <div style="color:${(item.vol_ratio || 0) >= 1.3 ? 'var(--tv-blue)' : 'var(--tv-ink)'};font-weight:700;">${volStr}</div>
@@ -1587,9 +1776,9 @@
                 <span style="padding:2px 8px;border-radius:9999px;font-size:0.6875rem;font-weight:700;${item.confidence >= 80 ? 'background:var(--tv-green-soft);color:var(--tv-green);' : 'background:var(--tv-pill);color:var(--tv-muted);'}">${item.confidence}%</span>
               </td>
               <td style="text-align:center;">
-                <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${statusBg};color:${statusColor};">${item.status}</span>
+                <span style="display:inline-block;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${statusBg};color:${statusColor};">${escHtml(item.status)}</span>
               </td>
-              <td class="font-mono" style="text-align:center;color:var(--tv-muted);font-size:0.75rem;">${item.breakout_date || item.pattern_end_date || 'Recent'}</td>
+              <td class="font-mono" style="text-align:center;color:var(--tv-muted);font-size:0.75rem;">${escHtml(item.breakout_date || item.pattern_end_date || 'Recent')}</td>
               <td style="text-align:center;">${generateAreaSparklineSvg(item.sparkline, isUp)}</td>
               <td style="text-align:center;">
                 <button class="tv-btn-chart">Chart</button>
@@ -1656,13 +1845,14 @@
             : "";
 
           return `
-            <tr class="cursor-pointer" onclick="openChartModal('${item.symbol}', '${tfArg}')">
+            <tr class="cursor-pointer" onclick="openChartModal('${escHtml(item.symbol)}', '${tfArg}')">
               <td>
                 <div class="flex items-center gap-2">
-                  <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${item.symbol.slice(0, 2)}</div>
+                  <div class="tv-avatar" style="width:28px;height:28px;font-size:0.6875rem;background:${av.bg};color:${av.fg};">${escHtml(item.symbol.slice(0, 2))}</div>
                   <div>
-                    <div style="font-weight:700;color:var(--tv-ink);">${item.symbol}</div>
-                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${item.company}</div>
+                    <div style="font-weight:700;color:var(--tv-ink);">${escHtml(item.symbol)}</div>
+                    <div style="font-size:0.6875rem;color:var(--tv-muted);max-width:155px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escHtml(item.company)}</div>
+                    ${renderContextBadges(item)}
                   </div>
                 </div>
               </td>
@@ -1671,7 +1861,7 @@
               <td class="font-mono" style="text-align:right;color:var(--tv-red);font-weight:500;">&#8377;${fmt(item.ma44)}</td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:${item.distance_pct >= 0 ? 'var(--tv-green)' : 'var(--tv-red)'};">${item.distance_pct > 0 ? '+' : ''}${Number(item.distance_pct).toFixed(2)}%</td>
               <td style="text-align:center;">
-                <span title="${statusTitle}" style="display:inline-flex;align-items:center;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${badgeBg};color:${badgeColor};">${item.status}</span>
+                <span title="${escHtml(statusTitle)}" style="display:inline-flex;align-items:center;padding:2px 9px;border-radius:9999px;font-size:0.6875rem;font-weight:600;background:${badgeBg};color:${badgeColor};">${escHtml(item.status)}</span>
               </td>
               <td class="font-mono" style="text-align:right;font-weight:600;color:${isUp ? 'var(--tv-green)' : 'var(--tv-red)'};">${isUp ? '+' : ''}${item.day_change_pct}%</td>
               <td class="font-mono" style="text-align:center;">
@@ -1716,6 +1906,7 @@
         const modalStrat = strategyOverride || activeSection;
         currentModalStrategy = modalStrat;
         const reqTf = (tf === "weekly" || (!tf && activeTimeframe === "weekly")) ? "weekly" : "daily";
+        currentModalTf = reqTf;
 
         const btnDaily = document.getElementById("btnModalTfDaily");
         const btnWeekly = document.getElementById("btnModalTfWeekly");
@@ -1858,6 +2049,20 @@
           lineWidth: 2,
           title: "44 MA Close"
         });
+        const ma44HighSeries = chart.addLineSeries({
+          color: "#f59e0b",
+          lineWidth: 1,
+          lineStyle: LightweightCharts.LineStyle.Dashed,
+          lastValueVisible: false,
+          priceLineVisible: false,
+          title: "44 MA High"
+        });
+        const poleLineSeries = chart.addLineSeries({
+          color: "#089981",
+          lineWidth: 2.5,
+          lastValueVisible: false,
+          priceLineVisible: false
+        });
         // Keep trendline drawings on chart without Upper/Lower Trendline text label clutter
         const upperLineSeries = chart.addLineSeries({
           color: "#2962ff",
@@ -1905,6 +2110,21 @@
           if (maPts.length > 0) ma44Series.setData(maPts);
         }
 
+        let hasMaHighPlot = false;
+        if (requestedSection === "ma44" && data.ma44_high_line && data.ma44_high_line.length > 0) {
+          const rawMaH = data.ma44_high_line.map(pt => ({ ...pt, time: toChartTime(pt.time) })).filter(pt => pt.time != null && pt.value != null);
+          rawMaH.sort((a, b) => (a.time > b.time ? 1 : (a.time < b.time ? -1 : 0)));
+          const maHPts = [];
+          for (const pt of rawMaH) {
+            if (maHPts.length > 0 && maHPts[maHPts.length - 1].time === pt.time) maHPts[maHPts.length - 1] = pt;
+            else maHPts.push(pt);
+          }
+          if (maHPts.length > 0) {
+            ma44HighSeries.setData(maHPts);
+            hasMaHighPlot = true;
+          }
+        }
+
         document.getElementById("modalCompany").textContent = data.company || "";
         document.getElementById("modalCmp").textContent = `₹${fmt(data.cmp)}`;
 
@@ -1921,7 +2141,7 @@
         const statusLabel = pat ? `${pat.pattern} - ${pat.status}` : (data.status_44ma || "44 MA Active");
         document.getElementById("modalStatusBadge").textContent = statusLabel;
 
-        // Update modal footer legend dynamically with StockEdge shaded triangle/wedge/channel & volume swatches
+        // Update modal footer legend dynamically with shaded overlays, 44 MA band, pole & market context
         const legendEl = document.getElementById("modalLegendArea");
         if (legendEl) {
           let legendHtml = `
@@ -1934,6 +2154,22 @@
               <span>Volume</span>
             </span>
           `;
+          if (hasMaHighPlot) {
+            legendHtml += `
+              <span class="flex items-center gap-2">
+                <span style="width:14px;border-top:2px dashed #f59e0b;display:inline-block;"></span>
+                <span>44 MA High</span>
+              </span>
+            `;
+          }
+          if (pat && pat.pole_overlay) {
+            legendHtml += `
+              <span class="flex items-center gap-2">
+                <span style="width:14px;height:3px;background:#089981;border-radius:2px;display:inline-block;"></span>
+                <span>Bull Pole</span>
+              </span>
+            `;
+          }
           if (pat && pat.triangle_overlay) {
             const labelMap = {
               ascending: "Ascending Triangle",
@@ -1948,6 +2184,23 @@
                 <span>${ovLabel}</span>
               </span>
             `;
+          }
+          if (pat && pat.overhead_resistance != null) {
+            const gapTxt = pat.overhead_gap_pct != null ? ` (+${pat.overhead_gap_pct}%)` : "";
+            legendHtml += `<span class="font-mono" style="padding:1px 7px;border-radius:4px;background:#f3f4f6;color:var(--tv-ink);">OH Res: &#8377;${fmt(pat.overhead_resistance)}${gapTxt}</span>`;
+          }
+          const mctx = data.market_context;
+          if (mctx) {
+            if (mctx.stage2) {
+              legendHtml += `<span style="padding:1px 7px;border-radius:4px;background:var(--tv-green-soft);color:var(--tv-green);font-weight:700;">Stage-2</span>`;
+            }
+            if (mctx.rs_60d != null) {
+              const rsN = Number(mctx.rs_60d);
+              legendHtml += `<span class="font-mono" style="padding:1px 7px;border-radius:4px;background:${rsN >= 0 ? '#eef4ff' : '#fdebee'};color:${rsN >= 0 ? 'var(--tv-blue)' : 'var(--tv-red)'};font-weight:600;">RS ${rsN >= 0 ? '+' : ''}${rsN.toFixed(1)}%</span>`;
+            }
+            if (mctx.vcp_tight) {
+              legendHtml += `<span style="padding:1px 7px;border-radius:4px;background:#f3eefe;color:#6d28d9;font-weight:700;">VCP Tight</span>`;
+            }
           }
           legendEl.innerHTML = legendHtml;
         }
@@ -1981,6 +2234,26 @@
             const loPts = pat && pat.lower_line_points ? sanitizeLinePts(pat.lower_line_points) : [];
             if (upPts.length >= 2) upperLineSeries.setData(upPts);
             if (loPts.length >= 2) lowerLineSeries.setData(loPts);
+          }
+
+          if (pat && pat.pole_overlay && pat.pole_overlay.base_time && pat.pole_overlay.top_time) {
+            const polePts = sanitizeLinePts([
+              { time: pat.pole_overlay.base_time, value: Number(pat.pole_overlay.base_price) },
+              { time: pat.pole_overlay.top_time, value: Number(pat.pole_overlay.top_price) },
+            ]);
+            if (polePts.length >= 2) poleLineSeries.setData(polePts);
+          }
+
+          if (pat && pat.overhead_resistance != null) {
+            const nearOh = (pat.overhead_gap_pct != null && pat.overhead_gap_pct < 3.0);
+            candleSeries.createPriceLine({
+              price: Number(pat.overhead_resistance),
+              color: nearOh ? "#f23645" : "#9ca3af",
+              lineWidth: 1,
+              lineStyle: LightweightCharts.LineStyle.Dotted,
+              axisLabelVisible: true,
+              title: pat.overhead_gap_pct != null ? `OH +${pat.overhead_gap_pct}%` : "OH",
+            });
           }
 
           const markers = [];
@@ -2322,14 +2595,39 @@
         }, 120);
       });
 
+      document.getElementById("filterVol").addEventListener("change", (e) => {
+        filterMinVol = parseFloat(e.target.value) || 0;
+        scheduleRenderView();
+      });
+      document.getElementById("filterConf").addEventListener("change", (e) => {
+        filterMinConf = parseFloat(e.target.value) || 0;
+        scheduleRenderView();
+      });
+      document.getElementById("filterTrend").addEventListener("change", (e) => {
+        filterTrend = e.target.value || "all";
+        scheduleRenderView();
+      });
+
       document.getElementById("indexSelector").addEventListener("change", (e) => {
         window.selectUniverse(e.target.value);
       });
 
-      document.getElementById("btnRefresh").addEventListener("click", () => {
-        loadAllData(true);
+      document.getElementById("btnRefresh").addEventListener("click", (e) => {
+        loadAllData(true, Boolean(e && e.shiftKey));
       });
 
+      function stepModalSymbol(delta) {
+        if (!currentModalRowList || currentModalRowList.length === 0) return;
+        const idx = currentModalRowList.indexOf(currentStockForModal);
+        let nextIdx = idx < 0 ? 0 : (idx + delta + currentModalRowList.length) % currentModalRowList.length;
+        const nextSym = currentModalRowList[nextIdx];
+        if (nextSym) {
+          openChartModal(nextSym, currentModalTf, currentModalStrategy);
+        }
+      }
+
+      document.getElementById("btnModalPrev").addEventListener("click", () => stepModalSymbol(-1));
+      document.getElementById("btnModalNext").addEventListener("click", () => stepModalSymbol(1));
       document.getElementById("btnCloseModal").addEventListener("click", closeModal);
       document.getElementById("chartModal").addEventListener("click", (e) => {
         if (e.target.id === "chartModal") closeModal();
@@ -2360,11 +2658,35 @@
           e.preventDefault();
           const sb = document.getElementById("searchBox");
           if (sb) { sb.focus(); sb.select(); }
-        } else if (e.key === "Escape") {
-          const dbg = document.getElementById("debugModal");
-          const cht = document.getElementById("chartModal");
-          if (dbg && !dbg.classList.contains("hidden")) closeDebugger();
-          else if (cht && !cht.classList.contains("hidden")) closeModal();
+          return;
+        }
+        const dbg = document.getElementById("debugModal");
+        const cht = document.getElementById("chartModal");
+        const dbgOpen = dbg && !dbg.classList.contains("hidden");
+        const chtOpen = cht && !cht.classList.contains("hidden");
+
+        if (e.key === "Escape") {
+          if (dbgOpen) closeDebugger();
+          else if (chtOpen) closeModal();
+          return;
+        }
+
+        const tag = (document.activeElement && document.activeElement.tagName || "").toUpperCase();
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+
+        if (chtOpen && !dbgOpen) {
+          const kl = e.key.toLowerCase();
+          if (e.key === "ArrowDown" || kl === "j") {
+            e.preventDefault();
+            stepModalSymbol(1);
+          } else if (e.key === "ArrowUp" || kl === "k") {
+            e.preventDefault();
+            stepModalSymbol(-1);
+          } else if (kl === "d") {
+            if (currentStockForModal) openChartModal(currentStockForModal, "daily", currentModalStrategy);
+          } else if (kl === "w") {
+            if (currentStockForModal) openChartModal(currentStockForModal, "weekly", currentModalStrategy);
+          }
         }
       });
 

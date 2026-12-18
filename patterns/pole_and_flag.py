@@ -18,6 +18,7 @@ from patterns.config import (
     FLAG_DAILY_POLE_MAX_BARS,
     FLAG_POLE_GREEN_RATIO,
     FLAG_POLE_VOL_MULT,
+    FLAG_POLE_MIN_ATR_MULT,
     FLAG_DAILY_FLAG_MIN_BARS,
     FLAG_DAILY_FLAG_MAX_BARS,
     FLAG_MAX_RETRACE,
@@ -33,12 +34,15 @@ from patterns.config import (
     FLAG_RETEST_LOOKBACK_MIN,
     FLAG_RETEST_LOOKBACK_MAX,
     FLAG_FORMING_BAND_PCT,
+    FLAG_FORMING_MIN_CONFIDENCE,
     FLAG_WEEKLY_POLE_MIN_RISE,
     FLAG_WEEKLY_POLE_MIN_BARS,
     FLAG_WEEKLY_POLE_MAX_BARS,
     FLAG_WEEKLY_FLAG_MIN_BARS,
     FLAG_WEEKLY_FLAG_MAX_BARS,
     MAX_BREAKOUT_GAP_OPEN_PCT,
+    BREAKOUT_MIN_BODY_RATIO,
+    BREAKOUT_MIN_CLOSE_POS,
 )
 from patterns.geometry import (
     atr,
@@ -47,6 +51,7 @@ from patterns.geometry import (
     touches_on_line,
     compute_tolerance,
     adjusted_bar_volume,
+    robust_avg_volume,
     passes_basic_liquidity,
     nearest_overhead_supply,
 )
@@ -424,11 +429,12 @@ def detect_pole_and_flag(
                 diag_reasons.append("Pole contains an excessive overnight gap (> 5%) instead of steady buying impulse.")
             continue
 
-        # 1. Pole rise
+        # 1. Pole rise (plus ATR-normalized impulse check to reject high-beta drift)
         pole_rise = (pole_top_close - pole_ref_base) / pole_ref_base
-        if pole_rise < pole_min_rise:
+        pole_height = pole_top_high - pole_base_low
+        if pole_rise < pole_min_rise or (cur_atr > 0 and pole_height < (FLAG_POLE_MIN_ATR_MULT * cur_atr)):
             if collect_diagnostics:
-                diag_reasons.append(f"Pole rise {pole_rise * 100:.1f}% below required {pole_min_rise * 100:.0f}%.")
+                diag_reasons.append(f"Pole rise {pole_rise * 100:.1f}% below required {pole_min_rise * 100:.0f}% / ATR impulse.")
             continue
 
         # 2. Green candles ratio in pole
@@ -440,13 +446,11 @@ def detect_pole_and_flag(
                 diag_reasons.append(f"Pole green bars {(green_count / len(pole_c)) * 100:.0f}% below required 60%.")
             continue
 
-        # 3. Pole volume surge
+        # 3. Pole volume surge (uses robust 20-bar baseline before pole base)
         pole_vols = volumes[pole_base_idx : pole_top_idx + 1]
         avg_pole_vol = sum(pole_vols) / len(pole_vols)
-        pre_vols = volumes[max(0, pole_base_idx - 20) : pole_base_idx]
-        avg_pre_vol = (sum(pre_vols) / len(pre_vols)) if pre_vols else 1.0
-
-        if avg_pole_vol < (FLAG_POLE_VOL_MULT * avg_pre_vol):
+        avg_pre_vol = robust_avg_volume(volumes, end_idx=pole_base_idx, lookback=20) if pole_base_idx >= 3 else 0.0
+        if avg_pre_vol <= 0 or avg_pole_vol < (FLAG_POLE_VOL_MULT * avg_pre_vol):
             if collect_diagnostics:
                 diag_reasons.append(f"Pole volume surge {avg_pole_vol / max(1.0, avg_pre_vol):.2f}x below required {FLAG_POLE_VOL_MULT:.2f}x.")
             continue
@@ -466,7 +470,6 @@ def detect_pole_and_flag(
 
         pole_top_body = body_highs[pole_top_idx]
         pole_base_body = body_lows[pole_base_idx]
-        pole_height = pole_top_high - pole_base_low
         pole_body_height = max(1e-9, pole_top_body - pole_base_body)
         min_flag_low = min(flag_lows)
         min_flag_body_low = min(min(o, c) for o, c in zip(flag_opens, flag_closes))
@@ -490,7 +493,7 @@ def detect_pole_and_flag(
         breakout_date = None
         channel_fit = None
         fit_used_len = flag_len
-        v_flag_20 = (sum(volumes[-21:-1]) / 20.0) if len(volumes) >= 21 else (sum(volumes[:-1] or volumes) / max(1, len(volumes) - 1))
+        v_flag_20 = robust_avg_volume(volumes, end_idx=len(volumes) - 1, lookback=20) or 1.0
         bo_vol_ratio = round(adjusted_bar_volume(flag_vols[-1], flag_candles[-1][0], timeframe=tf_norm) / max(1.0, v_flag_20), 2)
 
         # A. Confirmed Breakout in last 2 bars (must hold breakout above upper flag line without failing)
@@ -516,14 +519,14 @@ def detect_pole_and_flag(
             b_span = b_high - b_low
             b_range = max(1e-9, b_span)
             global_b_idx = flag_start_idx + b_idx
-            b_start_v = max(0, global_b_idx - 20)
-            b_v20 = sum(volumes[b_start_v:global_b_idx]) / max(1, global_b_idx - b_start_v)
+            b_v20 = robust_avg_volume(volumes, end_idx=global_b_idx, lookback=20)
             eff_b_vol = adjusted_bar_volume(b_vol, flag_candles[b_idx][0], timeframe=tf_norm)
 
             if (
                 b_span > 0
                 and b_close > b_open
-                and ((b_close - b_open) / b_range) >= 0.38
+                and ((b_close - b_open) / b_range) >= BREAKOUT_MIN_BODY_RATIO
+                and ((b_close - b_low) / b_range) >= BREAKOUT_MIN_CLOSE_POS
                 and b_close > (b_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER))
                 and b_open <= (b_upper * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
             ):
@@ -562,8 +565,7 @@ def detect_pole_and_flag(
 
                 # Check breakout candle had volume surge too
                 global_p_idx = flag_start_idx + p_idx
-                p_start_v = max(0, global_p_idx - 20)
-                p_v20 = sum(volumes[p_start_v:global_p_idx]) / max(1, global_p_idx - p_start_v)
+                p_v20 = robust_avg_volume(volumes, end_idx=global_p_idx, lookback=20)
                 eff_p_vol = adjusted_bar_volume(flag_vols[p_idx], flag_candles[p_idx][0], timeframe=tf_norm)
                 if eff_p_vol < (FLAG_BREAKOUT_VOL_MULT * p_v20):
                     continue
@@ -573,6 +575,7 @@ def detect_pole_and_flag(
                     flag_closes[p_idx] > flag_opens[p_idx]
                     and ((flag_closes[p_idx] - flag_opens[p_idx]) / p_range) >= 0.35
                     and flag_closes[p_idx] > (p_upper * (1.0 + FLAG_BREAKOUT_PRICE_BUFFER))
+                    and flag_opens[p_idx] <= (p_upper * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
                 ):
                     if any(flag_closes[m] < (u_slope * m + u_int) * 0.996 for m in range(p_idx + 1, flag_len)):
                         continue
@@ -632,7 +635,8 @@ def detect_pole_and_flag(
             continue
 
         pre_supply_highs = highs[:pole_base_idx]
-        overhead = nearest_overhead_supply(pre_supply_highs, upper_line_now, excl_tail=1, min_gap_pct=0.025)
+        overhead = nearest_overhead_supply(pre_supply_highs, upper_line_now, excl_tail=1, min_gap_pct=0.020)
+        overhead_gap_pct = round(((overhead - upper_line_now) / upper_line_now) * 100.0, 2) if (overhead and upper_line_now > 0) else None
 
         avg_flag_p = sum(flag_closes[:fit_used_len]) / max(1, fit_used_len)
         conf = 75
@@ -648,7 +652,14 @@ def detect_pole_and_flag(
             conf += 4
         if overhead is not None and overhead < (upper_line_now + 0.55 * pole_height):
             conf -= 4
+        if overhead_gap_pct is not None and overhead_gap_pct < 3.0:
+            conf -= 3
         conf = max(55, min(98, conf))
+
+        if status == "Pole & Flag Forming" and conf < FLAG_FORMING_MIN_CONFIDENCE:
+            if collect_diagnostics:
+                diag_reasons.append(f"Forming flag quality {conf}% below {FLAG_FORMING_MIN_CONFIDENCE}% threshold.")
+            continue
 
         # Draw flag body channel lines cleanly across the flag (and through breakout bar when confirmed)
         flag_dates = [c[0] for c in flag_candles]
@@ -697,6 +708,14 @@ def detect_pole_and_flag(
             "lower_line_points": lower_line_points,
             "flag_upper_line_points": upper_line_points,
             "flag_lower_line_points": lower_line_points,
+            "pole_overlay": {
+                "base_time": str(candles[global_pole_base][0])[:10],
+                "base_price": round(pole_base_low, 2),
+                "top_time": str(candles[global_pole_top][0])[:10],
+                "top_price": round(pole_top_high, 2),
+            },
+            "overhead_resistance": round(overhead, 2) if overhead is not None else None,
+            "overhead_gap_pct": overhead_gap_pct,
             "reject_reasons": [],
         }
 

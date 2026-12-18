@@ -12,7 +12,12 @@ signals.
 """
 
 from typing import Optional, Dict, Any, List, Tuple
-from patterns.config import DEFAULT_PIVOT_WINDOW, MAX_BREAKOUT_GAP_OPEN_PCT
+from patterns.config import (
+    DEFAULT_PIVOT_WINDOW,
+    MAX_BREAKOUT_GAP_OPEN_PCT,
+    BREAKOUT_MIN_BODY_RATIO,
+    BREAKOUT_MIN_CLOSE_POS,
+)
 from patterns.geometry import (
     atr,
     merge_multiscale_pivots,
@@ -20,9 +25,34 @@ from patterns.geometry import (
     line_value,
     compute_tolerance,
     adjusted_bar_volume,
+    robust_avg_volume,
     passes_basic_liquidity,
     nearest_overhead_supply,
 )
+
+
+def _wedge_contraction_ok(
+    window_highs: List[float],
+    window_lows: List[float],
+    coil_start: int,
+    coil_end: int,
+    max_ratio: float,
+) -> bool:
+    """Checks range contraction strictly over pre-breakout bars [coil_start : coil_end)."""
+    s = max(0, coil_start)
+    e = min(len(window_highs), coil_end)
+    coil_len = e - s
+    if coil_len < 9:
+        return True
+    half_len = max(3, coil_len // 2)
+    third_len = coil_len // 3
+    if third_len < 3:
+        return True
+    avg_r_first = sum(window_highs[i] - window_lows[i] for i in range(s, s + half_len)) / half_len
+    avg_r_last = sum(window_highs[i] - window_lows[i] for i in range(e - third_len, e)) / third_len
+    if avg_r_first <= 0:
+        return False
+    return (avg_r_last / avg_r_first) <= max_ratio
 
 
 def _has_orderly_prior_context(
@@ -110,8 +140,8 @@ def _validate_descending_touches(
     lower_diff = s_touches[-1][1] - s_touches[0][1]
     if not allow_flat_lower and lower_diff >= 0:
         return False, "Lower channel wall does not slope downward."
-    if allow_flat_lower and lower_diff > tolerance * 0.5:
-        return False, "Lower wedge support rises rather than sloping gently downward/flat."
+    if allow_flat_lower and lower_diff >= 0:
+        return False, "Lower wedge support must slope downward (rejects horizontal descending triangles)."
 
     step_tol = tolerance * 0.90
     for idx_k in range(1, len(r_touches)):
@@ -173,8 +203,8 @@ def _shape_passes(
     if cfg["kind"] == "falling_wedge":
         if (norm_sup - norm_res) < cfg["min_slope_conv_diff"]:
             return False, "Lines are too parallel for a converging Falling Wedge."
-        if sup_slope < 0 and abs(res_slope) < (1.35 * abs(sup_slope)):
-            return False, "Upper boundary is not steeper than lower boundary."
+        if sup_slope < 0 and abs(res_slope) < (1.45 * abs(sup_slope)):
+            return False, "Upper boundary is not sufficiently steeper than lower boundary."
         if not (cfg["min_width_ratio"] <= width_ratio <= cfg["max_width_ratio"]):
             return False, f"Width convergence ratio {width_ratio:.2f} outside [{cfg['min_width_ratio']}, {cfg['max_width_ratio']}]."
         return True, None
@@ -261,6 +291,14 @@ def detect_descending_pattern(
     retest_max = cfg["retest_lookback_max"]
     bo_buf = cfg["bo_buffer"]
 
+    severe_downtrend = False
+    if len(eval_closes) >= 60:
+        sma50_now = sum(eval_closes[-50:]) / 50.0
+        sma50_prev = sum(eval_closes[-60:-10]) / 50.0
+        if sma50_now < (sma50_prev * 0.985) and cmp_price < (sma50_now * 0.97):
+            severe_downtrend = True
+    req_bo_vol_mult = max(cfg["bo_vol_mult"], 1.50) if severe_downtrend else cfg["bo_vol_mult"]
+
     for start_idx in candidate_starts:
         pat_len = eval_slice_len - start_idx
         if pat_len < min_bars or pat_len > max_bars:
@@ -284,19 +322,6 @@ def detect_descending_pattern(
         sl_in_pat = [(idx - start_idx, px) for idx, px in all_sl if idx >= start_idx]
         if len(sh_in_pat) < 2 or len(sl_in_pat) < 2:
             continue
-
-        # Volatility range contraction for Falling Wedge
-        if is_wedge:
-            coil_len = max(9, pat_len - 2)
-            half_len = max(3, coil_len // 2)
-            third_len = coil_len // 3
-            if third_len >= 3:
-                avg_r_first = sum(window_highs[i] - window_lows[i] for i in range(half_len)) / half_len
-                avg_r_last = sum(window_highs[i] - window_lows[i] for i in range(coil_len - third_len, coil_len)) / third_len
-                if avg_r_first <= 0 or (avg_r_last / avg_r_first) > cfg["range_contraction_max"]:
-                    if collect_diagnostics:
-                        diag_reasons.append("Range contraction failed inside falling wedge tip.")
-                    continue
 
         avg_price = sum(window_closes) / pat_len
         if avg_price <= 0:
@@ -411,11 +436,7 @@ def detect_descending_pattern(
         cur_low = window_lows[-1]
         cur_high = window_highs[-1]
         cur_vol = window_volumes[-1]
-        v_20 = (
-            sum(window_volumes[-21:-1]) / 20.0
-            if pat_len >= 21
-            else sum(window_volumes[:-1] or window_volumes) / max(1, pat_len - 1)
-        )
+        v_20 = robust_avg_volume(window_volumes, end_idx=pat_len - 1, lookback=20) or 1.0
 
         # Reject breakdown below lower boundary
         if cur_close < lower_now and cur_close < upper_now:
@@ -432,7 +453,7 @@ def detect_descending_pattern(
         bo_vol_ratio = round(adjusted_bar_volume(cur_vol, pattern_window[-1][0], timeframe=tf_norm) / max(1.0, v_20), 2)
         close_viol_tol = max(cur_atr * 0.30, avg_price * 0.003)
 
-        # A. Confirmed Breakout (last 1–2 completed bars, strictly holding upper wall + >= 1.25x volume)
+        # A. Confirmed Breakout (last 1–2 completed bars, strictly holding upper wall + >= 1.30x volume)
         for b_offset in (1, 2):
             b_idx = pat_len - b_offset
             if b_idx < 5 or b_idx <= (polygon_start_x + 3) or b_idx >= x_apex:
@@ -447,29 +468,30 @@ def detect_descending_pattern(
             shape_ok, _ = _shape_passes(res_slope, sup_slope, avg_price, width_ratio_b, cfg)
             if not shape_ok:
                 continue
+            if is_wedge and not _wedge_contraction_ok(window_highs, window_lows, polygon_start_x, b_idx, cfg["range_contraction_max"]):
+                continue
 
             b_open = window_opens[b_idx]
             b_high = window_highs[b_idx]
             b_low = window_lows[b_idx]
             b_close = window_closes[b_idx]
             b_span = b_high - b_low
-            b_start = max(0, b_idx - 20)
-            b_v20 = sum(window_volumes[b_start:b_idx]) / max(1, b_idx - b_start)
+            b_v20 = robust_avg_volume(window_volumes, end_idx=b_idx, lookback=20)
             eff_b_vol = adjusted_bar_volume(window_volumes[b_idx], pattern_window[b_idx][0], timeframe=tf_norm)
 
             if (
                 b_span <= 0
                 or b_close <= b_open
-                or ((b_close - b_open) / b_span) < 0.35
-                or ((b_close - b_low) / b_span) < 0.50
+                or ((b_close - b_open) / b_span) < BREAKOUT_MIN_BODY_RATIO
+                or ((b_close - b_low) / b_span) < BREAKOUT_MIN_CLOSE_POS
                 or b_close <= (b_upper * (1.0 + bo_buf))
                 or b_open > (b_upper * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
             ):
                 continue
 
-            if eff_b_vol < (cfg["bo_vol_mult"] * b_v20):
+            if eff_b_vol < (req_bo_vol_mult * b_v20):
                 if collect_diagnostics:
-                    diag_reasons.append(f"Breakout lacked >= {cfg['bo_vol_mult']:.2f}x volume confirmation.")
+                    diag_reasons.append(f"Breakout lacked >= {req_bo_vol_mult:.2f}x volume confirmation.")
                 continue
 
             if cur_close > (b_upper * (1.0 + cfg["max_chase_pct"])):
@@ -518,19 +540,26 @@ def detect_descending_pattern(
                 shape_ok, _ = _shape_passes(res_slope, sup_slope, avg_price, width_at_p / base_height, cfg)
                 if not shape_ok:
                     continue
+                if is_wedge and not _wedge_contraction_ok(window_highs, window_lows, polygon_start_x, prior_idx, cfg["range_contraction_max"]):
+                    continue
 
                 p_open = window_opens[prior_idx]
                 p_high = window_highs[prior_idx]
                 p_low = window_lows[prior_idx]
                 p_close = window_closes[prior_idx]
                 p_span = p_high - p_low
-                p_start = max(0, prior_idx - 20)
-                p_v20 = sum(window_volumes[p_start:prior_idx]) / max(1, prior_idx - p_start)
+                p_v20 = robust_avg_volume(window_volumes, end_idx=prior_idx, lookback=20)
                 eff_p_vol = adjusted_bar_volume(window_volumes[prior_idx], pattern_window[prior_idx][0], timeframe=tf_norm)
 
-                if p_span <= 0 or p_close <= p_open or p_close <= (p_upper * (1.0 + bo_buf)):
+                if (
+                    p_span <= 0
+                    or p_close <= p_open
+                    or ((p_close - p_open) / p_span) < 0.35
+                    or p_close <= (p_upper * (1.0 + bo_buf))
+                    or p_open > (p_upper * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
+                ):
                     continue
-                if eff_p_vol < (cfg["bo_vol_mult"] * p_v20):
+                if eff_p_vol < (req_bo_vol_mult * p_v20):
                     continue
                 if cur_close > (p_upper * (1.0 + cfg["max_chase_pct"])):
                     continue
@@ -580,6 +609,10 @@ def detect_descending_pattern(
                 if collect_diagnostics and shape_err_f:
                     diag_reasons.append(shape_err_f)
                 continue
+            if is_wedge and not _wedge_contraction_ok(window_highs, window_lows, polygon_start_x, pat_len - 1, cfg["range_contraction_max"]):
+                if collect_diagnostics:
+                    diag_reasons.append("Range contraction failed inside falling wedge tip.")
+                continue
 
             touches_ok_f, touch_err_f = _validate_descending_touches(
                 res_sh, sl_in_pat, res_touches, sup_touches,
@@ -626,7 +659,8 @@ def detect_descending_pattern(
             continue
 
         pre_supply_highs = eval_highs[: start_idx + polygon_start_x]
-        overhead = nearest_overhead_supply(pre_supply_highs, upper_now, excl_tail=1, min_gap_pct=0.025)
+        overhead = nearest_overhead_supply(pre_supply_highs, upper_now, excl_tail=1, min_gap_pct=0.020)
+        overhead_gap_pct = round(((overhead - upper_now) / upper_now) * 100.0, 2) if (overhead and upper_now > 0) else None
 
         # Confidence Scoring
         conf_score = 72
@@ -640,10 +674,14 @@ def detect_descending_pattern(
             conf_score += 3
         if (not is_wedge) and (0.78 <= (width_now / base_height) <= 1.10):
             conf_score += 3
-        if status in ("Confirmed Breakout", "Retest Entry") and bo_vol_ratio >= 1.45:
+        if status in ("Confirmed Breakout", "Retest Entry") and bo_vol_ratio >= 1.5:
             conf_score += 4
         if overhead is not None and overhead < (upper_now + 0.55 * base_height):
             conf_score -= 4
+        if overhead_gap_pct is not None and overhead_gap_pct < 3.0:
+            conf_score -= 3
+        if severe_downtrend:
+            conf_score -= 6
         conf_score = max(50, min(98, conf_score))
 
         # Keep Near-to-Breakout list limited to highest quality setups
@@ -730,10 +768,12 @@ def detect_descending_pattern(
             "pattern_start_date": start_time,
             "pattern_end_date": end_time,
             "pattern_bars": effective_bars,
+            "overhead_resistance": round(overhead, 2) if overhead is not None else None,
+            "overhead_gap_pct": overhead_gap_pct,
             "reject_reasons": [],
         }
 
-        duration_bonus = min(effective_bars, 90) / 15.0
+        duration_bonus = min(effective_bars, 75) / 25.0
         rank = (
             1 if status in ("Confirmed Breakout", "Retest Entry") else 0,
             round(conf_score + duration_bonus, 2),

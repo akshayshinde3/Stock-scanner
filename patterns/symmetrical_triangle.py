@@ -38,6 +38,8 @@ from patterns.config import (
     SYM_FORMING_BAND_PCT,
     SYM_FORMING_MIN_CONFIDENCE,
     MAX_BREAKOUT_GAP_OPEN_PCT,
+    BREAKOUT_MIN_BODY_RATIO,
+    BREAKOUT_MIN_CLOSE_POS,
 )
 from patterns.geometry import (
     atr,
@@ -46,9 +48,43 @@ from patterns.geometry import (
     line_value,
     compute_tolerance,
     adjusted_bar_volume,
+    robust_avg_volume,
     passes_basic_liquidity,
     nearest_overhead_supply,
 )
+
+
+def _coil_contraction_ok(
+    window_highs: List[float],
+    window_lows: List[float],
+    window_volumes: List[float],
+    coil_start: int,
+    coil_end: int,
+) -> bool:
+    """
+    Validates range contraction and volume dry-up strictly over the pre-breakout coil
+    [coil_start : coil_end) so breakout/retest volume spikes never contaminate coil dry-up.
+    """
+    s = max(0, coil_start)
+    e = min(len(window_highs), coil_end)
+    coil_len = e - s
+    if coil_len < 9:
+        return True
+    half_len = max(3, coil_len // 2)
+    third_len = coil_len // 3
+    if third_len < 3:
+        return True
+
+    avg_range_first = sum(window_highs[i] - window_lows[i] for i in range(s, s + half_len)) / half_len
+    avg_range_last = sum(window_highs[i] - window_lows[i] for i in range(e - third_len, e)) / third_len
+    if avg_range_first <= 0 or (avg_range_last / avg_range_first) > SYM_RANGE_CONTRACTION_MAX:
+        return False
+
+    avg_vol_first = sum(window_volumes[s : s + half_len]) / half_len
+    avg_vol_last = sum(window_volumes[e - third_len : e]) / third_len
+    if avg_vol_first > 0 and (avg_vol_last / avg_vol_first) >= SYM_VOLUME_DRYUP_MAX:
+        return False
+    return True
 
 
 def _has_constructive_context(
@@ -286,25 +322,6 @@ def detect_symmetrical_triangle(
         if len(sh_in_pat) < 2 or len(sl_in_pat) < 2:
             continue
 
-        # 1. Range contraction & coil volume dry-up
-        coil_len = max(9, pat_len - 2)
-        half_len = max(3, coil_len // 2)
-        third_len = coil_len // 3
-        if third_len >= 3:
-            avg_range_first = sum(window_highs[i] - window_lows[i] for i in range(half_len)) / half_len
-            avg_range_last = sum(window_highs[i] - window_lows[i] for i in range(coil_len - third_len, coil_len)) / third_len
-            if avg_range_first <= 0 or (avg_range_last / avg_range_first) > SYM_RANGE_CONTRACTION_MAX:
-                if collect_diagnostics:
-                    diag_reasons.append("Range contraction failed: late coil volatility not narrowing.")
-                continue
-
-            avg_vol_first = sum(window_volumes[:half_len]) / half_len
-            avg_vol_last = sum(window_volumes[coil_len - third_len : coil_len]) / third_len
-            if avg_vol_first > 0 and (avg_vol_last / avg_vol_first) >= SYM_VOLUME_DRYUP_MAX:
-                if collect_diagnostics:
-                    diag_reasons.append("Volume dry-up failed inside pre-breakout coil.")
-                continue
-
         avg_price = sum(window_closes) / pat_len
         if avg_price <= 0:
             continue
@@ -411,7 +428,7 @@ def detect_symmetrical_triangle(
         cur_low = window_lows[-1]
         cur_high = window_highs[-1]
         cur_vol = window_volumes[-1]
-        v_20 = (sum(window_volumes[-21:-1]) / 20.0) if pat_len >= 21 else (sum(window_volumes[:-1] or window_volumes) / max(1, pat_len - 1))
+        v_20 = robust_avg_volume(window_volumes, end_idx=pat_len - 1, lookback=20) or 1.0
 
         upper_now = line_value(res_slope, res_intercept, pat_len - 1)
         lower_now = line_value(sup_slope, sup_intercept, pat_len - 1)
@@ -432,7 +449,7 @@ def detect_symmetrical_triangle(
         draw_end_x = pat_len - 1
         bo_vol_ratio = round(adjusted_bar_volume(cur_vol, pattern_window[-1][0], timeframe=tf_norm) / max(1.0, v_20), 2)
 
-        # A. Confirmed Breakout (last 1–2 completed bars, strictly holding upper line + >= 1.25x volume)
+        # A. Confirmed Breakout (last 1–2 completed bars, strictly holding upper line + >= 1.30x volume)
         close_viol_tol = max(cur_atr * 0.25, avg_price * 0.0025)
         for b_offset in (1, 2):
             b_idx = pat_len - b_offset
@@ -449,22 +466,21 @@ def detect_symmetrical_triangle(
             b_close = window_closes[b_idx]
             b_span = b_high - b_low
             b_vol = window_volumes[b_idx]
-            b_start = max(0, b_idx - 20)
-            b_v20 = sum(window_volumes[b_start:b_idx]) / max(1, b_idx - b_start)
+            b_v20 = robust_avg_volume(window_volumes, end_idx=b_idx, lookback=20)
             eff_b_vol = adjusted_bar_volume(b_vol, pattern_window[b_idx][0], timeframe=tf_norm)
 
             if (
                 b_span <= 0
                 or b_close <= b_open
-                or ((b_close - b_open) / b_span) < 0.35
-                or ((b_close - b_low) / b_span) < 0.50
+                or ((b_close - b_open) / b_span) < BREAKOUT_MIN_BODY_RATIO
+                or ((b_close - b_low) / b_span) < BREAKOUT_MIN_CLOSE_POS
                 or b_close <= (b_upper * (1.0 + SYM_BREAKOUT_PRICE_BUFFER))
                 or b_open > (b_upper * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
             ):
                 continue
             if eff_b_vol < (SYM_BREAKOUT_VOL_MULT * b_v20):
                 if collect_diagnostics:
-                    diag_reasons.append("Symmetrical breakout lacked >= 1.25x volume confirmation.")
+                    diag_reasons.append(f"Symmetrical breakout lacked >= {SYM_BREAKOUT_VOL_MULT:.2f}x volume confirmation.")
                 continue
             if cur_close > (b_upper * (1.0 + SYM_MAX_CHASE_PCT)):
                 if collect_diagnostics:
@@ -473,6 +489,11 @@ def detect_symmetrical_triangle(
             if any(window_closes[m] < (line_value(res_slope, res_intercept, m) * 0.998) for m in range(b_idx, pat_len)) or cur_close < (upper_now * 0.998):
                 continue
             if b_offset >= 2 and cur_close < cur_open and cur_close < ((b_open + b_close) / 2.0):
+                continue
+
+            if not _coil_contraction_ok(window_highs, window_lows, window_volumes, polygon_start_x, b_idx):
+                if collect_diagnostics:
+                    diag_reasons.append("Pre-breakout coil lacked range contraction or volume dry-up.")
                 continue
 
             pre_ok, _ = _validate_symmetrical_touches(
@@ -513,13 +534,20 @@ def detect_symmetrical_triangle(
                 p_low = window_lows[prior_idx]
                 p_close = window_closes[prior_idx]
                 p_span = p_high - p_low
-                p_start = max(0, prior_idx - 20)
-                p_v20 = sum(window_volumes[p_start:prior_idx]) / max(1, prior_idx - p_start)
+                p_v20 = robust_avg_volume(window_volumes, end_idx=prior_idx, lookback=20)
                 eff_p_vol = adjusted_bar_volume(window_volumes[prior_idx], pattern_window[prior_idx][0], timeframe=tf_norm)
 
-                if p_span <= 0 or p_close <= p_open or p_close <= (p_upper * (1.0 + SYM_BREAKOUT_PRICE_BUFFER)):
+                if (
+                    p_span <= 0
+                    or p_close <= p_open
+                    or ((p_close - p_open) / p_span) < 0.35
+                    or p_close <= (p_upper * (1.0 + SYM_BREAKOUT_PRICE_BUFFER))
+                    or p_open > (p_upper * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
+                ):
                     continue
                 if eff_p_vol < (SYM_BREAKOUT_VOL_MULT * p_v20):
+                    continue
+                if not _coil_contraction_ok(window_highs, window_lows, window_volumes, polygon_start_x, prior_idx):
                     continue
                 pre_ok, _ = _validate_symmetrical_touches(
                     res_sh, sl_in_pat, res_touches, sup_touches,
@@ -562,6 +590,10 @@ def detect_symmetrical_triangle(
                 if collect_diagnostics:
                     diag_reasons.append("Triangle not converging into valid forming tip.")
                 continue
+            if not _coil_contraction_ok(window_highs, window_lows, window_volumes, polygon_start_x, pat_len - 1):
+                if collect_diagnostics:
+                    diag_reasons.append("Range contraction or volume dry-up failed inside coil.")
+                continue
             touches_ok_f, touch_err_f = _validate_symmetrical_touches(
                 res_sh, sl_in_pat, res_touches, sup_touches,
                 res_slope, res_intercept, sup_slope, sup_intercept,
@@ -601,7 +633,8 @@ def detect_symmetrical_triangle(
             continue
 
         pre_supply_highs = eval_highs[: start_idx + polygon_start_x]
-        overhead = nearest_overhead_supply(pre_supply_highs, upper_now, excl_tail=1, min_gap_pct=0.025)
+        overhead = nearest_overhead_supply(pre_supply_highs, upper_now, excl_tail=1, min_gap_pct=0.020)
+        overhead_gap_pct = round(((overhead - upper_now) / upper_now) * 100.0, 2) if (overhead and upper_now > 0) else None
 
         conf_score = 72
         if len(res_touches) >= 3:
@@ -612,10 +645,12 @@ def detect_symmetrical_triangle(
             conf_score += 6
         if (width_now / base_height) <= 0.45:
             conf_score += 3
-        if status in ("Confirmed Breakout", "Retest Entry") and bo_vol_ratio >= 1.4:
+        if status in ("Confirmed Breakout", "Retest Entry") and bo_vol_ratio >= 1.5:
             conf_score += 4
         if overhead is not None and overhead < (upper_now + 0.55 * base_height):
             conf_score -= 4
+        if overhead_gap_pct is not None and overhead_gap_pct < 3.0:
+            conf_score -= 3
         conf_score = max(50, min(98, conf_score))
 
         # Keep Near-to-Breakout list limited to highest quality setups
@@ -699,10 +734,12 @@ def detect_symmetrical_triangle(
             "pattern_start_date": start_time,
             "pattern_end_date": end_time,
             "pattern_bars": effective_bars,
+            "overhead_resistance": round(overhead, 2) if overhead is not None else None,
+            "overhead_gap_pct": overhead_gap_pct,
             "reject_reasons": [],
         }
 
-        duration_bonus = min(effective_bars, 90) / 15.0
+        duration_bonus = min(effective_bars, 75) / 25.0
         rank = (
             1 if status in ("Confirmed Breakout", "Retest Entry") else 0,
             round(conf_score + duration_bonus, 2),

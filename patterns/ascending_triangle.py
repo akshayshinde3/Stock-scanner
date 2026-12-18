@@ -42,6 +42,8 @@ from patterns.config import (
     ASC_FORMING_BAND_PCT,
     ASC_FORMING_MIN_CONFIDENCE,
     MAX_BREAKOUT_GAP_OPEN_PCT,
+    BREAKOUT_MIN_BODY_RATIO,
+    BREAKOUT_MIN_CLOSE_POS,
 )
 from patterns.geometry import (
     atr,
@@ -50,6 +52,7 @@ from patterns.geometry import (
     line_value,
     compute_tolerance,
     adjusted_bar_volume,
+    robust_avg_volume,
     passes_basic_liquidity,
     nearest_overhead_supply,
 )
@@ -375,8 +378,10 @@ def detect_ascending_triangle(
                 diag_reasons.append("Fewer than 2 horizontal ceiling touches.")
             continue
 
-        # Anchor flat ceiling strictly to the average/outer touch cluster
-        res_level = sum(p[1] for p in res_touches) / len(res_touches)
+        # Anchor flat ceiling strictly to the upper resistance touch cluster
+        max_res_touch = max(p[1] for p in res_touches)
+        top_cluster = [p[1] for p in res_touches if (max_res_touch - p[1]) <= tolerance]
+        res_level = sum(top_cluster) / len(top_cluster) if top_cluster else (sum(p[1] for p in res_touches) / len(res_touches))
         if res_level <= 0:
             continue
 
@@ -420,7 +425,7 @@ def detect_ascending_triangle(
         cur_low = window_lows[-1]
         cur_high = window_highs[-1]
         cur_vol = window_volumes[-1]
-        v_20 = (sum(window_volumes[-21:-1]) / 20.0) if pat_len >= 21 else (sum(window_volumes[:-1] or window_volumes) / max(1, pat_len - 1))
+        v_20 = robust_avg_volume(window_volumes, end_idx=pat_len - 1, lookback=20) or 1.0
 
         if cur_close < lower_now and cur_close < res_level:
             if collect_diagnostics:
@@ -448,15 +453,14 @@ def detect_ascending_triangle(
             b_close = window_closes[b_idx]
             b_span = b_high - b_low
             b_vol = window_volumes[b_idx]
-            b_start = max(0, b_idx - 20)
-            b_v20 = sum(window_volumes[b_start:b_idx]) / max(1, b_idx - b_start)
+            b_v20 = robust_avg_volume(window_volumes, end_idx=b_idx, lookback=20)
             eff_b_vol = adjusted_bar_volume(b_vol, pattern_window[b_idx][0], timeframe=tf_norm)
 
             if (
                 b_span <= 0
                 or b_close <= b_open
-                or ((b_close - b_open) / b_span) < 0.35
-                or ((b_close - b_low) / b_span) < 0.50
+                or ((b_close - b_open) / b_span) < BREAKOUT_MIN_BODY_RATIO
+                or ((b_close - b_low) / b_span) < BREAKOUT_MIN_CLOSE_POS
                 or b_close <= (res_level * (1.0 + ASC_BREAKOUT_PRICE_BUFFER))
                 or b_open > (res_level * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
             ):
@@ -512,11 +516,16 @@ def detect_ascending_triangle(
                 p_low = window_lows[prior_idx]
                 p_close = window_closes[prior_idx]
                 p_span = p_high - p_low
-                p_start = max(0, prior_idx - 20)
-                p_v20 = sum(window_volumes[p_start:prior_idx]) / max(1, prior_idx - p_start)
+                p_v20 = robust_avg_volume(window_volumes, end_idx=prior_idx, lookback=20)
                 eff_p_vol = adjusted_bar_volume(window_volumes[prior_idx], pattern_window[prior_idx][0], timeframe=tf_norm)
 
-                if p_span <= 0 or p_close <= p_open or p_close <= (res_level * (1.0 + ASC_BREAKOUT_PRICE_BUFFER)):
+                if (
+                    p_span <= 0
+                    or p_close <= p_open
+                    or ((p_close - p_open) / p_span) < 0.35
+                    or p_close <= (res_level * (1.0 + ASC_BREAKOUT_PRICE_BUFFER))
+                    or p_open > (res_level * (1.0 + MAX_BREAKOUT_GAP_OPEN_PCT))
+                ):
                     continue
                 if eff_p_vol < (ASC_BREAKOUT_VOL_MULT * p_v20):
                     continue
@@ -597,7 +606,8 @@ def detect_ascending_triangle(
             continue
 
         pre_supply_highs = eval_highs[: start_idx + polygon_start_x]
-        overhead = nearest_overhead_supply(pre_supply_highs, res_level, excl_tail=1, min_gap_pct=0.025)
+        overhead = nearest_overhead_supply(pre_supply_highs, res_level, excl_tail=1, min_gap_pct=0.020)
+        overhead_gap_pct = round(((overhead - res_level) / res_level) * 100.0, 2) if (overhead and res_level > 0) else None
 
         # Confidence Scoring
         conf_score = 72
@@ -613,6 +623,8 @@ def detect_ascending_triangle(
             conf_score += 4
         if overhead is not None and overhead < (res_level + 0.55 * triangle_height):
             conf_score -= 4
+        if overhead_gap_pct is not None and overhead_gap_pct < 3.0:
+            conf_score -= 3
         conf_score = max(50, min(98, conf_score))
 
         # Gate Forming list to strictly limited high-quality setups
@@ -692,10 +704,12 @@ def detect_ascending_triangle(
             "pattern_start_date": start_time,
             "pattern_end_date": end_time,
             "pattern_bars": effective_bars,
+            "overhead_resistance": round(overhead, 2) if overhead is not None else None,
+            "overhead_gap_pct": overhead_gap_pct,
             "reject_reasons": [],
         }
 
-        duration_bonus = min(effective_bars, 90) / 15.0
+        duration_bonus = min(effective_bars, 75) / 25.0
         rank = (
             1 if status in ("Confirmed Breakout", "Retest Entry") else 0,
             round(conf_score + duration_bonus, 2),

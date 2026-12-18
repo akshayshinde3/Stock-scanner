@@ -40,6 +40,8 @@ from patterns.config import (
     MA_PERIOD,
     MA_RISING_BARS,
     MA44_PULLBACK_HIGH_SMA,
+    MA44_MIN_CLOSE_POS,
+    MA44_PREV_STRONG_MAX_DIST_PCT,
     TOLERANCE_PRICE_PCT,
     TOLERANCE_ATR_MULT,
     MIN_SCAN_PRICE,
@@ -54,6 +56,7 @@ from patterns.geometry import (
     compute_tolerance,
     resample_to_weekly,
     adjusted_bar_volume,
+    robust_avg_volume,
     get_prev_day_volume,
     passes_basic_liquidity,
 )
@@ -210,7 +213,7 @@ def analyze_44ma_timeframe(
     """
     Analyzes candle series for 44 MA Touch & Near conditions matching Chartink "swing-trade-by-pmpatil".
     Uses unrounded MA slope comparisons, requires pullback touch into SMA(High, 44) zone,
-    and enforces minimum structural R:R >= 1:1.5.
+    and rejects severe shooting-star reversals.
     """
     if not candles or len(candles) < (MA_PERIOD + 2):
         return None
@@ -233,6 +236,7 @@ def analyze_44ma_timeframe(
     raw_ma = sum(closes[-MA_PERIOD:]) / MA_PERIOD
     raw_ma_1d = sum(closes[-(MA_PERIOD + 1):-1]) / MA_PERIOD
     raw_ma_2d = sum(closes[-(MA_PERIOD + 2):-2]) / MA_PERIOD
+    raw_ma_5d = (sum(closes[-(MA_PERIOD + 5):-5]) / MA_PERIOD) if len(closes) >= (MA_PERIOD + 5) else raw_ma_2d
     raw_ma_high = sum(highs[-MA_PERIOD:]) / MA_PERIOD
     if raw_ma <= 0:
         return None
@@ -247,13 +251,18 @@ def analyze_44ma_timeframe(
     if not is_in_44ma_band(dist_pct):
         return None
 
-    # Chartink 5 filters evaluation:
+    # Chartink 5 filters evaluation + candle quality guard against shooting-star bull traps
     rising_1d = raw_ma > raw_ma_1d
     rising_2d = raw_ma > raw_ma_2d
+    rising_5d = raw_ma > raw_ma_5d
     pullback_touch = (cur_low < raw_ma_high) or is_touch(cur_low, cur_high, raw_ma)
     close_above_ma = cur_close > raw_ma
     green_candle = cur_close > cur_open
-    chartink_pass = bool(rising_1d and rising_2d and pullback_touch and close_above_ma and green_candle)
+    c_span = max(1e-9, cur_high - cur_low)
+    close_pos = (cur_close - cur_low) / c_span
+    upper_wick_ratio = (cur_high - max(cur_open, cur_close)) / c_span
+    shooting_star = (cur_high > cur_low) and (close_pos < MA44_MIN_CLOSE_POS) and (upper_wick_ratio > 0.55)
+    chartink_pass = bool(rising_1d and rising_2d and pullback_touch and close_above_ma and green_candle and not shooting_star)
 
     if strict_chartink and not chartink_pass:
         return None
@@ -269,11 +278,29 @@ def analyze_44ma_timeframe(
     day_change_pct = round(((cur_close - prev_close) / prev_close) * 100, 2) if prev_close else 0.0
 
     recent_vol = sum(volumes[-5:]) if len(volumes) >= 5 else sum(volumes)
-    hist_v = volumes[-21:-1] if len(volumes) >= 21 else volumes[:-1]
-    avg_20_vol = (sum(hist_v) / max(1, len(hist_v))) if hist_v else cur_vol
+    avg_20_vol = robust_avg_volume(volumes, end_idx=len(volumes) - 1, lookback=20)
+    if avg_20_vol <= 0:
+        avg_20_vol = float(cur_vol)
     eff_vol = adjusted_bar_volume(cur_vol, sub[-1][0], timeframe=timeframe)
     vol_ratio = round(eff_vol / max(1.0, avg_20_vol), 2) if avg_20_vol > 0 else 1.0
     sparkline = [round(c, 2) for c in closes[-12:]]
+
+    conf = 72
+    if rising_5d:
+        conf += 5
+    if touch:
+        conf += 4
+    if close_pos >= 0.65:
+        conf += 5
+    if abs(dist_pct) <= 1.2:
+        conf += 4
+    if vol_ratio >= 1.25:
+        conf += 5
+    if vol_ratio >= 1.60:
+        conf += 3
+    if shooting_star:
+        conf -= 8
+    conf = max(55, min(98, conf))
 
     return {
         "cmp": round(cur_close, 2),
@@ -288,7 +315,11 @@ def analyze_44ma_timeframe(
         "ma44_rising": bool(rising_1d and rising_2d),
         "ma44_rising_1d": rising_1d,
         "ma44_rising_2d": rising_2d,
+        "ma44_rising_5d": rising_5d,
         "green_candle": green_candle,
+        "shooting_star": shooting_star,
+        "close_pos": round(close_pos, 2),
+        "confidence": conf,
         "pullback_in_band": pullback_touch,
         "close_above_ma": close_above_ma,
         "chartink_qualified": chartink_pass,
@@ -348,14 +379,14 @@ def evaluate_44ma_stock(
     if d_qualifies:
         if rising_only and not d_res["ma44_rising"]:
             d_qualifies = False
-        if green_only and not d_res["green_candle"]:
+        if green_only and (not d_res["green_candle"] or d_res.get("shooting_star")):
             d_qualifies = False
 
     w_qualifies = w_res is not None
     if w_qualifies:
         if rising_only and not w_res["ma44_rising"]:
             w_qualifies = False
-        if green_only and not w_res["green_candle"]:
+        if green_only and (not w_res["green_candle"] or w_res.get("shooting_star")):
             w_qualifies = False
 
     if not d_qualifies and not w_qualifies:
@@ -364,6 +395,8 @@ def evaluate_44ma_stock(
     timeframe_badge = "Both" if (d_qualifies and w_qualifies) else ("Daily" if d_qualifies else "Weekly")
     primary = d_res if d_qualifies else w_res
     prev_day_vol = get_prev_day_volume(daily_candles) if daily_candles else 0
+    base_conf = int(primary.get("confidence", 80))
+    total_conf = max(60, min(98, base_conf + (8 if timeframe_badge == "Both" else 0)))
 
     return {
         "symbol": symbol,
@@ -384,7 +417,7 @@ def evaluate_44ma_stock(
         "daily_data": d_res if d_qualifies else None,
         "weekly_data": w_res if w_qualifies else None,
         "abs_distance": abs(primary["distance_pct"]),
-        "confidence": 90 if timeframe_badge == "Both" else 80,
+        "confidence": total_conf,
     }
 
 
@@ -394,11 +427,8 @@ def analyze_44ma_prev_strong_timeframe(
 ) -> Optional[dict]:
     """
     Identifies stocks where the PREVIOUS completed bar (candles[-2]) printed a strong green
-    candle closing strictly above that bar's 44 SMA, while current close holds >= current 44 SMA.
-      - Previous bar green body >= 1.5% (Close > Open * 1.015)
-      - Body >= 50% of candle range and closing in top 35% of range
-      - Previous Close > Previous 44 SMA
-      - Current Close >= Current 44 SMA
+    candle closing strictly above a RISING 44 SMA, while current close holds cleanly inside
+    [0%, +6.0%] above current 44 SMA without reversing bearishly.
     """
     if not candles or len(candles) < (MA_PERIOD + 2):
         return None
@@ -430,21 +460,39 @@ def analyze_44ma_prev_strong_timeframe(
     if raw_ma_now <= 0 or raw_ma_prev <= 0:
         return None
 
+    # 44 MA must be rising (excludes falling-MA dead-cat bounces)
+    if raw_ma_now <= raw_ma_prev:
+        return None
+
     if prev_close <= raw_ma_prev:
         return None
 
     cur_close = closes[-1]
+    cur_open = opens[-1]
+    cur_high = highs[-1]
+    cur_low = lows[-1]
     if cur_close < raw_ma_now:
         return None
 
-    cur_vol = volumes[-1]
     dist_pct = round(((cur_close - raw_ma_now) / raw_ma_now) * 100.0, 2)
+    if dist_pct > MA44_PREV_STRONG_MAX_DIST_PCT:
+        return None
+
+    # Reject heavy bearish reversal bar today wiping out >50% of yesterday's green body
+    cur_span = max(1e-9, cur_high - cur_low)
+    if cur_close < cur_open:
+        cur_close_pos = (cur_close - cur_low) / cur_span
+        if cur_close_pos < 0.35 or (cur_open - cur_close) > 0.50 * (prev_close - prev_open):
+            return None
+
+    cur_vol = volumes[-1]
     prev_dist_pct = round(((prev_close - raw_ma_prev) / raw_ma_prev) * 100.0, 2)
     day_change_pct = round(((cur_close - prev_close) / prev_close) * 100.0, 2) if prev_close else 0.0
 
     recent_vol = sum(volumes[-5:]) if len(volumes) >= 5 else sum(volumes)
-    hist_v = volumes[-21:-1] if len(volumes) >= 21 else volumes[:-1]
-    avg_20_vol = (sum(hist_v) / max(1, len(hist_v))) if hist_v else cur_vol
+    avg_20_vol = robust_avg_volume(volumes, end_idx=len(volumes) - 1, lookback=20)
+    if avg_20_vol <= 0:
+        avg_20_vol = float(cur_vol)
     eff_vol = adjusted_bar_volume(cur_vol, sub[-1][0], timeframe=timeframe)
     vol_ratio = round(eff_vol / max(1.0, avg_20_vol), 2) if avg_20_vol > 0 else 1.0
 
@@ -466,6 +514,7 @@ def analyze_44ma_prev_strong_timeframe(
         "prev_body_pct": round(prev_body_pct, 2),
         "prev_dist_pct": prev_dist_pct,
         "crossed_44ma": crossed_44ma,
+        "confidence": 86 if crossed_44ma else 80,
         "sparkline": [round(c, 2) for c in closes[-12:]],
     }
 
@@ -650,6 +699,13 @@ def get_44ma_debug(
     else:
         reasons.append(f"✓ Rule 5 Passed: Bullish green candle (Close: ₹{cur_close:.2f} > Open: ₹{cur_open:.2f})")
 
+    c_span = max(1e-9, cur_high - cur_low)
+    close_pos = (cur_close - cur_low) / c_span
+    upper_wick_ratio = (cur_high - max(cur_open, cur_close)) / c_span
+    r_wick = not ((cur_high > cur_low) and (close_pos < MA44_MIN_CLOSE_POS) and (upper_wick_ratio > 0.55))
+    if not r_wick:
+        reasons.append(f"❌ Candle Quality Failed: Shooting-star upper wick rejection (close in bottom {close_pos * 100:.0f}% of bar)")
+
     # Distance clearance
     dist_pct = round(((cur_close - cur_ma_close) / cur_ma_close) * 100, 2)
     r6 = DIST_MIN <= dist_pct <= DIST_MAX
@@ -658,8 +714,9 @@ def get_44ma_debug(
     else:
         reasons.append(f"✓ Clearance Passed: Distance {dist_pct:+.2f}% within band [{DIST_MIN:.1f}%, +{DIST_MAX:.1f}%]")
 
-    all_passed = liq_ok and r1 and r2 and r3 and r4 and r5 and r6
+    all_passed = liq_ok and r1 and r2 and r3 and r4 and r5 and r_wick and r6
     setup = analyze_44ma_timeframe(candles, strict_chartink=True, timeframe=timeframe) if all_passed else None
+    all_passed = bool(all_passed and setup is not None)
 
     # Filter reasons: if not all passed, keep only the failing ones for clear debugging
     failing_reasons = [r for r in reasons if r.startswith("❌")]
