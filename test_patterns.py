@@ -14,8 +14,8 @@ Tests:
 
 import os
 import json
+import random
 import datetime as dt
-import numpy as np
 import pytest
 
 os.environ["SKIP_BG_WARMUP"] = "1"
@@ -223,21 +223,21 @@ def test_random_walk_produces_zero_signals():
     """
     A 150-bar random walk with noise should NOT trigger any pattern breakout.
     """
-    np.random.seed(42)
+    rng_walk = random.Random(42)
     start_date = dt.date(2023, 1, 1)
 
     price = 100.0
     candles = []
     for i in range(150):
         d_str = (start_date + dt.timedelta(days=i)).isoformat()
-        ret = np.random.normal(0, 0.015)
+        ret = rng_walk.gauss(0, 0.015)
         price = price * (1.0 + ret)
-        rng = price * np.random.uniform(0.008, 0.02)
+        rng = price * rng_walk.uniform(0.008, 0.02)
         h = price + rng / 2
         l = price - rng / 2
         o = price - (ret * price * 0.5)
         c = price
-        v = int(np.random.uniform(250000, 600000))
+        v = int(rng_walk.uniform(250000, 600000))
         candles.append(_generate_synthetic_candle(d_str, o, h, l, c, v))
 
     sym = detect_symmetrical_triangle("RAND_WALK", "Random Walk Corp", candles, timeframe="daily")

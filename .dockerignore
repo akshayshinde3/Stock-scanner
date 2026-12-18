@@ -1,5 +1,6 @@
 .git
 .gitignore
+.github/
 .env
 .upstox_token
 __pycache__/
@@ -9,7 +10,12 @@ __pycache__/
 .pytest_cache
 paper_journal.json
 liquidity_signals.json
+backtest_results.csv
+*.tmp
+*.json.gz
+eod_cache.json
 candle_cache.json.gz
+upstox_nse_instruments.json.gz
 venv/
 .venv/
 env/

@@ -880,7 +880,7 @@ def ensure_universe_cached(
 
     if force_refresh and len(cold_missing) <= 40:
         with _batch_lock:
-            _fetch_symbols_batch_stats(cold_missing, max_workers=18 if _IS_RENDER else 24)
+            _fetch_symbols_batch_stats(cold_missing, max_workers=10 if _IS_RENDER else 20)
         clear_scan_caches()
         return
 
@@ -900,7 +900,7 @@ def ensure_universe_cached(
         loaded_for_live: List[str] = []
         transient_retry: set = set()
         processed: set = set()
-        cold_workers = 18 if _IS_RENDER else 24
+        cold_workers = 10 if _IS_RENDER else 20
         retry_passes = 0
         with _data_source_lock:
             worker_gen = _source_generation
@@ -1043,6 +1043,11 @@ def ensure_universe_cached(
 
 
 def background_cache_warmup():
+    # Yield briefly at boot so Gunicorn binds the listening port & passes Render health checks first
+    if _IS_RENDER:
+        time.sleep(2.5)
+    else:
+        time.sleep(0.3)
     print("Background Upstox history warmup starting...")
     diag = upstox_client.get_token_diagnostics(reprobe_if_invalid=False)
     print(f"Feed status: {diag.get('message')}")
@@ -1053,7 +1058,7 @@ def background_cache_warmup():
         return
 
     tracked = universe_manager.get_all_tracked_symbols()
-    cold_workers = 18 if _IS_RENDER else 24
+    cold_workers = 10 if _IS_RENDER else 20
 
     ensure_universe_cached(
         tracked,
@@ -1081,7 +1086,7 @@ def _background_scan_loop():
                 ensure_universe_cached(
                     tracked,
                     force_refresh=False,
-                    max_workers=18 if _IS_RENDER else 24,
+                    max_workers=10 if _IS_RENDER else 20,
                     live_sync=False,
                 )
         except Exception:
@@ -1143,6 +1148,7 @@ def _ping_keepalive_once(now_ist: Optional[dt.datetime] = None) -> Tuple[bool, s
 
 def _market_hours_keepalive_loop():
     """Keeps Render instance active via external-URL health ping every 7 min during 09:00-16:00 IST Mon-Fri."""
+    time.sleep(15)
     while True:
         try:
             in_window = is_market_keepalive_window()
@@ -1173,28 +1179,11 @@ def require_login():
 @app.route("/health")
 def health():
     ist_now = get_current_ist_time()
-    in_win = is_market_keepalive_window(ist_now)
-    if (
-        in_win
-        and "pytest" not in sys.modules
-        and os.environ.get("SKIP_BG_WARMUP") != "1"
-        and use_upstox_feed()
-        and not _bg_fetch_active
-        and not _is_candle_cache_warm()
-    ):
-        tracked = universe_manager.get_all_tracked_symbols()
-        ensure_universe_cached(
-            tracked,
-            force_refresh=False,
-            max_workers=18 if _IS_RENDER else 24,
-            live_sync=False,
-        )
     return jsonify({
         "status": "ok",
         "ist_time": ist_now.strftime("%Y-%m-%d %H:%M:%S IST"),
         "weekday": ist_now.weekday() < 5,
-        "market_hours": in_win,
-        "warm": _is_candle_cache_warm(),
+        "market_hours": is_market_keepalive_window(ist_now),
         "bg_active": bool(_bg_fetch_active),
     }), 200
 
