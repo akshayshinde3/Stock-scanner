@@ -505,8 +505,8 @@
           Why Rejected?
         </button>
 
-        <button id="btnRefresh" class="tv-btn tv-btn-primary" title="Incremental 5-day refresh (Shift+Click for full 5-year reload)">
-          Refresh
+        <button id="btnRefresh" class="tv-btn tv-btn-primary" title="Fetch live Upstox OHLCV quotes (<1s) with zero cache (Shift+Click for full history reload)">
+          Refresh Live
         </button>
 
         <a href="/logout" class="tv-btn tv-btn-ghost tv-btn-logout">
@@ -563,13 +563,20 @@
 
       <div class="flex flex-wrap items-center gap-2">
         <div id="dataFeedTabs" class="tv-seg-control" role="tablist" aria-label="Market Data Source">
-          <button id="tabFeedUpstox" type="button" role="tab" aria-selected="false" class="tv-seg-btn" onclick="selectDataFeed('upstox')" title="Fetch quotes & candles via Upstox API v3 and scan stocks">
-            Upstox
+          <button id="tabFeedUpstox" type="button" role="tab" aria-selected="true" class="tv-seg-btn active" onclick="selectDataFeed('upstox')" title="Live quotes & historical candles via Upstox API v3 (Zero Live Cache)">
+            <span style="width:7px;height:7px;border-radius:9999px;background:#089981;display:inline-block;margin-right:4px;vertical-align:middle;"></span>
+            Upstox Live
           </button>
+          <!-- Commented out Yahoo Finance (yfinance) feed toggle:
           <button id="tabFeedYfinance" type="button" role="tab" aria-selected="false" class="tv-seg-btn" onclick="selectDataFeed('yfinance')" title="Fetch quotes & candles via Yahoo Finance (yfinance) and scan stocks">
             Y Finance
           </button>
+          -->
         </div>
+        <button id="btnAutoLive" type="button" onclick="toggleAutoLive()" class="tv-btn tv-btn-soft" title="Auto-fetch live Upstox OHLC quotes every 15s (zero cache)" style="font-size:0.75rem;padding:0.32rem 0.65rem;">
+          <span id="autoLiveDot" style="width:7px;height:7px;border-radius:9999px;background:#9ca3af;display:inline-block;"></span>
+          <span>Auto Live: OFF</span>
+        </button>
       </div>
 
       <div class="flex flex-wrap items-center gap-3" style="font-size:0.75rem;color:var(--tv-muted);">
@@ -654,9 +661,23 @@
         </div>
       </div>
 
+      <!-- Detected Pattern Pills & Interactive Drawing Toolbar -->
+      <div style="flex-shrink:0;padding:0.42rem 1rem;border-bottom:1px solid var(--tv-border);background:var(--tv-surface);display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap;">
+        <div id="modalPatternBar" class="flex items-center flex-wrap gap-1.5" style="font-size:0.72rem;"></div>
+        <div id="chartDrawToolbar" class="flex items-center flex-wrap gap-1" style="font-size:0.72rem;">
+          <span style="color:var(--tv-muted);font-weight:600;margin-right:2px;">Draw:</span>
+          <button type="button" class="tv-seg-btn active" data-drawtool="cursor" onclick="setChartDrawTool('cursor')" title="Pan & Zoom">Cursor</button>
+          <button type="button" class="tv-seg-btn" data-drawtool="trendline" onclick="setChartDrawTool('trendline')" title="Click two points to draw a Trendline">Trendline</button>
+          <button type="button" class="tv-seg-btn" data-drawtool="hline" onclick="setChartDrawTool('hline')" title="Click price level for Horizontal Line">Horiz Line</button>
+          <button type="button" class="tv-seg-btn" data-drawtool="rect" onclick="setChartDrawTool('rect')" title="Click two corners to draw Zone/Channel Box">Box</button>
+          <button type="button" class="tv-btn tv-btn-soft" onclick="undoChartDrawing()" title="Undo last manual drawing" style="padding:0.2rem 0.5rem;font-size:0.72rem;">Undo</button>
+          <button type="button" class="tv-btn tv-btn-soft" onclick="clearChartDrawings()" title="Clear manual drawings" style="padding:0.2rem 0.5rem;font-size:0.72rem;color:var(--tv-red);">Clear</button>
+        </div>
+      </div>
+
       <!-- Chart Canvas -->
-      <div style="padding:0.65rem 1rem;background:#ffffff;flex:1 1 auto;min-height:0;overflow:hidden;">
-        <div id="chartContainer" class="w-full" style="position:relative;height:min(450px,58vh);min-height:260px;"></div>
+      <div style="padding:0.5rem 0.85rem;background:#ffffff;flex:1 1 auto;min-height:0;overflow:hidden;">
+        <div id="chartContainer" class="w-full" style="position:relative;height:min(440px,56vh);min-height:260px;"></div>
       </div>
 
       <!-- Clean Footer -->
@@ -749,9 +770,11 @@
 
       let searchQuery = "";
       let sortField = "default";
-      let activeDataSource = "";
+      let activeDataSource = "upstox";
       let upstoxAvailable = false;
       let isSwitchingFeed = false;
+      let autoLiveEnabled = false;
+      let autoLiveTimer = null;
       let sortAsc = true;
       let currentVisibleSymbols = [];
       let currentModalRowList = [];
@@ -817,8 +840,6 @@
         return `${Math.round(n)}`;
       };
 
-      let svgGradSeq = 0;
-
       function generateAreaSparklineSvg(points, isUp, width = 76, height = 22) {
         if (!points || points.length < 2) return `<span style="color:var(--tv-light-muted);">—</span>`;
         let min = points[0], max = points[0];
@@ -828,27 +849,14 @@
         }
         const range = max - min || 1;
         const stroke = isUp ? "#089981" : "#f23645";
-        const gradId = `tvg_${++svgGradSeq}`;
-        let linePts = "";
+        let ptsAttr = "";
         const denom = points.length - 1;
         for (let i = 0; i < points.length; i++) {
           const x = ((i / denom) * width).toFixed(1);
           const y = (height - ((points[i] - min) / range) * (height - 4) - 2).toFixed(1);
-          linePts += (i === 0 ? "M" : "L") + x + " " + y;
+          ptsAttr += (i > 0 ? " " : "") + x + "," + y;
         }
-        const areaPts = `${linePts} L${width} ${height} L0 ${height} Z`;
-        return `
-          <svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="display:inline-block;vertical-align:middle;overflow:visible;">
-            <defs>
-              <linearGradient id="${gradId}" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0%" stop-color="${stroke}" stop-opacity="0.22"/>
-                <stop offset="100%" stop-color="${stroke}" stop-opacity="0.01"/>
-              </linearGradient>
-            </defs>
-            <path d="${areaPts}" fill="url(#${gradId})"/>
-            <path d="${linePts}" fill="none" stroke="${stroke}" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-          </svg>
-        `;
+        return `<svg width="${width}" height="${height}" viewBox="0 0 ${width} ${height}" style="display:inline-block;vertical-align:middle;"><polygon points="0,${height} ${ptsAttr} ${width},${height}" fill="${stroke}" fill-opacity="0.12"/><polyline points="${ptsAttr}" fill="none" stroke="${stroke}" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
       }
 
       let loadedKeys = new Set();
@@ -978,8 +986,8 @@
         syncUniverseUi();
 
         const snap = sectionCache[currentIndex];
-        const ageMs = snap && snap.loadedAt ? (Date.now() - snap.loadedAt) : Infinity;
         if (snap && snap.loadedKeys && snap.loadedKeys.size > 0) {
+          // Optimistically paint last view while ALWAYS fetching live Upstox data (<1s, zero cache hold)
           store = snap.store;
           loadedKeys = snap.loadedKeys;
           if (snap.marketRegime) {
@@ -990,10 +998,6 @@
           if (ut && snap.lastUpdated) ut.textContent = snap.lastUpdated;
           updateMainBadges();
           scheduleRenderView();
-          if (snap.ready && ageMs < 300000) {
-            checkCacheProgress(false);
-            return;
-          }
         } else {
           store = createEmptyStore();
           loadedKeys = new Set();
@@ -1021,11 +1025,22 @@
           if (el4 && uc.midsmall400 != null) el4.textContent = `(${uc.midsmall400})`;
         }
 
-        isCacheWarming = !res.ready || res.bg_active;
-        if (!res.ready && banner && fill && pctText) {
+        const tokenMissing = res.upstox_enabled === false;
+        isCacheWarming = (!res.ready || res.bg_active) && !tokenMissing;
+        if (tokenMissing && banner && fill && pctText) {
           banner.classList.remove("hidden");
           if (bannerLbl) {
-            bannerLbl.textContent = `Downloading ${getSectionTitle(currentIndex)} OHLCV data...`;
+            const diagMsg = (res.upstox_diag && res.upstox_diag.message)
+              ? res.upstox_diag.message
+              : "UPSTOX_ANALYTICS_TOKEN not set on server. Set token to stream live NSE quotes.";
+            bannerLbl.textContent = diagMsg;
+          }
+          fill.style.width = "0%";
+          pctText.textContent = "Token Required";
+        } else if (!res.ready && banner && fill && pctText) {
+          banner.classList.remove("hidden");
+          if (bannerLbl) {
+            bannerLbl.textContent = `Loading ${getSectionTitle(currentIndex)} history via Upstox API...`;
           }
           fill.style.width = `${res.pct}%`;
           pctText.textContent = `${res.cached}/${res.total} (${res.pct}%)`;
@@ -1039,23 +1054,21 @@
           const failCnt = (res.perm_failed || 0) + (res.transient_failed || 0);
           const parts = [`Loaded: ${res.cached}/${res.total}`];
           if (res.liq_eligible != null) parts.push(`Eligible: ${res.liq_eligible}`);
-          const uLive = (res.feed_breakdown && res.feed_breakdown.upstox) ? res.feed_breakdown.upstox : 0;
-          const yLive = (res.feed_breakdown && res.feed_breakdown.yahoo) ? res.feed_breakdown.yahoo : 0;
+          const lat = Number(res.live_latency_ms || 0);
           if (res.upstox_enabled) {
-            parts.push(uLive > 0 ? `Feed: Upstox (${uLive})` : `Feed: Upstox`);
+            parts.push(lat > 0 ? `Upstox Live \u2022 ${Math.round(lat)} ms` : `Upstox API v3 (No Cache)`);
           } else {
-            parts.push(yLive > 0 ? `Feed: Y Finance (${yLive})` : `Feed: Y Finance`);
+            parts.push(`Upstox Token Required`);
           }
-          if (failCnt > 0) parts.push(`Failed/Retry: ${failCnt}`);
-          funnelEl.textContent = parts.join(" • ");
+          if (failCnt > 0) parts.push(`Retry: ${failCnt}`);
+          funnelEl.textContent = parts.join(" \u2022 ");
           const feedStats = res.upstox_stats || {};
-          const feedNote = res.data_feed
-            ? ` | Feed: ${res.data_feed} (Upstox=${uLive}, Yahoo=${yLive}, OHLC batches=${feedStats.batch_ohlc_calls || 0}, Hist hits=${feedStats.hist_hits || 0}, Keys=${feedStats.instruments_count || 0})`
-            : "";
+          const uLive = (res.feed_breakdown && res.feed_breakdown.upstox) ? res.feed_breakdown.upstox : 0;
+          const feedNote = ` | Feed: Upstox v3 Live (Upstox=${uLive}, OHLC batches=${feedStats.batch_ohlc_calls || 0}, Hist hits=${feedStats.hist_hits || 0}, Keys=${feedStats.instruments_count || 0})`;
           if (res.perm_failed_sample && res.perm_failed_sample.length > 0) {
-            funnelEl.title = `Sample no-data tickers: ${res.perm_failed_sample.join(", ")}${feedNote}`;
+            funnelEl.title = `Sample unmapped tickers: ${res.perm_failed_sample.join(", ")}${feedNote}`;
           } else {
-            funnelEl.title = `NSE stocks cached & eligible after scanner strategy & liquidity rules (CMP >= ₹30 and 20D avg turnover >= ₹2 Cr)${feedNote}`;
+            funnelEl.title = `Upstox API v3 live quotes (zero live quote cache; CMP >= Rs 30, 20D turnover >= Rs 2 Cr)${feedNote}`;
           }
         }
       }
@@ -1065,106 +1078,57 @@
         if (typeof res.upstox_available === "boolean") {
           upstoxAvailable = res.upstox_available;
         }
-        const srvSource = String(
-          res.active_source || (res.upstox_enabled ? "upstox" : "yfinance")
-        ).toLowerCase();
-        if (!isSwitchingFeed && (srvSource === "upstox" || srvSource === "yfinance")) {
-          activeDataSource = srvSource;
-        }
-
+        activeDataSource = "upstox";
         const upBtn = document.getElementById("tabFeedUpstox");
-        const yfBtn = document.getElementById("tabFeedYfinance");
-        const upActive = activeDataSource === "upstox";
-        const yfActive = activeDataSource === "yfinance";
+        // Commented out Y Finance toggle sync:
+        // const yfBtn = document.getElementById("tabFeedYfinance");
         if (upBtn) {
-          upBtn.classList.toggle("active", upActive);
-          upBtn.setAttribute("aria-selected", upActive ? "true" : "false");
+          upBtn.classList.add("active");
+          upBtn.setAttribute("aria-selected", "true");
           upBtn.classList.toggle("opacity-50", !upstoxAvailable);
           const diagMsg = (res.upstox_diag && res.upstox_diag.message) ? res.upstox_diag.message : "";
           upBtn.title = upstoxAvailable
-            ? "Fetch quotes & candles via Upstox API v3 and scan stocks"
-            : (diagMsg || "Upstox token not configured or invalid on server (click to inspect)");
-        }
-        if (yfBtn) {
-          yfBtn.classList.toggle("active", yfActive);
-          yfBtn.setAttribute("aria-selected", yfActive ? "true" : "false");
+            ? "Live quotes & historical candles via Upstox API v3 (<1s, zero cache)"
+            : (diagMsg || "Upstox token not configured or invalid on server");
         }
       }
 
+      window.toggleAutoLive = function() {
+        autoLiveEnabled = !autoLiveEnabled;
+        const btn = document.getElementById("btnAutoLive");
+        const dot = document.getElementById("autoLiveDot");
+        if (btn) {
+          btn.classList.toggle("active", autoLiveEnabled);
+          const spans = btn.querySelectorAll("span");
+          if (spans.length >= 2) spans[1].textContent = autoLiveEnabled ? "Auto Live: ON (15s)" : "Auto Live: OFF";
+        }
+        if (dot) dot.style.background = autoLiveEnabled ? "#089981" : "#9ca3af";
+        if (autoLiveTimer) {
+          clearInterval(autoLiveTimer);
+          autoLiveTimer = null;
+        }
+        if (autoLiveEnabled) {
+          loadAllData(false, false);
+          autoLiveTimer = setInterval(() => {
+            if (!document.hidden && !isBootstrapInFlight) {
+              loadAllData(false, false);
+            }
+          }, 15000);
+        }
+      };
+
       window.selectDataFeed = async function(target) {
         const norm = String(target || "").trim().toLowerCase();
-        if (norm !== "upstox" && norm !== "yfinance") return;
-        if (isSwitchingFeed) return;
-
-        const prevSource = activeDataSource;
-        const idxKey = currentIndex;
-        const funnelEl = document.getElementById("cacheFunnelText");
-        const updateText = document.getElementById("lastUpdatedText");
-        const upBtn = document.getElementById("tabFeedUpstox");
-        const yfBtn = document.getElementById("tabFeedYfinance");
-
+        // Y Finance feed commented out — Upstox live fetch runs directly (<1s, zero cache)
+        if (norm !== "upstox" || isSwitchingFeed) return;
         isSwitchingFeed = true;
-        stalledWarmupRetries = 0;
-        activeDataSource = norm;
-        if (upBtn) {
-          upBtn.classList.toggle("active", norm === "upstox");
-          upBtn.setAttribute("aria-selected", norm === "upstox" ? "true" : "false");
-          upBtn.classList.add("opacity-60", "pointer-events-none");
-        }
-        if (yfBtn) {
-          yfBtn.classList.toggle("active", norm === "yfinance");
-          yfBtn.setAttribute("aria-selected", norm === "yfinance" ? "true" : "false");
-          yfBtn.classList.add("opacity-60", "pointer-events-none");
-        }
-        if (updateText) {
-          updateText.textContent = norm === "upstox" ? "Switching to Upstox..." : "Switching to Y Finance...";
-        }
-        if (funnelEl) {
-          funnelEl.textContent = norm === "upstox" ? "Feed: Switching to Upstox..." : "Feed: Switching to Y Finance...";
-        }
-
+        const upBtn = document.getElementById("tabFeedUpstox");
+        if (upBtn) upBtn.classList.add("opacity-60", "pointer-events-none");
         try {
-          const resp = await fetch("/api/data-source", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ source: norm, index: idxKey }),
-          });
-          const data = await resp.json().catch(() => ({}));
-          if (!resp.ok || !data || !data.ok) {
-            activeDataSource = prevSource;
-            syncDataFeedUi(
-              data && data.cache_status
-                ? data.cache_status
-                : { active_source: prevSource, upstox_available: upstoxAvailable }
-            );
-            alert((data && data.error) || "Failed to switch market data source.");
-            return;
-          }
-
-          activeDataSource = data.active_source || norm;
-          Object.keys(sectionCache).forEach(k => delete sectionCache[k]);
-          store = createEmptyStore();
-          loadedKeys.clear();
-          chartCache.clear();
-          if (data.cache_status) {
-            syncCacheTelemetry(data.cache_status);
-          } else {
-            syncDataFeedUi(data);
-          }
-
-          const shouldRefresh = Boolean(data.section_warm);
-          isSwitchingFeed = false;
-          await loadAllData(shouldRefresh, false);
-        } catch (err) {
-          console.error("Feed switch error:", err);
-          activeDataSource = prevSource;
-          syncDataFeedUi({ active_source: prevSource, upstox_available: upstoxAvailable });
-          if (updateText) updateText.textContent = "Switch failed";
+          await loadAllData(false, false);
         } finally {
           isSwitchingFeed = false;
           if (upBtn) upBtn.classList.remove("opacity-60", "pointer-events-none");
-          if (yfBtn) yfBtn.classList.remove("opacity-60", "pointer-events-none");
-          syncDataFeedUi({ active_source: activeDataSource, upstox_available: upstoxAvailable });
         }
       };
 
@@ -1173,14 +1137,21 @@
       async function checkCacheProgress(allowReload = true) {
         try {
           const reqIdx = currentIndex;
-          const srcParam = activeDataSource ? `&source=${encodeURIComponent(activeDataSource)}` : "";
-          const res = await fetch(`/api/cache-status?index=${reqIdx}${srcParam}`).then(r => r.json());
+          const res = await fetch(`/api/cache-status?index=${reqIdx}&_t=${Date.now()}`).then(r => r.json());
           if (!res || reqIdx !== currentIndex) return;
 
           const wasWarming = isCacheWarming;
           const becameMetaReady = !lastMetaReady && Boolean(res.meta_ready);
           lastMetaReady = Boolean(res.meta_ready);
           syncCacheTelemetry(res);
+
+          if (!res.upstox_enabled) {
+            if (cacheCheckTimer) {
+              clearInterval(cacheCheckTimer);
+              cacheCheckTimer = null;
+            }
+            return;
+          }
 
           if (res.ready && !res.bg_active) {
             stalledWarmupRetries = 0;
@@ -1213,7 +1184,7 @@
           } else if (
             allowReload
             && !isBootstrapInFlight
-            && (becameMetaReady || (res.cached - lastObservedCached >= 150))
+            && (becameMetaReady || (res.cached - lastObservedCached >= 120))
           ) {
             lastObservedCached = res.cached;
             delete sectionCache[reqIdx];
@@ -1304,7 +1275,6 @@
         }
 
         const refreshParam = forceRefresh ? "&refresh=1" : "";
-        const srcParam = activeDataSource ? `&source=${encodeURIComponent(activeDataSource)}` : "";
         if (forceRefresh) {
           loadedKeys.clear();
           chartCache.clear();
@@ -1313,7 +1283,7 @@
         try {
           if (STD_PATTERN_ENDPOINTS[activeSection]) {
             const ep = STD_PATTERN_ENDPOINTS[activeSection];
-            const res = await fetch(`${ep}?index=${currentIndex}&timeframe=${tf}${refreshParam}${srcParam}`).then(r => r.json());
+            const res = await fetch(`${ep}?index=${currentIndex}&timeframe=${tf}${refreshParam}&_t=${Date.now()}`).then(r => r.json());
             if (res) {
               store[activeSection][tf].confirmed = res.confirmed || [];
               store[activeSection][tf].forming = res.forming || [];
@@ -1321,7 +1291,7 @@
               if (res.last_updated && updateText) updateText.textContent = res.last_updated;
             }
           } else if (activeSection === "symmetrical") {
-            const res = await fetch(`/api/scanner/triangles?index=${currentIndex}&timeframe=${tf}${refreshParam}${srcParam}`).then(r => r.json());
+            const res = await fetch(`/api/scanner/triangles?index=${currentIndex}&timeframe=${tf}${refreshParam}&_t=${Date.now()}`).then(r => r.json());
             if (res) {
               store.symmetrical[tf].confirmed = res.symmetrical_confirmed || [];
               store.symmetrical[tf].forming = res.symmetrical_pre || [];
@@ -1329,7 +1299,7 @@
               if (res.last_updated && updateText) updateText.textContent = res.last_updated;
             }
           } else if (activeSection === "pole_and_flag") {
-            const res = await fetch(`/api/scanner/pole_and_flag?index=${currentIndex}&timeframe=${tf}${refreshParam}${srcParam}`).then(r => r.json());
+            const res = await fetch(`/api/scanner/pole_and_flag?index=${currentIndex}&timeframe=${tf}${refreshParam}&_t=${Date.now()}`).then(r => r.json());
             if (res) {
               store.pole_and_flag[tf].confirmed = res.confirmed_breakouts || [];
               store.pole_and_flag[tf].forming = res.pre_breakouts || [];
@@ -1337,7 +1307,7 @@
               if (res.last_updated && updateText) updateText.textContent = res.last_updated;
             }
           } else if (activeSection === "ma44") {
-            const res = await fetch(`/api/scanner/44ma?index=${currentIndex}&rising_only=1&green_only=1${refreshParam}${srcParam}`).then(r => r.json());
+            const res = await fetch(`/api/scanner/44ma?index=${currentIndex}&rising_only=1&green_only=1${refreshParam}&_t=${Date.now()}`).then(r => r.json());
             if (res && res.results) {
               hydrateMa44Results(res.results);
               loadedKeys.add(`ma44_daily_${currentIndex}`);
@@ -1359,7 +1329,7 @@
           if (tbody) tbody.style.opacity = "1";
           if (refreshBtn) {
             refreshBtn.classList.remove("opacity-50", "pointer-events-none");
-            refreshBtn.textContent = "Refresh";
+            refreshBtn.textContent = "Refresh Live";
           }
         }
       }
@@ -1367,7 +1337,6 @@
       async function loadAllData(forceRefresh = false, fullReload = false) {
         const myPreloadVer = ++preloadVersion;
         const idxKey = currentIndex;
-        const firstScope = (activeTimeframe === "weekly") ? "all" : "daily";
         const refreshParam = forceRefresh ? (fullReload ? "&refresh=1&full=1" : "&refresh=1") : "";
 
         if (bootstrapAbortCtrl) {
@@ -1391,27 +1360,27 @@
           topBar.classList.remove("opacity-0");
           topBar.classList.add("opacity-100");
         }
-        if (updateText) updateText.textContent = forceRefresh ? (fullReload ? "Reloading 5y..." : "Refreshing...") : "Loading...";
+        if (updateText && (forceRefresh || loadedKeys.size === 0)) {
+          updateText.textContent = fullReload ? "Reloading history..." : (forceRefresh ? "Fetching live..." : "Scanning...");
+        }
         if (refreshBtn && forceRefresh) {
           refreshBtn.classList.add("opacity-50", "pointer-events-none");
-          refreshBtn.textContent = fullReload ? "Reloading..." : "Refreshing...";
+          refreshBtn.textContent = fullReload ? "Reloading..." : "Fetching...";
         }
         if (tbody && loadedKeys.size === 0 && !tbody.querySelector("tr[onclick]")) {
-          tbody.innerHTML = `<tr><td colspan="13" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Scanning ${getSectionTitle(idxKey)} universe...</span></td></tr>`;
+          tbody.innerHTML = `<tr><td colspan="13" style="padding:3rem 0;text-align:center;color:var(--tv-blue);"><span class="animate-pulse">Fetching live Upstox OHLCV &amp; scanning ${getSectionTitle(idxKey)}...</span></td></tr>`;
         }
 
         try {
-          const srcParam = activeDataSource ? `&source=${encodeURIComponent(activeDataSource)}` : "";
-          const res = await fetch(`/api/bootstrap?index=${idxKey}&scope=${firstScope}${refreshParam}${srcParam}`, { signal: sig }).then(r => r.json());
+          // Single unified live request for Daily + Weekly + 44 MA (no cache, <1s live quotes)
+          const res = await fetch(`/api/bootstrap?index=${idxKey}&scope=all${refreshParam}&_t=${Date.now()}`, { signal: sig }).then(r => r.json());
           if (myPreloadVer !== preloadVersion || idxKey !== currentIndex) return;
-          if (forceRefresh) {
-            store = createEmptyStore();
-            loadedKeys.clear();
-          }
+          store = createEmptyStore();
+          loadedKeys.clear();
           applyBootstrapPayload(res, idxKey);
           sectionCache[idxKey] = {
             store,
-            loadedKeys,
+            loadedKeys: new Set(loadedKeys),
             lastUpdated: res?.last_updated || document.getElementById("lastUpdatedText")?.textContent || "—",
             ready: Boolean(res?.cache_status?.ready && !res?.cache_status?.bg_active),
             loadedAt: Date.now(),
@@ -1421,25 +1390,9 @@
           scheduleRenderView();
           if (res && res.cache_status) {
             lastMetaReady = Boolean(res.cache_status.meta_ready);
-            if (!res.cache_status.ready || res.cache_status.bg_active) {
+            if ((!res.cache_status.ready || res.cache_status.bg_active) && res.cache_status.upstox_enabled) {
               if (!cacheCheckTimer) cacheCheckTimer = setInterval(() => checkCacheProgress(true), 2500);
             }
-          }
-
-          if (firstScope === "daily") {
-            setTimeout(async () => {
-              if (myPreloadVer !== preloadVersion || idxKey !== currentIndex) return;
-              try {
-                const wRes = await fetch(`/api/bootstrap?index=${idxKey}&scope=weekly${srcParam}`, { signal: sig }).then(r => r.json());
-                if (myPreloadVer !== preloadVersion || idxKey !== currentIndex) return;
-                applyBootstrapPayload(wRes, idxKey);
-                if (sectionCache[idxKey]) {
-                  sectionCache[idxKey].loadedKeys = loadedKeys;
-                }
-                updateMainBadges();
-                if (activeTimeframe === "weekly") scheduleRenderView();
-              } catch (e) {}
-            }, 220);
           }
         } catch (e) {
           if (e && e.name === "AbortError") return;
@@ -1454,7 +1407,7 @@
             }
             if (refreshBtn) {
               refreshBtn.classList.remove("opacity-50", "pointer-events-none");
-              refreshBtn.textContent = "Refresh";
+              refreshBtn.textContent = "Refresh Live";
             }
           }
         }
@@ -1963,6 +1916,60 @@
         return t;
       }
 
+      let currentChartData = null;
+      let activeDrawTool = "cursor";
+      let drawDraftPoint = null;
+      let drawHoverPoint = null;
+      let redrawUserDrawingsFn = null;
+      const userDrawingsMap = new Map();
+
+      function syncDrawToolbarUi() {
+        document.querySelectorAll("#chartDrawToolbar [data-drawtool]").forEach(btn => {
+          btn.classList.toggle("active", btn.dataset.drawtool === activeDrawTool);
+        });
+        const overlay = document.getElementById("userDrawOverlayCanvas");
+        if (overlay) {
+          overlay.style.pointerEvents = (activeDrawTool === "cursor") ? "none" : "auto";
+          overlay.style.cursor = (activeDrawTool === "cursor") ? "default" : "crosshair";
+        }
+      }
+
+      window.setChartDrawTool = function(tool) {
+        activeDrawTool = tool || "cursor";
+        drawDraftPoint = null;
+        drawHoverPoint = null;
+        syncDrawToolbarUi();
+        if (redrawUserDrawingsFn) redrawUserDrawingsFn();
+      };
+
+      window.undoChartDrawing = function() {
+        if (!currentStockForModal) return;
+        const dk = `${currentStockForModal.toUpperCase()}_${currentModalTf}`;
+        const list = userDrawingsMap.get(dk);
+        if (list && list.length > 0) {
+          list.pop();
+        }
+        drawDraftPoint = null;
+        if (redrawUserDrawingsFn) redrawUserDrawingsFn();
+      };
+
+      window.clearChartDrawings = function() {
+        if (!currentStockForModal) return;
+        const dk = `${currentStockForModal.toUpperCase()}_${currentModalTf}`;
+        userDrawingsMap.delete(dk);
+        drawDraftPoint = null;
+        drawHoverPoint = null;
+        activeDrawTool = "cursor";
+        syncDrawToolbarUi();
+        if (redrawUserDrawingsFn) redrawUserDrawingsFn();
+      };
+
+      window.switchModalPattern = function(patternSec) {
+        if (!currentChartData || !currentStockForModal) return;
+        currentModalStrategy = patternSec;
+        renderChartPayload(currentChartData, currentStockForModal, currentModalTf, patternSec);
+      };
+
       window.openChartModal = async function(symbol, tf = null, strategyOverride = null) {
         currentStockForModal = symbol;
         const modalStrat = strategyOverride || activeSection;
@@ -2012,6 +2019,9 @@
           document.getElementById("modalStatusBadge").textContent = found.status || "Active";
         }
 
+        drawDraftPoint = null;
+        drawHoverPoint = null;
+        syncDrawToolbarUi();
         renderChartCanvas(symbol, reqTf, modalStrat, found);
       };
 
@@ -2025,61 +2035,119 @@
           chartInstance = null;
         }
         redrawTriangleOverlayFn = null;
+        redrawUserDrawingsFn = null;
+        currentChartData = null;
 
-        const key = `${symbol.toUpperCase()}_${tf}_${requestedSection}`;
-        let data = chartCache.get(key);
-        if (!data) {
-          container.innerHTML = `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.8125rem;color:var(--tv-muted);">Loading interactive chart...</div>`;
-          const chartUrl = `/api/chart/${encodeURIComponent(symbol)}?tf=${encodeURIComponent(tf)}&strategy=${encodeURIComponent(requestedSection)}`;
-          let lastErr = "Failed to load chart.";
-          for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-              const res = await fetch(chartUrl);
-              if (res.status === 401) {
-                window.location.href = "/login";
-                return;
-              }
-              const rawText = await res.text();
-              let parsed = null;
-              try { parsed = JSON.parse(rawText); } catch (_) { parsed = null; }
-              if (res.ok && parsed && parsed.candles) {
-                data = parsed;
-                chartCache.set(key, data);
-                break;
-              }
-              if (parsed && parsed.error) {
-                lastErr = parsed.error;
-                break;
-              }
-              lastErr = `Server returned HTTP ${res.status}.`;
-              if (res.status >= 500 && attempt === 0) {
-                await new Promise(r => setTimeout(r, 400));
-                continue;
-              }
-              break;
-            } catch (e) {
-              lastErr = (e && e.message) ? `Failed to load chart (${e.message}).` : "Failed to load chart.";
-              if (attempt === 0) {
-                await new Promise(r => setTimeout(r, 400));
-                continue;
-              }
+        container.innerHTML = `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.8125rem;color:var(--tv-muted);">Loading live Upstox chart...</div>`;
+        const patBar = document.getElementById("modalPatternBar");
+        if (patBar) patBar.innerHTML = "";
+
+        // Zero chart cache on live feed — always fetch live Upstox OHLC + patterns
+        const chartUrl = `/api/chart/${encodeURIComponent(symbol)}?tf=${encodeURIComponent(tf)}&strategy=${encodeURIComponent(requestedSection)}&_t=${Date.now()}`;
+        let data = null;
+        let lastErr = "Failed to load chart.";
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            const res = await fetch(chartUrl);
+            if (res.status === 401) {
+              window.location.href = "/login";
+              return;
             }
-          }
-          if (!data) {
-            if (currentStockForModal !== symbol || modal.classList.contains("hidden")) return;
-            container.innerHTML = `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.8125rem;color:var(--tv-red);">${lastErr}</div>`;
-            return;
+            const rawText = await res.text();
+            let parsed = null;
+            try { parsed = JSON.parse(rawText); } catch (_) { parsed = null; }
+            if (res.ok && parsed && parsed.candles) {
+              data = parsed;
+              break;
+            }
+            if (parsed && parsed.error) {
+              lastErr = parsed.error;
+              break;
+            }
+            lastErr = `Server returned HTTP ${res.status}.`;
+            if (res.status >= 500 && attempt === 0) {
+              await new Promise(r => setTimeout(r, 300));
+              continue;
+            }
+            break;
+          } catch (e) {
+            lastErr = (e && e.message) ? `Failed to load chart (${e.message}).` : "Failed to load chart.";
+            if (attempt === 0) {
+              await new Promise(r => setTimeout(r, 300));
+              continue;
+            }
           }
         }
 
         if (currentStockForModal !== symbol || modal.classList.contains("hidden")) return;
+        if (!data) {
+          container.innerHTML = `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.8125rem;color:var(--tv-red);">${lastErr}</div>`;
+          return;
+        }
+        currentChartData = data;
+        renderChartPayload(data, symbol, tf, requestedSection);
+      }
+
+      function renderChartPayload(data, symbol, tf, requestedSection) {
+        const container = document.getElementById("chartContainer");
+        const modal = document.getElementById("chartModal");
+        if (!container || currentStockForModal !== symbol || modal.classList.contains("hidden")) return;
+
+        if (chartInstance) {
+          chartInstance.remove();
+          chartInstance = null;
+        }
+        redrawTriangleOverlayFn = null;
+        redrawUserDrawingsFn = null;
+
         if (!data || !data.candles || data.candles.length === 0) {
           container.innerHTML = `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;font-size:0.8125rem;color:var(--tv-muted);">No candle data available.</div>`;
           return;
         }
 
+        const PAT_DEFS = [
+          { key: "ascending", field: "ascending_pattern", label: "Ascending" },
+          { key: "symmetrical", field: "symmetrical_pattern", label: "Symmetrical" },
+          { key: "falling_wedge", field: "falling_wedge_pattern", label: "Falling Wedge" },
+          { key: "downward_channel", field: "downward_channel_pattern", label: "Downward Channel" },
+          { key: "pole_and_flag", field: "pole_and_flag_pattern", label: "Pole & Flag" },
+        ];
+
+        let effectiveSection = requestedSection;
+        let pat = null;
+        const requestedDef = PAT_DEFS.find(d => d.key === requestedSection);
+        if (requestedDef && data[requestedDef.field]) {
+          pat = data[requestedDef.field];
+        } else if (requestedSection !== "ma44") {
+          for (const d of PAT_DEFS) {
+            if (data[d.field]) {
+              pat = data[d.field];
+              effectiveSection = d.key;
+              break;
+            }
+          }
+        }
+
+        const patBar = document.getElementById("modalPatternBar");
+        if (patBar) {
+          let pillsHtml = `<span style="color:var(--tv-muted);font-weight:600;margin-right:2px;">Overlays:</span>`;
+          let anyPat = false;
+          for (const d of PAT_DEFS) {
+            if (!data[d.field]) continue;
+            anyPat = true;
+            const isSel = (effectiveSection === d.key);
+            pillsHtml += `<button type="button" onclick="switchModalPattern('${d.key}')" class="tv-seg-btn ${isSel ? 'active' : ''}" style="font-size:0.7rem;padding:0.18rem 0.55rem;${isSel ? 'border:1px solid var(--tv-blue);' : ''}">${d.label}</button>`;
+          }
+          const isMaSel = (effectiveSection === "ma44" || !pat);
+          pillsHtml += `<button type="button" onclick="switchModalPattern('ma44')" class="tv-seg-btn ${isMaSel ? 'active' : ''}" style="font-size:0.7rem;padding:0.18rem 0.55rem;${isMaSel ? 'border:1px solid #f59e0b;' : ''}">44 MA Band</button>`;
+          if (!anyPat && requestedSection !== "ma44") {
+            pillsHtml += `<span style="color:var(--tv-light-muted);font-size:0.68rem;">(No active pattern on ${tf}; showing 44 MA)</span>`;
+          }
+          patBar.innerHTML = pillsHtml;
+        }
+
         container.innerHTML = "";
-        const chartH = container.clientHeight || Math.max(260, Math.min(450, Math.floor(window.innerHeight * 0.58)));
+        const chartH = container.clientHeight || Math.max(260, Math.min(440, Math.floor(window.innerHeight * 0.56)));
         const chart = LightweightCharts.createChart(container, {
           width: container.clientWidth || 720,
           height: chartH,
@@ -2126,7 +2194,6 @@
           lastValueVisible: false,
           priceLineVisible: false
         });
-        // Keep trendline drawings on chart without Upper/Lower Trendline text label clutter
         const upperLineSeries = chart.addLineSeries({
           color: "#2962ff",
           lineWidth: 2,
@@ -2162,6 +2229,7 @@
             color: (c.close >= c.open) ? "rgba(8, 153, 129, 0.35)" : "rgba(242, 54, 69, 0.32)",
           }))
         );
+
         let maPts = [];
         if (data.ma44_line && data.ma44_line.length > 0) {
           const rawMa = data.ma44_line.map(pt => ({ ...pt, time: toChartTime(pt.time) })).filter(pt => pt.time != null && pt.value != null);
@@ -2173,11 +2241,12 @@
           if (maPts.length > 0) ma44Series.setData(maPts);
         }
 
+        const showMaBand = (effectiveSection === "ma44" || !pat);
+        let maHPts = [];
         let hasMaHighPlot = false;
-        if (requestedSection === "ma44" && data.ma44_high_line && data.ma44_high_line.length > 0) {
+        if (showMaBand && data.ma44_high_line && data.ma44_high_line.length > 0) {
           const rawMaH = data.ma44_high_line.map(pt => ({ ...pt, time: toChartTime(pt.time) })).filter(pt => pt.time != null && pt.value != null);
           rawMaH.sort((a, b) => (a.time > b.time ? 1 : (a.time < b.time ? -1 : 0)));
-          const maHPts = [];
           for (const pt of rawMaH) {
             if (maHPts.length > 0 && maHPts[maHPts.length - 1].time === pt.time) maHPts[maHPts.length - 1] = pt;
             else maHPts.push(pt);
@@ -2191,20 +2260,9 @@
         document.getElementById("modalCompany").textContent = data.company || "";
         document.getElementById("modalCmp").textContent = `₹${fmt(data.cmp)}`;
 
-        let pat = null;
-        if (requestedSection === "ascending") pat = data.ascending_pattern;
-        else if (requestedSection === "symmetrical") pat = data.symmetrical_pattern;
-        else if (requestedSection === "falling_wedge") pat = data.falling_wedge_pattern;
-        else if (requestedSection === "downward_channel") pat = data.downward_channel_pattern;
-        else if (requestedSection === "pole_and_flag") pat = data.pole_and_flag_pattern;
-        if (!pat && requestedSection !== "ma44") {
-          pat = data.ascending_pattern || data.symmetrical_pattern || data.falling_wedge_pattern || data.downward_channel_pattern || data.pole_and_flag_pattern;
-        }
-
         const statusLabel = pat ? `${pat.pattern} - ${pat.status}` : (data.status_44ma || "44 MA Active");
         document.getElementById("modalStatusBadge").textContent = statusLabel;
 
-        // Update modal footer legend dynamically with shaded overlays, 44 MA band, pole & market context
         const legendEl = document.getElementById("modalLegendArea");
         if (legendEl) {
           let legendHtml = `
@@ -2220,16 +2278,17 @@
           if (hasMaHighPlot) {
             legendHtml += `
               <span class="flex items-center gap-2">
-                <span style="width:14px;border-top:2px dashed #f59e0b;display:inline-block;"></span>
-                <span>44 MA High</span>
+                <span style="width:14px;height:10px;background:rgba(245,158,11,0.16);border-top:2px dashed #f59e0b;border-bottom:2px solid #f23645;display:inline-block;"></span>
+                <span>44 MA Band</span>
               </span>
             `;
           }
           if (pat && pat.pole_overlay) {
+            const riseTxt = pat.pole_overlay.rise_pct != null ? ` (+${Number(pat.pole_overlay.rise_pct).toFixed(1)}%)` : "";
             legendHtml += `
               <span class="flex items-center gap-2">
                 <span style="width:14px;height:3px;background:#089981;border-radius:2px;display:inline-block;"></span>
-                <span>Bull Pole</span>
+                <span>Bull Pole${riseTxt}</span>
               </span>
             `;
           }
@@ -2239,6 +2298,7 @@
               symmetrical: "Symmetrical Triangle",
               falling_wedge: "Falling Wedge",
               downward_channel: "Downward Channel",
+              pole_and_flag: "Flag Channel",
             };
             const ovLabel = pat.triangle_overlay.label || labelMap[pat.triangle_overlay.kind] || "Chart Pattern";
             legendHtml += `
@@ -2264,6 +2324,9 @@
             if (mctx.vcp_tight) {
               legendHtml += `<span style="padding:1px 7px;border-radius:4px;background:#f3eefe;color:#6d28d9;font-weight:700;">VCP Tight</span>`;
             }
+          }
+          if (data.live_latency_ms > 0) {
+            legendHtml += `<span class="font-mono" style="padding:1px 6px;border-radius:4px;background:var(--tv-green-soft);color:var(--tv-green);font-weight:600;">Live ${Math.round(Number(data.live_latency_ms))}ms</span>`;
           }
           legendEl.innerHTML = legendHtml;
         }
@@ -2291,10 +2354,11 @@
         };
 
         const hasShadedTriangle = !!(pat && pat.triangle_overlay);
+        const ov = hasShadedTriangle ? pat.triangle_overlay : null;
         try {
-          if (!hasShadedTriangle) {
-            const upPts = pat && pat.upper_line_points ? sanitizeLinePts(pat.upper_line_points) : [];
-            const loPts = pat && pat.lower_line_points ? sanitizeLinePts(pat.lower_line_points) : [];
+          if (!hasShadedTriangle && pat) {
+            const upPts = pat.upper_line_points ? sanitizeLinePts(pat.upper_line_points) : [];
+            const loPts = pat.lower_line_points ? sanitizeLinePts(pat.lower_line_points) : [];
             if (upPts.length >= 2) upperLineSeries.setData(upPts);
             if (loPts.length >= 2) lowerLineSeries.setData(loPts);
           }
@@ -2305,6 +2369,19 @@
               { time: pat.pole_overlay.top_time, value: Number(pat.pole_overlay.top_price) },
             ]);
             if (polePts.length >= 2) poleLineSeries.setData(polePts);
+          }
+
+          // Draw breakout price line for ALL pattern strategies
+          const boLevel = (ov && ov.breakout_level != null) ? Number(ov.breakout_level) : (pat && pat.resistance_level != null ? Number(pat.resistance_level) : null);
+          if (pat && boLevel != null && isFinite(boLevel)) {
+            candleSeries.createPriceLine({
+              price: boLevel,
+              color: (ov && ov.stroke_color) ? ov.stroke_color : "#2962ff",
+              lineWidth: 1,
+              lineStyle: LightweightCharts.LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "BO",
+            });
           }
 
           if (pat && pat.overhead_resistance != null) {
@@ -2319,17 +2396,35 @@
             });
           }
 
+          // Show BREAKOUT / RETEST / 44MA markers on ALL patterns (fixed !hasShadedTriangle suppression)
           const markers = [];
           if (pat && pat.markers && pat.markers.length > 0) {
             pat.markers.forEach(m => {
               const mt = toChartTime(m.time);
               if (mt >= minCandleTime) markers.push({ ...m, time: mt });
             });
-          } else if (pat && pat.breakout_date && !hasShadedTriangle) {
+          } else if (pat && pat.breakout_date) {
             const bt = toChartTime(pat.breakout_date);
             if (bt >= minCandleTime) {
-              markers.push({ time: bt, position: "aboveBar", color: "#089981", shape: "arrowDown", text: "BREAKOUT", size: 2 });
+              const isRetest = String(pat.status || "").toLowerCase().includes("retest");
+              markers.push({
+                time: bt,
+                position: "aboveBar",
+                color: isRetest ? "#2962ff" : "#089981",
+                shape: "arrowDown",
+                text: isRetest ? "RETEST" : "BREAKOUT",
+                size: 1.5,
+              });
             }
+          } else if (!pat && showMaBand && chartCandles.length > 0 && data.status_44ma && data.status_44ma !== "Outside Band") {
+            markers.push({
+              time: chartCandles[chartCandles.length - 1].time,
+              position: "belowBar",
+              color: "#f59e0b",
+              shape: "arrowUp",
+              text: "44MA",
+              size: 1.5,
+            });
           }
           if (markers.length > 0) {
             markers.sort((a, b) => (a.time > b.time ? 1 : (a.time < b.time ? -1 : 0)));
@@ -2341,95 +2436,177 @@
 
         chart.timeScale().fitContent();
 
-        // Exact StockEdge-style Shaded Pattern Polygon locked natively to chart zoom/pan/scale frames
-        if (hasShadedTriangle) {
-          const ov = pat.triangle_overlay;
-          if (ov.breakout_level != null && ov.kind === "ascending") {
-            candleSeries.createPriceLine({
-              price: Number(ov.breakout_level),
-              color: ov.stroke_color,
-              lineWidth: 1,
-              lineStyle: LightweightCharts.LineStyle.Dashed,
-              axisLabelVisible: true,
-              title: "",
-            });
+        // Build exact timeline index mapping (identical to chartCandles index unless ma44 adds non-candle timestamps)
+        let timeToLogicalMap = null;
+        if (maPts.length > 0) {
+          const candleTimeSet = new Set(chartCandles.map(c => c.time));
+          const extraTimes = [];
+          for (const pt of maPts) {
+            if (!candleTimeSet.has(pt.time)) extraTimes.push(pt.time);
           }
+          if (extraTimes.length > 0) {
+            const mergedTimes = Array.from(new Set([...candleTimeSet, ...extraTimes])).sort((a, b) => (a > b ? 1 : (a < b ? -1 : 0)));
+            timeToLogicalMap = new Map();
+            mergedTimes.forEach((t, i) => timeToLogicalMap.set(t, i));
+          }
+        }
 
-          const tStartGoal = toChartTime(ov.start_time);
-          const tEndGoal = toChartTime(ov.end_time);
+        const findCandleIdx = (targetT) => {
+          const exact = chartCandles.findIndex(c => c.time === targetT);
+          if (exact >= 0) return exact;
+          for (let i = 0; i < chartCandles.length; i++) {
+            if (chartCandles[i].time >= targetT) return i;
+          }
+          return chartCandles.length - 1;
+        };
 
-          const findCandleIdx = (targetT) => {
-            const exact = chartCandles.findIndex(c => c.time === targetT);
-            if (exact >= 0) return exact;
-            for (let i = 0; i < chartCandles.length; i++) {
-              if (chartCandles[i].time >= targetT) return i;
-            }
-            return chartCandles.length - 1;
-          };
-          const startIdx = Math.max(0, findCandleIdx(tStartGoal));
-          const endIdx = Math.min(chartCandles.length - 1, Math.max(startIdx + 1, findCandleIdx(tEndGoal)));
-
-          // Build exact timeline index mapping (identical to chartCandles index unless ma44 adds non-candle timestamps)
-          let timeToLogicalMap = null;
-          if (maPts.length > 0) {
-            const candleTimeSet = new Set(chartCandles.map(c => c.time));
-            const extraTimes = [];
-            for (const pt of maPts) {
-              if (!candleTimeSet.has(pt.time)) extraTimes.push(pt.time);
-            }
-            if (extraTimes.length > 0) {
-              const mergedTimes = Array.from(new Set([...candleTimeSet, ...extraTimes])).sort((a, b) => (a > b ? 1 : (a < b ? -1 : 0)));
-              timeToLogicalMap = new Map();
-              mergedTimes.forEach((t, i) => timeToLogicalMap.set(t, i));
+        const resolveXForBar = (idx) => {
+          const clampedIdx = Math.max(0, Math.min(chartCandles.length - 1, idx));
+          const tsApi = chart.timeScale();
+          const tVal = chartCandles[clampedIdx].time;
+          const direct = tsApi.timeToCoordinate(tVal);
+          if (direct != null && isFinite(direct)) return direct;
+          if (typeof tsApi.logicalToCoordinate === "function") {
+            const logicalIdx = timeToLogicalMap ? (timeToLogicalMap.get(tVal) ?? clampedIdx) : clampedIdx;
+            const lx = tsApi.logicalToCoordinate(logicalIdx);
+            if (lx != null && isFinite(lx)) return lx;
+          }
+          let iA = -1, xA = null, iB = -1, xB = null;
+          for (let k = 0; k < chartCandles.length; k++) {
+            const xk = tsApi.timeToCoordinate(chartCandles[k].time);
+            if (xk != null && isFinite(xk)) {
+              if (iA < 0) { iA = k; xA = xk; }
+              iB = k; xB = xk;
             }
           }
+          if (iA >= 0 && iB > iA) {
+            return xA + (clampedIdx - iA) * ((xB - xA) / (iB - iA));
+          }
+          return null;
+        };
 
-          const resolveXForBar = (idx) => {
-            const clampedIdx = Math.max(0, Math.min(chartCandles.length - 1, idx));
-            const tsApi = chart.timeScale();
-            const tVal = chartCandles[clampedIdx].time;
-            const direct = tsApi.timeToCoordinate(tVal);
-            if (direct != null && isFinite(direct)) return direct;
+        const resolveXForTime = (tVal) => resolveXForBar(findCandleIdx(tVal));
 
-            // Exact off-screen X via Lightweight Charts' internal logical spacing (no coordinateToLogical rounding drift)
-            if (typeof tsApi.logicalToCoordinate === "function") {
-              const logicalIdx = timeToLogicalMap ? (timeToLogicalMap.get(tVal) ?? clampedIdx) : clampedIdx;
-              const lx = tsApi.logicalToCoordinate(logicalIdx);
-              if (lx != null && isFinite(lx)) return lx;
+        // Pre-index touches & pole points cleanly
+        const allTouches = [];
+        if (pat) {
+          for (const pt of (pat.upper_touches || [])) {
+            const pVal = pt.price != null ? pt.price : pt.value;
+            if (pt && pt.time != null && pVal != null) {
+              allTouches.push({ idx: findCandleIdx(toChartTime(pt.time)), price: Number(pVal), side: "upper" });
             }
-
-            let iA = -1, xA = null, iB = -1, xB = null;
-            for (let k = 0; k < chartCandles.length; k++) {
-              const xk = tsApi.timeToCoordinate(chartCandles[k].time);
-              if (xk != null && isFinite(xk)) {
-                if (iA < 0) { iA = k; xA = xk; }
-                iB = k; xB = xk;
-              }
+          }
+          for (const pt of (pat.lower_touches || [])) {
+            const pVal = pt.price != null ? pt.price : pt.value;
+            if (pt && pt.time != null && pVal != null) {
+              allTouches.push({ idx: findCandleIdx(toChartTime(pt.time)), price: Number(pVal), side: "lower" });
             }
-            if (iA >= 0 && iB > iA) {
-              return xA + (clampedIdx - iA) * ((xB - xA) / (iB - iA));
+          }
+        }
+        const poleSpec = (pat && pat.pole_overlay && pat.pole_overlay.base_time && pat.pole_overlay.top_time)
+          ? {
+              baseIdx: findCandleIdx(toChartTime(pat.pole_overlay.base_time)),
+              topIdx: findCandleIdx(toChartTime(pat.pole_overlay.top_time)),
+              basePrice: Number(pat.pole_overlay.base_price),
+              topPrice: Number(pat.pole_overlay.top_price),
+              risePct: pat.pole_overlay.rise_pct,
             }
-            return null;
-          };
+          : null;
 
-          const computePolyCoords = () => {
+        // Pre-index 44 MA band map if active
+        const maBandIndices = [];
+        if (hasMaHighPlot && maPts.length > 0 && maHPts.length > 0) {
+          const highMap = new Map(maHPts.map(p => [p.time, p.value]));
+          for (const p of maPts) {
+            const hv = highMap.get(p.time);
+            if (hv != null) {
+              maBandIndices.push({ idx: findCandleIdx(p.time), lowV: Number(p.value), highV: Number(hv) });
+            }
+          }
+        }
+
+        const startIdx = hasShadedTriangle ? Math.max(0, findCandleIdx(toChartTime(ov.start_time))) : 0;
+        const endIdx = hasShadedTriangle ? Math.min(chartCandles.length - 1, Math.max(startIdx + 1, findCandleIdx(toChartTime(ov.end_time)))) : 0;
+
+        const computeSceneCoords = () => {
+          let poly = null;
+          if (hasShadedTriangle) {
             const xS = resolveXForBar(startIdx);
             const xE = resolveXForBar(endIdx);
             const yUs = candleSeries.priceToCoordinate(Number(ov.upper_start));
             const yUe = candleSeries.priceToCoordinate(Number(ov.upper_end));
             const yLs = candleSeries.priceToCoordinate(Number(ov.lower_start));
             const yLe = candleSeries.priceToCoordinate(Number(ov.lower_end));
-            if ([xS, xE, yUs, yUe, yLs, yLe].some(v => v == null || !isFinite(v))) return null;
-            return { xS, xE, yUs, yUe, yLs, yLe };
-          };
+            if (![xS, xE, yUs, yUe, yLs, yLe].some(v => v == null || !isFinite(v))) {
+              poly = { xS, xE, yUs, yUe, yLs, yLe };
+            }
+          }
+          const touchCoords = [];
+          for (const tc of allTouches) {
+            const tx = resolveXForBar(tc.idx);
+            const ty = candleSeries.priceToCoordinate(tc.price);
+            if (tx != null && ty != null && isFinite(tx) && isFinite(ty)) {
+              touchCoords.push({ x: tx, y: ty, side: tc.side });
+            }
+          }
+          let poleCoords = null;
+          if (poleSpec) {
+            const bx = resolveXForBar(poleSpec.baseIdx);
+            const tx = resolveXForBar(poleSpec.topIdx);
+            const by = candleSeries.priceToCoordinate(poleSpec.basePrice);
+            const ty = candleSeries.priceToCoordinate(poleSpec.topPrice);
+            if (![bx, tx, by, ty].some(v => v == null || !isFinite(v))) {
+              poleCoords = { bx, by, tx, ty, risePct: poleSpec.risePct };
+            }
+          }
+          let bandCoords = null;
+          if (maBandIndices.length >= 2) {
+            bandCoords = [];
+            for (const bp of maBandIndices) {
+              const x = resolveXForBar(bp.idx);
+              const yl = candleSeries.priceToCoordinate(bp.lowV);
+              const yh = candleSeries.priceToCoordinate(bp.highV);
+              if (x != null && yl != null && yh != null && isFinite(x) && isFinite(yl) && isFinite(yh)) {
+                bandCoords.push({ x, yl, yh });
+              }
+            }
+            if (bandCoords.length < 2) bandCoords = null;
+          }
+          return { poly, touchCoords, poleCoords, bandCoords };
+        };
 
-          const paintPatternShape = (ctx, xS, xE, yUs, yUe, yLs, yLe, clipW, clipH, strokeScale = 1) => {
-            ctx.save();
+        const paintPatternShape = (ctx, scene, clipW, clipH, hpr = 1, vpr = 1) => {
+          if (!scene) return;
+          const strokeScale = (hpr + vpr) * 0.5;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, 0, clipW, clipH);
+          ctx.clip();
+
+          // 1. 44 MA shaded band (when in 44 MA view)
+          if (scene.bandCoords && scene.bandCoords.length >= 2) {
             ctx.beginPath();
-            ctx.rect(0, 0, clipW, clipH);
-            ctx.clip();
+            ctx.moveTo(scene.bandCoords[0].x * hpr, scene.bandCoords[0].yh * vpr);
+            for (let i = 1; i < scene.bandCoords.length; i++) {
+              ctx.lineTo(scene.bandCoords[i].x * hpr, scene.bandCoords[i].yh * vpr);
+            }
+            for (let i = scene.bandCoords.length - 1; i >= 0; i--) {
+              ctx.lineTo(scene.bandCoords[i].x * hpr, scene.bandCoords[i].yl * vpr);
+            }
+            ctx.closePath();
+            ctx.fillStyle = "rgba(245, 158, 11, 0.13)";
+            ctx.fill();
+          }
 
-            // Shaded polygon fill
+          // 2. Shaded Triangle / Wedge / Channel / Flag polygon & borders
+          if (scene.poly && ov) {
+            const xS = scene.poly.xS * hpr;
+            const xE = scene.poly.xE * hpr;
+            const yUs = scene.poly.yUs * vpr;
+            const yUe = scene.poly.yUe * vpr;
+            const yLs = scene.poly.yLs * vpr;
+            const yLe = scene.poly.yLe * vpr;
+
             ctx.beginPath();
             ctx.moveTo(xS, yUs);
             ctx.lineTo(xE, yUe);
@@ -2439,7 +2616,6 @@
             ctx.fillStyle = ov.fill_color;
             ctx.fill();
 
-            // Subtle vertical left/right boundary edges (StockEdge outline)
             ctx.save();
             ctx.strokeStyle = ov.stroke_color;
             ctx.globalAlpha = 0.25;
@@ -2452,54 +2628,97 @@
             ctx.stroke();
             ctx.restore();
 
-            // Crisp upper & lower trendline borders
             ctx.strokeStyle = ov.stroke_color;
-            ctx.lineWidth = 1.75 * strokeScale;
+            ctx.lineWidth = 1.85 * strokeScale;
             ctx.beginPath();
             ctx.moveTo(xS, yUs);
             ctx.lineTo(xE, yUe);
             ctx.moveTo(xS, yLs);
             ctx.lineTo(xE, yLe);
             ctx.stroke();
+          }
 
-            ctx.restore();
-          };
+          // 3. Bull Pole endpoint markers & +% badge
+          if (scene.poleCoords) {
+            const bx = scene.poleCoords.bx * hpr;
+            const by = scene.poleCoords.by * vpr;
+            const tx = scene.poleCoords.tx * hpr;
+            const ty = scene.poleCoords.ty * vpr;
+            ctx.strokeStyle = "#089981";
+            ctx.lineWidth = 2.5 * strokeScale;
+            ctx.beginPath();
+            ctx.moveTo(bx, by);
+            ctx.lineTo(tx, ty);
+            ctx.stroke();
 
+            for (const [cx, cy] of [[bx, by], [tx, ty]]) {
+              ctx.beginPath();
+              ctx.arc(cx, cy, 4 * strokeScale, 0, Math.PI * 2);
+              ctx.fillStyle = "#089981";
+              ctx.fill();
+              ctx.lineWidth = 1.5 * strokeScale;
+              ctx.strokeStyle = "#ffffff";
+              ctx.stroke();
+            }
+            if (scene.poleCoords.risePct != null) {
+              const badgeTxt = `Pole +${Number(scene.poleCoords.risePct).toFixed(1)}%`;
+              ctx.font = `700 ${Math.round(11 * strokeScale)}px Inter, sans-serif`;
+              const tw = ctx.measureText(badgeTxt).width;
+              const px = tx - tw / 2 - 5 * strokeScale;
+              const py = Math.max(4 * vpr, ty - 22 * vpr);
+              ctx.fillStyle = "#089981";
+              ctx.fillRect(px, py, tw + 10 * strokeScale, 16 * vpr);
+              ctx.fillStyle = "#ffffff";
+              ctx.fillText(badgeTxt, px + 5 * strokeScale, py + 12 * vpr);
+            }
+          }
+
+          // 4. Pivot Touch Dots (upper & lower trendline touches)
+          const touchStroke = (ov && ov.stroke_color) ? ov.stroke_color : "#2962ff";
+          for (const tc of (scene.touchCoords || [])) {
+            const x = tc.x * hpr;
+            const y = tc.y * vpr;
+            ctx.beginPath();
+            ctx.arc(x, y, 3.6 * strokeScale, 0, Math.PI * 2);
+            ctx.fillStyle = tc.side === "upper" ? touchStroke : "#ff9800";
+            ctx.fill();
+            ctx.lineWidth = 1.4 * strokeScale;
+            ctx.strokeStyle = "#ffffff";
+            ctx.stroke();
+          }
+
+          ctx.restore();
+        };
+
+        if (hasShadedTriangle || hasMaHighPlot || poleSpec || allTouches.length > 0) {
           if (typeof candleSeries.attachPrimitive === "function") {
-            let cachedCoords = null;
+            let cachedScene = null;
             const primitiveRenderer = {
               draw: (target) => {
-                const coords = computePolyCoords() || cachedCoords;
-                if (!coords || typeof target.useBitmapCoordinateSpace !== "function") return;
+                const scene = computeSceneCoords() || cachedScene;
+                if (!scene || typeof target.useBitmapCoordinateSpace !== "function") return;
                 target.useBitmapCoordinateSpace((scope) => {
-                  const hpr = scope.horizontalPixelRatio || 1;
-                  const vpr = scope.verticalPixelRatio || 1;
-                  const scale = (hpr + vpr) * 0.5;
                   paintPatternShape(
                     scope.context,
-                    coords.xS * hpr,
-                    coords.xE * hpr,
-                    coords.yUs * vpr,
-                    coords.yUe * vpr,
-                    coords.yLs * vpr,
-                    coords.yLe * vpr,
+                    scene,
                     scope.bitmapSize.width,
                     scope.bitmapSize.height,
-                    scale,
+                    scope.horizontalPixelRatio || 1,
+                    scope.verticalPixelRatio || 1,
                   );
                 });
               },
             };
             const primitivePaneView = {
               zOrder: () => "bottom",
-              update: () => { cachedCoords = computePolyCoords(); },
+              update: () => { cachedScene = computeSceneCoords(); },
               renderer: () => primitiveRenderer,
             };
             const shadedPrimitive = {
               attached: ({ requestUpdate }) => {
                 if (typeof requestUpdate === "function") requestUpdate();
               },
-              detached: () => { cachedCoords = null; },
+              detached: () => { cachedScene = null; },
               updateAllViews: () => { primitivePaneView.update(); },
               paneViews: () => [primitivePaneView],
             };
@@ -2516,10 +2735,10 @@
             overlayCanvas.style.zIndex = "4";
             container.appendChild(overlayCanvas);
 
-            const drawTriangleFallback = () => {
+            const drawPatternFallback = () => {
               if (chartInstance !== chart || !overlayCanvas.isConnected) return;
               const cssW = container.clientWidth || 720;
-              const cssH = container.clientHeight || 450;
+              const cssH = container.clientHeight || 440;
               const dpr = window.devicePixelRatio || 1;
               if (overlayCanvas.width !== Math.round(cssW * dpr) || overlayCanvas.height !== Math.round(cssH * dpr)) {
                 overlayCanvas.width = Math.round(cssW * dpr);
@@ -2529,30 +2748,197 @@
               if (!ctx) return;
               ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
               ctx.clearRect(0, 0, cssW, cssH);
-
               const tsApi = chart.timeScale();
               const plotW = (typeof tsApi.width === "function" ? tsApi.width() : 0) || Math.max(100, cssW - 68);
               const tsH = (typeof tsApi.height === "function" ? tsApi.height() : 0) || 26;
               const plotH = Math.max(100, cssH - tsH);
-              const coords = computePolyCoords();
-              if (!coords) return;
-              paintPatternShape(ctx, coords.xS, coords.xE, coords.yUs, coords.yUe, coords.yLs, coords.yLe, plotW, plotH, 1);
+              paintPatternShape(ctx, computeSceneCoords(), plotW, plotH, 1, 1);
             };
-
             let ovRaf = null;
-            const scheduleRedraw = () => {
+            const schedulePatternRedraw = () => {
               if (ovRaf) cancelAnimationFrame(ovRaf);
-              ovRaf = requestAnimationFrame(drawTriangleFallback);
+              ovRaf = requestAnimationFrame(drawPatternFallback);
             };
-            redrawTriangleOverlayFn = scheduleRedraw;
-
-            chart.timeScale().subscribeVisibleLogicalRangeChange(scheduleRedraw);
-            chart.timeScale().subscribeVisibleTimeRangeChange(scheduleRedraw);
-            container.addEventListener("wheel", scheduleRedraw, { passive: true });
-            container.addEventListener("pointerup", scheduleRedraw, { passive: true });
-            requestAnimationFrame(() => requestAnimationFrame(drawTriangleFallback));
+            redrawTriangleOverlayFn = schedulePatternRedraw;
+            chart.timeScale().subscribeVisibleLogicalRangeChange(schedulePatternRedraw);
+            chart.timeScale().subscribeVisibleTimeRangeChange(schedulePatternRedraw);
+            requestAnimationFrame(() => requestAnimationFrame(drawPatternFallback));
           }
         }
+
+        // Interactive User Drawing Canvas Overlay (Trendline, Horiz Line, Box)
+        const userCanvas = document.createElement("canvas");
+        userCanvas.id = "userDrawOverlayCanvas";
+        userCanvas.style.position = "absolute";
+        userCanvas.style.top = "0";
+        userCanvas.style.left = "0";
+        userCanvas.style.width = "100%";
+        userCanvas.style.height = "100%";
+        userCanvas.style.zIndex = "6";
+        userCanvas.style.pointerEvents = (activeDrawTool === "cursor") ? "none" : "auto";
+        userCanvas.style.cursor = (activeDrawTool === "cursor") ? "default" : "crosshair";
+        container.appendChild(userCanvas);
+
+        const drawKey = `${symbol.toUpperCase()}_${tf}`;
+        const drawUserShapes = () => {
+          if (chartInstance !== chart || !userCanvas.isConnected) return;
+          const cssW = container.clientWidth || 720;
+          const cssH = container.clientHeight || 440;
+          const dpr = window.devicePixelRatio || 1;
+          if (userCanvas.width !== Math.round(cssW * dpr) || userCanvas.height !== Math.round(cssH * dpr)) {
+            userCanvas.width = Math.round(cssW * dpr);
+            userCanvas.height = Math.round(cssH * dpr);
+          }
+          const ctx = userCanvas.getContext("2d");
+          if (!ctx) return;
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          ctx.clearRect(0, 0, cssW, cssH);
+
+          const tsApi = chart.timeScale();
+          const plotW = (typeof tsApi.width === "function" ? tsApi.width() : 0) || Math.max(100, cssW - 68);
+          const tsH = (typeof tsApi.height === "function" ? tsApi.height() : 0) || 26;
+          const plotH = Math.max(100, cssH - tsH);
+
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(0, 0, plotW, plotH);
+          ctx.clip();
+
+          const toPx = (pt) => {
+            if (!pt) return null;
+            const x = tsApi.logicalToCoordinate(pt.logical);
+            const y = candleSeries.priceToCoordinate(pt.price);
+            if (x == null || y == null || !isFinite(x) || !isFinite(y)) return null;
+            return { x, y };
+          };
+
+          const items = (userDrawingsMap.get(drawKey) || []).slice();
+          if (drawDraftPoint && drawHoverPoint && (activeDrawTool === "trendline" || activeDrawTool === "rect")) {
+            items.push({ type: activeDrawTool, p1: drawDraftPoint, p2: drawHoverPoint, preview: true });
+          }
+
+          for (const d of items) {
+            if (d.type === "hline" && d.price != null) {
+              const y = candleSeries.priceToCoordinate(d.price);
+              if (y != null && isFinite(y)) {
+                ctx.save();
+                ctx.strokeStyle = "#ff9800";
+                ctx.lineWidth = 1.6;
+                ctx.setLineDash([5, 4]);
+                ctx.beginPath();
+                ctx.moveTo(0, y);
+                ctx.lineTo(plotW, y);
+                ctx.stroke();
+                ctx.fillStyle = "#ff9800";
+                const lbl = `₹${Number(d.price).toFixed(2)}`;
+                ctx.font = "600 10px Inter, sans-serif";
+                const w = ctx.measureText(lbl).width + 8;
+                ctx.fillRect(Math.max(4, plotW - w - 6), Math.max(2, y - 16), w, 14);
+                ctx.fillStyle = "#ffffff";
+                ctx.fillText(lbl, Math.max(8, plotW - w - 2), Math.max(12, y - 6));
+                ctx.restore();
+              }
+            } else if (d.type === "trendline") {
+              const a = toPx(d.p1);
+              const b = toPx(d.p2);
+              if (a && b) {
+                ctx.save();
+                ctx.strokeStyle = "#2962ff";
+                ctx.lineWidth = 2;
+                if (d.preview) ctx.setLineDash([4, 3]);
+                ctx.beginPath();
+                ctx.moveTo(a.x, a.y);
+                ctx.lineTo(b.x, b.y);
+                ctx.stroke();
+                for (const pt of [a, b]) {
+                  ctx.beginPath();
+                  ctx.arc(pt.x, pt.y, 3.5, 0, Math.PI * 2);
+                  ctx.fillStyle = "#2962ff";
+                  ctx.fill();
+                  ctx.strokeStyle = "#ffffff";
+                  ctx.lineWidth = 1.2;
+                  ctx.stroke();
+                }
+                ctx.restore();
+              }
+            } else if (d.type === "rect") {
+              const a = toPx(d.p1);
+              const b = toPx(d.p2);
+              if (a && b) {
+                const rx = Math.min(a.x, b.x);
+                const ry = Math.min(a.y, b.y);
+                const rw = Math.abs(b.x - a.x);
+                const rh = Math.abs(b.y - a.y);
+                ctx.save();
+                ctx.fillStyle = "rgba(41, 98, 255, 0.11)";
+                ctx.fillRect(rx, ry, rw, rh);
+                ctx.strokeStyle = "#2962ff";
+                ctx.lineWidth = 1.5;
+                if (d.preview) ctx.setLineDash([4, 3]);
+                ctx.strokeRect(rx, ry, rw, rh);
+                ctx.restore();
+              }
+            }
+          }
+          ctx.restore();
+        };
+
+        let drawRaf = null;
+        const scheduleUserDraw = () => {
+          if (drawRaf) cancelAnimationFrame(drawRaf);
+          drawRaf = requestAnimationFrame(drawUserShapes);
+        };
+        redrawUserDrawingsFn = scheduleUserDraw;
+
+        chart.timeScale().subscribeVisibleLogicalRangeChange(scheduleUserDraw);
+        chart.timeScale().subscribeVisibleTimeRangeChange(scheduleUserDraw);
+
+        const eventToPoint = (evt) => {
+          const rect = userCanvas.getBoundingClientRect();
+          const x = evt.clientX - rect.left;
+          const y = evt.clientY - rect.top;
+          const logical = chart.timeScale().coordinateToLogical(x);
+          const price = candleSeries.coordinateToPrice(y);
+          if (logical == null || price == null || !isFinite(logical) || !isFinite(price)) return null;
+          return { logical, price: Number(price) };
+        };
+
+        userCanvas.addEventListener("pointermove", (evt) => {
+          if (!drawDraftPoint || activeDrawTool === "cursor") return;
+          const pt = eventToPoint(evt);
+          if (pt) {
+            drawHoverPoint = pt;
+            scheduleUserDraw();
+          }
+        });
+
+        userCanvas.addEventListener("pointerdown", (evt) => {
+          if (evt.button !== 0 || activeDrawTool === "cursor") return;
+          const pt = eventToPoint(evt);
+          if (!pt) return;
+          const list = userDrawingsMap.get(drawKey) || [];
+          if (activeDrawTool === "hline") {
+            list.push({ type: "hline", price: pt.price });
+            userDrawingsMap.set(drawKey, list);
+            drawDraftPoint = null;
+            drawHoverPoint = null;
+            scheduleUserDraw();
+            return;
+          }
+          if (!drawDraftPoint) {
+            drawDraftPoint = pt;
+            drawHoverPoint = pt;
+            scheduleUserDraw();
+          } else {
+            list.push({ type: activeDrawTool, p1: drawDraftPoint, p2: pt });
+            userDrawingsMap.set(drawKey, list);
+            drawDraftPoint = null;
+            drawHoverPoint = null;
+            scheduleUserDraw();
+          }
+        });
+
+        requestAnimationFrame(() => requestAnimationFrame(drawUserShapes));
       }
 
       function closeModal() {
@@ -2563,6 +2949,10 @@
           chartInstance = null;
         }
         redrawTriangleOverlayFn = null;
+        redrawUserDrawingsFn = null;
+        drawDraftPoint = null;
+        drawHoverPoint = null;
+        currentChartData = null;
       }
 
       function openDebugger(sym = "", stratOverride = null) {
@@ -2586,6 +2976,7 @@
         document.getElementById("debugModal").classList.add("hidden");
         document.getElementById("debugModal").classList.remove("flex");
       }
+      window.closeDebugger = closeDebugger;
 
       async function runDiagnostics() {
         const sym = document.getElementById("debugSymbolInput").value.trim().toUpperCase();
@@ -2599,15 +2990,19 @@
         resBox.innerHTML = `Running diagnostics for <b>${sym}</b> on <b>${strat}</b> (${tf})...`;
 
         try {
-          const res = await fetch(`/api/debug/${encodeURIComponent(sym)}?strategy=${encodeURIComponent(strat)}&timeframe=${encodeURIComponent(tf)}`);
+          const res = await fetch(`/api/debug/${encodeURIComponent(sym)}?strategy=${encodeURIComponent(strat)}&timeframe=${encodeURIComponent(tf)}&_t=${Date.now()}`);
           const data = await res.json();
           if (data.error) {
             resBox.innerHTML = `<span style="color:var(--tv-red);font-weight:600;">Error: ${data.error}</span>`;
             return;
           }
 
+          const chartStrat = strat === "44ma" ? "ma44" : strat;
           let out = `<div style="display:flex;flex-direction:column;gap:0.5rem;">`;
+          out += `<div style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;flex-wrap:wrap;">`;
           out += `<div>Symbol: <b>${data.symbol}</b> (${data.company}) &bull; Bars: <b>${data.bars_analyzed}</b></div>`;
+          out += `<button type="button" onclick="closeDebugger(); openChartModal('${escHtml(data.symbol)}', '${tf}', '${escHtml(chartStrat)}');" class="tv-btn-chart">View Chart</button>`;
+          out += `</div>`;
           out += `<div>Strategy: <b style="color:var(--tv-blue);">${data.strategy}</b> &bull; Qualified: <b style="color:${data.qualified ? 'var(--tv-green)' : 'var(--tv-red)'};">${data.qualified ? 'YES' : 'NO'}</b></div>`;
 
           if (data.qualified && data.setup) {
@@ -2721,6 +3116,7 @@
 
         if (e.key === "Escape") {
           if (dbgOpen) closeDebugger();
+          else if (chtOpen && activeDrawTool !== "cursor") setChartDrawTool("cursor");
           else if (chtOpen) closeModal();
           return;
         }
@@ -2751,9 +3147,10 @@
         resizeTimer = setTimeout(() => {
           if (chartInstance) {
             const container = document.getElementById("chartContainer");
-            const rH = container.clientHeight || Math.max(260, Math.min(450, Math.floor(window.innerHeight * 0.58)));
+            const rH = container.clientHeight || Math.max(260, Math.min(440, Math.floor(window.innerHeight * 0.56)));
             chartInstance.applyOptions({ width: container.clientWidth, height: rH });
             if (redrawTriangleOverlayFn) redrawTriangleOverlayFn();
+            if (redrawUserDrawingsFn) redrawUserDrawingsFn();
           }
         }, 60);
       });

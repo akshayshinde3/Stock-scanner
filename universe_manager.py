@@ -11,26 +11,26 @@ Notes:
   - Uses ONLY local constituent lists (zero 2,200-stock NSE EQUITY_L.csv download).
   - Applies NO extra Market Cap or minimum share-volume rejection filters in Midcap/Smallcap/400;
     all existing scanner liquidity & strategy rules run unchanged.
-  - Background Yahoo Finance v7 quote lookup populates display Market Cap (INR Cr) for UI columns
-    for tracked tickers only, without ever blocking scanner startup or readiness.
+  - Background Yahoo Finance v7 quote lookup is disabled/commented out (Upstox-only mode;
+    no universe_meta_cache.json.gz disk cache reads/writes).
 """
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import gc
-import gzip
-import json
+# from concurrent.futures import ThreadPoolExecutor, as_completed
+# import gc
+# import gzip
+# import json
 import os
-import random
+# import random
 import threading
 import time
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-import requests
+# import requests
 
 DATA_DIR = os.path.dirname(os.path.abspath(__file__))
-PERSISTENT_DIR = "/data" if os.path.isdir("/data") else DATA_DIR
-META_CACHE_GZ_FILE = os.path.join(PERSISTENT_DIR, "universe_meta_cache.json.gz")
-META_FALLBACK_GZ_FILE = os.path.join(DATA_DIR, "universe_meta_cache.json.gz")
+# PERSISTENT_DIR = "/data" if os.path.isdir("/data") else DATA_DIR
+# META_CACHE_GZ_FILE = os.path.join(PERSISTENT_DIR, "universe_meta_cache.json.gz")
+# META_FALLBACK_GZ_FILE = os.path.join(DATA_DIR, "universe_meta_cache.json.gz")
 
 META_REFRESH_TTL_SEC = 12 * 3600.0
 META_RETRY_COOLDOWN_SEC = 300.0
@@ -741,334 +741,225 @@ def rebuild_classifications() -> None:
         _all_tracked_symbols = tracked
 
 
-def load_metadata_cache() -> bool:
-    """Loads persisted Yahoo display Market Cap metadata cache from disk if available."""
-    global _meta_last_updated_epoch
-    target = None
-    if os.path.exists(META_CACHE_GZ_FILE):
-        target = META_CACHE_GZ_FILE
-    elif os.path.exists(META_FALLBACK_GZ_FILE):
-        target = META_FALLBACK_GZ_FILE
-
-    if not target:
-        return False
-
-    try:
-        with gzip.open(target, "rt", encoding="utf-8") as f:
-            payload = json.load(f)
-        records = payload.get("symbols", {})
-        saved_epoch = float(payload.get("saved_at_epoch") or 0.0)
-        with _meta_lock:
-            for canon, rec in records.items():
-                if not isinstance(rec, dict):
-                    continue
-                c_key = canonical_symbol(canon)
-                if c_key not in _symbol_meta:
-                    continue
-                existing = _symbol_meta[c_key]
-                comp = BASE_COMPANY_NAMES.get(c_key) or rec.get("company") or existing.get("company") or f"{c_key} Ltd."
-                _symbol_meta[c_key] = {
-                    "symbol": str(existing.get("symbol") or rec.get("symbol") or c_key).upper(),
-                    "company": str(comp),
-                    "market_cap_cr": float(rec["market_cap_cr"]) if rec.get("market_cap_cr") is not None else None,
-                    "yf_avg_vol": float(rec["yf_avg_vol"]) if rec.get("yf_avg_vol") is not None else None,
-                    "yf_avg_vol_10d": float(rec["yf_avg_vol_10d"]) if rec.get("yf_avg_vol_10d") is not None else None,
-                    "source": rec.get("source", "cache"),
-                }
-            _meta_last_updated_epoch = saved_epoch
-            rebuild_classifications()
-        print(
-            f"Loaded index metadata cache ({len(_symbol_meta)} symbols; "
-            f"Midcap150_excl={len(_classified_midcap)}, Smallcap250_excl={len(_classified_smallcap)}, "
-            f"MidSmall400_excl={len(_classified_midsmall400)})."
-        )
-        return True
-    except Exception as exc:
-        print(f"Warning: Could not load metadata cache ({exc})")
-        return False
-
-
-def save_metadata_cache() -> None:
-    """Atomically saves universe display metadata cache to disk."""
-    with _meta_lock:
-        snapshot = {k: dict(v) for k, v in _symbol_meta.items()}
-        saved_epoch = _meta_last_updated_epoch or time.time()
-
-    payload = {
-        "schema_v": 2,
-        "saved_at_epoch": saved_epoch,
-        "symbols": snapshot,
-    }
-    target_path = META_CACHE_GZ_FILE if os.path.isdir(PERSISTENT_DIR) else META_FALLBACK_GZ_FILE
-    tmp_path = target_path + ".tmp"
-    try:
-        with gzip.open(tmp_path, "wt", compresslevel=1, encoding="utf-8") as f:
-            json.dump(payload, f, separators=(",", ":"))
-        if os.path.exists(target_path):
-            os.replace(tmp_path, target_path)
-        else:
-            os.rename(tmp_path, target_path)
-    except Exception as exc:
-        print(f"Warning: Could not save metadata cache ({exc})")
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except Exception:
-                pass
-        gc.collect()
-
-
-def _init_yahoo_crumb_session() -> Tuple[Optional[requests.Session], Optional[str]]:
-    """Initializes a pooled Yahoo Finance session with valid cookies and crumb token."""
-    s = requests.Session()
-    adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=1)
-    s.mount("https://", adapter)
-    s.mount("http://", adapter)
-    s.headers.update({
-        "User-Agent": _BROWSER_UA,
-        "Accept": "application/json,text/plain,*/*",
-        "Accept-Language": "en-US,en;q=0.9",
-    })
-    for seed_url in ("https://fc.yahoo.com", "https://finance.yahoo.com"):
-        try:
-            s.get(seed_url, allow_redirects=True, timeout=4)
-            if s.cookies:
-                break
-        except Exception:
-            continue
-
-    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
-        try:
-            r = s.get(f"https://{host}/v1/test/getcrumb", timeout=5)
-            crumb = r.text.strip()
-            if r.status_code == 200 and crumb and "<" not in crumb:
-                return s, crumb
-        except Exception:
-            continue
-    return None, None
-
-
-def _fetch_yahoo_market_caps(
-    symbols: List[str],
-    batch_size: int = 100,
-    max_workers: int = 4,
-) -> Dict[str, Dict[str, Any]]:
-    """
-    Concurrently fetches display Market Cap (INR Cr) & Yahoo volume in batches of 100
-    strictly for the curated tracked tickers (typically ~5–6 fast batches total).
-    """
-    results: Dict[str, Dict[str, Any]] = {}
-    if not symbols:
-        return results
-
-    yf_session, crumb = _init_yahoo_crumb_session()
-    if yf_session is None or not crumb:
-        return results
-
-    canon_list: List[str] = []
-    seen_c: Set[str] = set()
-    for sym in symbols:
-        c = canonical_symbol(sym)
-        if c and c not in seen_c:
-            seen_c.add(c)
-            canon_list.append(c)
-
-    chunks = [canon_list[idx : idx + batch_size] for idx in range(0, len(canon_list), batch_size)]
-    hosts = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
-    crumb_lock = threading.Lock()
-    state = {"session": yf_session, "crumb": crumb}
-
-    def _fetch_chunk(batch_idx: int, chunk: List[str]) -> Dict[str, Dict[str, Any]]:
-        chunk_out: Dict[str, Dict[str, Any]] = {}
-        tickers = [f"{c}.NS" for c in chunk]
-        payload = None
-
-        for attempt in range(2):
-            host = hosts[(batch_idx + attempt) % 2]
-            with crumb_lock:
-                cur_s = state["session"]
-                cur_crumb = state["crumb"]
-            try:
-                resp = cur_s.get(
-                    f"https://{host}/v7/finance/quote",
-                    params={"symbols": ",".join(tickers), "crumb": cur_crumb},
-                    timeout=8,
-                )
-                if resp.status_code == 200:
-                    payload = resp.json()
-                    break
-                if resp.status_code in (401, 403):
-                    with crumb_lock:
-                        if state["crumb"] == cur_crumb:
-                            new_s, new_crumb = _init_yahoo_crumb_session()
-                            if new_s is not None and new_crumb:
-                                state["session"] = new_s
-                                state["crumb"] = new_crumb
-                        continue
-                if resp.status_code in (429, 500, 502, 503, 504):
-                    time.sleep(0.2 + random.uniform(0.05, 0.2))
-                    continue
-            except Exception:
-                time.sleep(0.1)
-
-        if not payload:
-            return chunk_out
-
-        for q in payload.get("quoteResponse", {}).get("result", []):
-            raw_sym = str(q.get("symbol") or "").upper()
-            if not raw_sym:
-                continue
-            canon = canonical_symbol(raw_sym)
-            currency = str(q.get("currency") or "INR").upper()
-            mcap_raw = q.get("marketCap")
-            mcap_cr: Optional[float] = None
-            if mcap_raw is not None and currency == "INR":
-                try:
-                    mcap_val = float(mcap_raw)
-                    if mcap_val > 0:
-                        mcap_cr = round(mcap_val / 1e7, 2)
-                except (TypeError, ValueError):
-                    mcap_cr = None
-
-            def _to_pos_float(val) -> Optional[float]:
-                if val is None:
-                    return None
-                try:
-                    fv = float(val)
-                    return fv if fv > 0 else None
-                except (TypeError, ValueError):
-                    return None
-
-            v3m = _to_pos_float(q.get("averageDailyVolume3Month"))
-            v10d = _to_pos_float(q.get("averageDailyVolume10Day"))
-            yf_avg_vol = v3m if v3m is not None else v10d
-
-            comp = str(q.get("longName") or q.get("shortName") or "").strip()
-            chunk_out[canon] = {
-                "market_cap_cr": mcap_cr,
-                "yf_avg_vol": yf_avg_vol,
-                "yf_avg_vol_10d": v10d,
-                "company": comp,
-            }
-        return chunk_out
-
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futs = [executor.submit(_fetch_chunk, i, ch) for i, ch in enumerate(chunks)]
-        for fut in as_completed(futs):
-            try:
-                results.update(fut.result())
-            except Exception:
-                pass
-
-    return results
+# NOTE: Yahoo Finance metadata disk cache & Yahoo quote API are commented out for fast Upstox-only execution.
+# def load_metadata_cache() -> bool:
+#     """Loads persisted Yahoo display Market Cap metadata cache from disk if available."""
+#     global _meta_last_updated_epoch
+#     target = None
+#     if os.path.exists(META_CACHE_GZ_FILE):
+#         target = META_CACHE_GZ_FILE
+#     elif os.path.exists(META_FALLBACK_GZ_FILE):
+#         target = META_FALLBACK_GZ_FILE
+#
+#     if not target:
+#         return False
+#
+#     try:
+#         with gzip.open(target, "rt", encoding="utf-8") as f:
+#             payload = json.load(f)
+#         records = payload.get("symbols", {})
+#         saved_epoch = float(payload.get("saved_at_epoch") or 0.0)
+#         with _meta_lock:
+#             for canon, rec in records.items():
+#                 if not isinstance(rec, dict):
+#                     continue
+#                 c_key = canonical_symbol(canon)
+#                 if c_key not in _symbol_meta:
+#                     continue
+#                 existing = _symbol_meta[c_key]
+#                 comp = BASE_COMPANY_NAMES.get(c_key) or rec.get("company") or existing.get("company") or f"{c_key} Ltd."
+#                 _symbol_meta[c_key] = {
+#                     "symbol": str(existing.get("symbol") or rec.get("symbol") or c_key).upper(),
+#                     "company": str(comp),
+#                     "market_cap_cr": float(rec["market_cap_cr"]) if rec.get("market_cap_cr") is not None else None,
+#                     "yf_avg_vol": float(rec["yf_avg_vol"]) if rec.get("yf_avg_vol") is not None else None,
+#                     "yf_avg_vol_10d": float(rec["yf_avg_vol_10d"]) if rec.get("yf_avg_vol_10d") is not None else None,
+#                     "source": rec.get("source", "cache"),
+#                 }
+#             _meta_last_updated_epoch = saved_epoch
+#             rebuild_classifications()
+#         return True
+#     except Exception as exc:
+#         print(f"Warning: Could not load metadata cache ({exc})")
+#         return False
+#
+#
+# def save_metadata_cache() -> None:
+#     """Atomically saves universe display metadata cache to disk."""
+#     with _meta_lock:
+#         snapshot = {k: dict(v) for k, v in _symbol_meta.items()}
+#         saved_epoch = _meta_last_updated_epoch or time.time()
+#
+#     payload = {
+#         "schema_v": 2,
+#         "saved_at_epoch": saved_epoch,
+#         "symbols": snapshot,
+#     }
+#     target_path = META_CACHE_GZ_FILE if os.path.isdir(PERSISTENT_DIR) else META_FALLBACK_GZ_FILE
+#     tmp_path = target_path + ".tmp"
+#     try:
+#         with gzip.open(tmp_path, "wt", compresslevel=1, encoding="utf-8") as f:
+#             json.dump(payload, f, separators=(",", ":"))
+#         if os.path.exists(target_path):
+#             os.replace(tmp_path, target_path)
+#         else:
+#             os.rename(tmp_path, target_path)
+#     except Exception as exc:
+#         print(f"Warning: Could not save metadata cache ({exc})")
+#     finally:
+#         if os.path.exists(tmp_path):
+#             try:
+#                 os.remove(tmp_path)
+#             except Exception:
+#                 pass
+#         gc.collect()
+#
+#
+# def _init_yahoo_crumb_session() -> Tuple[Optional[requests.Session], Optional[str]]:
+#     """Initializes a pooled Yahoo Finance session with valid cookies and crumb token."""
+#     s = requests.Session()
+#     adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=1)
+#     s.mount("https://", adapter)
+#     s.mount("http://", adapter)
+#     s.headers.update({
+#         "User-Agent": _BROWSER_UA,
+#         "Accept": "application/json,text/plain,*/*",
+#         "Accept-Language": "en-US,en;q=0.9",
+#     })
+#     for seed_url in ("https://fc.yahoo.com", "https://finance.yahoo.com"):
+#         try:
+#             s.get(seed_url, allow_redirects=True, timeout=4)
+#             if s.cookies:
+#                 break
+#         except Exception:
+#             continue
+#
+#     for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+#         try:
+#             r = s.get(f"https://{host}/v1/test/getcrumb", timeout=5)
+#             crumb = r.text.strip()
+#             if r.status_code == 200 and crumb and "<" not in crumb:
+#                 return s, crumb
+#         except Exception:
+#             continue
+#     return None, None
+#
+#
+# def _fetch_yahoo_market_caps(
+#     symbols: List[str],
+#     batch_size: int = 100,
+#     max_workers: int = 4,
+# ) -> Dict[str, Dict[str, Any]]:
+#     """Concurrently fetches display Market Cap (INR Cr) & Yahoo volume in batches of 100."""
+#     results: Dict[str, Dict[str, Any]] = {}
+#     if not symbols:
+#         return results
+#
+#     yf_session, crumb = _init_yahoo_crumb_session()
+#     if yf_session is None or not crumb:
+#         return results
+#
+#     canon_list: List[str] = []
+#     seen_c: Set[str] = set()
+#     for sym in symbols:
+#         c = canonical_symbol(sym)
+#         if c and c not in seen_c:
+#             seen_c.add(c)
+#             canon_list.append(c)
+#
+#     chunks = [canon_list[idx : idx + batch_size] for idx in range(0, len(canon_list), batch_size)]
+#     hosts = ("query1.finance.yahoo.com", "query2.finance.yahoo.com")
+#     crumb_lock = threading.Lock()
+#     state = {"session": yf_session, "crumb": crumb}
+#
+#     def _fetch_chunk(batch_idx: int, chunk: List[str]) -> Dict[str, Dict[str, Any]]:
+#         chunk_out: Dict[str, Dict[str, Any]] = {}
+#         tickers = [f"{c}.NS" for c in chunk]
+#         payload = None
+#         for attempt in range(2):
+#             host = hosts[(batch_idx + attempt) % 2]
+#             with crumb_lock:
+#                 cur_s = state["session"]
+#                 cur_crumb = state["crumb"]
+#             try:
+#                 resp = cur_s.get(
+#                     f"https://{host}/v7/finance/quote",
+#                     params={"symbols": ",".join(tickers), "crumb": cur_crumb},
+#                     timeout=8,
+#                 )
+#                 if resp.status_code == 200:
+#                     payload = resp.json()
+#                     break
+#                 if resp.status_code in (401, 403):
+#                     with crumb_lock:
+#                         if state["crumb"] == cur_crumb:
+#                             new_s, new_crumb = _init_yahoo_crumb_session()
+#                             if new_s is not None and new_crumb:
+#                                 state["session"] = new_s
+#                                 state["crumb"] = new_crumb
+#                         continue
+#                 if resp.status_code in (429, 500, 502, 503, 504):
+#                     time.sleep(0.2 + random.uniform(0.05, 0.2))
+#                     continue
+#             except Exception:
+#                 time.sleep(0.1)
+#         if not payload:
+#             return chunk_out
+#         for q in payload.get("quoteResponse", {}).get("result", []):
+#             raw_sym = str(q.get("symbol") or "").upper()
+#             if not raw_sym:
+#                 continue
+#             canon = canonical_symbol(raw_sym)
+#             currency = str(q.get("currency") or "INR").upper()
+#             mcap_raw = q.get("marketCap")
+#             mcap_cr: Optional[float] = None
+#             if mcap_raw is not None and currency == "INR":
+#                 try:
+#                     mcap_val = float(mcap_raw)
+#                     if mcap_val > 0:
+#                         mcap_cr = round(mcap_val / 1e7, 2)
+#                 except (TypeError, ValueError):
+#                     mcap_cr = None
+#             def _to_pos_float(val) -> Optional[float]:
+#                 if val is None:
+#                     return None
+#                 try:
+#                     fv = float(val)
+#                     return fv if fv > 0 else None
+#                 except (TypeError, ValueError):
+#                     return None
+#             v3m = _to_pos_float(q.get("averageDailyVolume3Month"))
+#             v10d = _to_pos_float(q.get("averageDailyVolume10Day"))
+#             yf_avg_vol = v3m if v3m is not None else v10d
+#             comp = str(q.get("longName") or q.get("shortName") or "").strip()
+#             chunk_out[canon] = {
+#                 "market_cap_cr": mcap_cr,
+#                 "yf_avg_vol": yf_avg_vol,
+#                 "yf_avg_vol_10d": v10d,
+#                 "company": comp,
+#             }
+#         return chunk_out
+#
+#     with ThreadPoolExecutor(max_workers=max_workers) as executor:
+#         futs = [executor.submit(_fetch_chunk, i, ch) for i, ch in enumerate(chunks)]
+#         for fut in as_completed(futs):
+#             try:
+#                 results.update(fut.result())
+#             except Exception:
+#                 pass
+#     return results
 
 
 def refresh_universe_metadata(force: bool = False) -> bool:
-    """
-    Lightweight non-blocking display enrichment: fetches Yahoo Market Cap (INR Cr) ONLY for
-    tracked Nifty 500 / Midcap 150 / Smallcap 250 / MidSmallcap 400 tickers (~6 batches total).
-    Never downloads NSE EQUITY_L.csv and never alters index constituent membership.
-    """
-    global _meta_last_updated_epoch, _meta_last_attempt_epoch, _meta_last_error
-
-    if not _meta_refresh_lock.acquire(blocking=False):
-        return False
-
-    try:
-        now_ts = time.time()
-        if not force:
-            if _meta_last_updated_epoch > 0 and (now_ts - _meta_last_updated_epoch) < META_REFRESH_TTL_SEC:
-                return False
-            if _meta_last_attempt_epoch > 0 and (now_ts - _meta_last_attempt_epoch) < META_RETRY_COOLDOWN_SEC:
-                return False
-
-        _meta_last_attempt_epoch = now_ts
-        tracked = get_all_tracked_symbols()
-        yf_quotes = _fetch_yahoo_market_caps(tracked)
-        if not yf_quotes:
-            _meta_last_error = "Yahoo Finance quote metadata temporarily unavailable."
-            return False
-
-        with _meta_lock:
-            for s in tracked:
-                canon = canonical_symbol(s)
-                existing = _symbol_meta.get(canon, {})
-                yf_rec = yf_quotes.get(canon, {})
-                comp = (
-                    BASE_COMPANY_NAMES.get(s)
-                    or BASE_COMPANY_NAMES.get(canon)
-                    or existing.get("company")
-                    or yf_rec.get("company")
-                    or f"{canon} Ltd."
-                )
-                mcap_cr = yf_rec.get("market_cap_cr")
-                if mcap_cr is None:
-                    mcap_cr = existing.get("market_cap_cr")
-                yf_avg_vol = yf_rec.get("yf_avg_vol")
-                if yf_avg_vol is None:
-                    yf_avg_vol = existing.get("yf_avg_vol")
-                yf_avg_vol_10d = yf_rec.get("yf_avg_vol_10d")
-                if yf_avg_vol_10d is None:
-                    yf_avg_vol_10d = existing.get("yf_avg_vol_10d")
-
-                _symbol_meta[canon] = {
-                    "symbol": existing.get("symbol") or s,
-                    "company": comp,
-                    "market_cap_cr": mcap_cr,
-                    "yf_avg_vol": yf_avg_vol,
-                    "yf_avg_vol_10d": yf_avg_vol_10d,
-                    "source": "yahoo_quote" if yf_rec.get("market_cap_cr") is not None else existing.get("source", "curated_csv"),
-                }
-
-            _meta_last_updated_epoch = time.time()
-            _meta_last_error = None
-
-        save_metadata_cache()
-        return True
-    except Exception as exc:
-        _meta_last_error = str(exc)
-        return False
-    finally:
-        _meta_refresh_lock.release()
+    """Yahoo Finance metadata enrichment is disabled (Upstox-only mode)."""
+    # global _meta_last_updated_epoch, _meta_last_attempt_epoch, _meta_last_error
+    # ... (yfinance / Yahoo Finance quote metadata disabled)
+    return False
 
 
 def ensure_metadata_warm(blocking: bool = False, on_complete: Optional[Any] = None) -> None:
-    """Refreshes optional display Market Cap metadata in the background (non-blocking)."""
-    global _meta_bg_active
-    now_ts = time.time()
-    is_stale = (
-        _meta_last_updated_epoch <= 0
-        or (now_ts - _meta_last_updated_epoch) >= META_REFRESH_TTL_SEC
-    )
-    if not is_stale:
-        return
-    if _meta_last_attempt_epoch > 0 and (now_ts - _meta_last_attempt_epoch) < META_RETRY_COOLDOWN_SEC:
-        return
-
-    if blocking:
-        updated = refresh_universe_metadata(force=False)
-        if updated and on_complete:
-            on_complete()
-        return
-
-    with _meta_lock:
-        if _meta_bg_active:
-            return
-        _meta_bg_active = True
-
-    def _worker():
-        global _meta_bg_active
-        updated = False
-        try:
-            updated = refresh_universe_metadata(force=False)
-        finally:
-            with _meta_lock:
-                _meta_bg_active = False
-        if updated and on_complete:
-            on_complete()
-
-    threading.Thread(target=_worker, daemon=True).start()
+    """No-op stub: Yahoo Finance metadata enrichment is disabled (Upstox-only mode)."""
+    return None
 
 
 def get_universe(index_param: str) -> List[str]:
@@ -1249,6 +1140,6 @@ def set_symbol_metadata_for_test(records: Dict[str, Dict[str, Any]], replace: bo
         rebuild_classifications()
 
 
-# Initialize all curated sections immediately from local files, then restore optional MCap display cache
+# Initialize all curated sections immediately from local files (disk/Yahoo metadata cache disabled)
 _seed_initial_symbols()
-load_metadata_cache()
+# load_metadata_cache()

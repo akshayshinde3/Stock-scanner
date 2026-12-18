@@ -1403,7 +1403,7 @@ def test_upstox_analytics_hybrid_integration(monkeypatch, tmp_path):
 
     monkeypatch.setitem(scanner_app._daily_cache, "RELIANCE", ex_d)
     monkeypatch.setitem(scanner_app._weekly_cache, "RELIANCE", ex_w)
-    monkeypatch.setattr(scanner_app, "_fetch_yahoo_chart_bars", lambda *a, **k: pytest.fail("Should not call Yahoo on Upstox batch hit"))
+    monkeypatch.setattr(scanner_app, "_fetch_yahoo_chart_bars", lambda *a, **k: pytest.fail("Should not call Yahoo on Upstox batch hit"), raising=False)
 
     new_cnt, tr_hits, _ = scanner_app._fetch_symbols_batch_stats(["RELIANCE"])
     assert new_cnt == 1 and tr_hits == 0

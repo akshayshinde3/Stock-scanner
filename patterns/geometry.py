@@ -614,25 +614,17 @@ def select_boundary_pivots(
 
             envelope_ok = True
             if line_type == "upper":
+                lim_b = b + wick_tol
                 for px, py in pivots:
-                    if px < close_end and py > (s * px + b + wick_tol):
+                    if px < close_end and py > (s * px + lim_b):
                         envelope_ok = False
                         break
-                if envelope_ok:
-                    for k in range(close_end):
-                        if window_closes[k] > (s * k + b + tol):
-                            envelope_ok = False
-                            break
             else:
+                lim_b = b - wick_tol
                 for px, py in pivots:
-                    if py < (s * px + b - wick_tol):
+                    if py < (s * px + lim_b):
                         envelope_ok = False
                         break
-                if envelope_ok:
-                    for k, c in enumerate(window_closes):
-                        if c < (s * k + b - tol):
-                            envelope_ok = False
-                            break
 
             if not envelope_ok:
                 continue
@@ -641,24 +633,46 @@ def select_boundary_pivots(
             if len(raw_touches) < 2:
                 continue
 
-            r_s, r_b, r_r2, r_valid = fit_line_through_pivots(
-                raw_touches, window_closes=check_closes, tolerance=tol, line_type=check_type
-            )
-            if not r_valid or r_r2 < min_r2:
-                continue
-            if (min_slope is not None and r_s < min_slope) or (max_slope is not None and r_s > max_slope):
-                continue
-
             if line_type == "upper":
-                if any(px < close_end and py > (r_s * px + r_b + wick_tol) for px, py in pivots):
-                    continue
+                c_lim = b + tol
+                for k in range(close_end):
+                    if window_closes[k] > (s * k + c_lim):
+                        envelope_ok = False
+                        break
             else:
-                if any(py < (r_s * px + r_b - wick_tol) for px, py in pivots):
+                c_lim = b - tol
+                for k, c in enumerate(window_closes):
+                    if c < (s * k + c_lim):
+                        envelope_ok = False
+                        break
+
+            if not envelope_ok:
+                continue
+
+            if len(raw_touches) == 2:
+                r_s, r_b, r_r2, r_valid = s, b, 1.0, True
+                refit_touches = raw_touches
+            else:
+                r_s, r_b, r_r2, r_valid = fit_line_through_pivots(
+                    raw_touches, window_closes=check_closes, tolerance=tol, line_type=check_type
+                )
+                if not r_valid or r_r2 < min_r2:
+                    continue
+                if (min_slope is not None and r_s < min_slope) or (max_slope is not None and r_s > max_slope):
                     continue
 
-            refit_touches = touches_on_line(pivots, r_s, r_b, tol)
-            if len(refit_touches) < 2:
-                continue
+                if line_type == "upper":
+                    r_lim = r_b + wick_tol
+                    if any(px < close_end and py > (r_s * px + r_lim) for px, py in pivots):
+                        continue
+                else:
+                    r_lim = r_b - wick_tol
+                    if any(py < (r_s * px + r_lim) for px, py in pivots):
+                        continue
+
+                refit_touches = touches_on_line(pivots, r_s, r_b, tol)
+                if len(refit_touches) < 2:
+                    continue
 
             span = refit_touches[-1][0] - refit_touches[0][0]
             if span < min_span:

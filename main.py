@@ -10,19 +10,21 @@ import os
 import io
 import csv
 import time
-import gzip
-import json
+# import gzip
+# import json
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
 from typing import Optional, List, Dict, Any
-import requests
+# import requests
 from fastapi import FastAPI, Query, HTTPException, Response
 from fastapi.responses import HTMLResponse, JSONResponse
 
 import strategies
 import universe_manager
-from patterns.geometry import resample_to_weekly, compute_avg_daily_volume
+import upstox_client
+from patterns.geometry import resample_to_weekly, compute_avg_daily_volume, merge_daily_and_weekly_delta
 
 app = FastAPI(
     title="Indian Stock Screener API",
@@ -107,9 +109,11 @@ def get_universe(index_param: str):
 
 
 PERSISTENT_DIR = "/data" if os.path.isdir("/data") else DATA_DIR
-CACHE_GZ_FILE = os.path.join(PERSISTENT_DIR, "candle_cache.json.gz")
-FALLBACK_GZ_FILE = os.path.join(DATA_DIR, "candle_cache.json.gz")
-CACHE_JSON_FILE = os.path.join(PERSISTENT_DIR, "eod_cache.json")
+INSTRUMENT_CACHE_DIR = "/data" if os.path.isdir("/data") else tempfile.gettempdir()
+# Disk candle/metadata caches disabled to keep startup & live scanning fast with zero stale files
+# CACHE_GZ_FILE = os.path.join(PERSISTENT_DIR, "candle_cache.json.gz")
+# FALLBACK_GZ_FILE = os.path.join(DATA_DIR, "candle_cache.json.gz")
+# CACHE_JSON_FILE = os.path.join(PERSISTENT_DIR, "eod_cache.json")
 
 SYMBOL_MAP = {
     "TATAMOTORS": "TMPV",
@@ -137,14 +141,15 @@ _cache_lock = threading.Lock()
 _batch_lock = threading.Lock()
 _failed_symbols: set = set()
 
-_http_session = requests.Session()
-_adapter = requests.adapters.HTTPAdapter(pool_connections=35, pool_maxsize=35, max_retries=2)
-_http_session.mount("https://", _adapter)
-_http_session.mount("http://", _adapter)
-_http_session.headers.update({
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Accept": "application/json",
-})
+# Yahoo Finance HTTP session commented out (switched to Upstox API v3 live feed)
+# _http_session = requests.Session()
+# _adapter = requests.adapters.HTTPAdapter(pool_connections=35, pool_maxsize=35, max_retries=2)
+# _http_session.mount("https://", _adapter)
+# _http_session.mount("http://", _adapter)
+# _http_session.headers.update({
+#     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+#     "Accept": "application/json",
+# })
 
 _SCAN_CACHE: Dict[str, dict] = {}
 _LAST_SCAN_TIME: Dict[str, float] = {}
@@ -162,88 +167,77 @@ def get_ist():
     return utc + dt.timedelta(hours=5, minutes=30)
 
 
-def load_disk_cache():
-    target_file = None
-    if os.path.exists(CACHE_GZ_FILE):
-        target_file = CACHE_GZ_FILE
-    elif os.path.exists(FALLBACK_GZ_FILE):
-        target_file = FALLBACK_GZ_FILE
-
-    if target_file:
-        try:
-            with gzip.open(target_file, "rt", encoding="utf-8") as f:
-                data = json.load(f)
-            daily_data = data.get("daily", {})
-            weekly_data = data.get("weekly", {})
-            with _cache_lock:
-                _d_cache.update({sym: c for sym, c in daily_data.items() if c})
-                _w_cache.update({sym: c for sym, c in weekly_data.items() if c})
-            print(f"FastAPI: Loaded {len(_d_cache)} symbols from {target_file}.")
-            return
-        except Exception as e:
-            print(f"FastAPI Warning: Could not load gzip cache ({e})")
-
-    if os.path.exists(CACHE_JSON_FILE):
-        try:
-            with open(CACHE_JSON_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            with _cache_lock:
-                for sym, val in data.items():
-                    _d_cache[sym] = val.get("daily", [])
-                    _w_cache[sym] = val.get("weekly", [])
-        except Exception:
-            pass
+# Disk cache loader commented out: startup should never read multi-MB candle_cache.json.gz
+# def load_disk_cache():
+#     ...
+# load_disk_cache()
 
 
-load_disk_cache()
+def _refresh_live_batch(symbols: List[str]) -> int:
+    """Fetch fresh live Upstox OHLC bars (no cache) and merge into in-memory history."""
+    if not symbols or not upstox_client.has_token():
+        return 0
+    upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR)
+    deltas = upstox_client.fetch_batch_ohlc(symbols)
+    if not deltas:
+        return 0
+    updated = 0
+    with _cache_lock:
+        for sym, delta_bar in deltas.items():
+            sym_u = sym.upper()
+            existing_d = _d_cache.get(sym_u)
+            if not existing_d:
+                continue
+            new_d, new_w = merge_daily_and_weekly_delta(existing_d, _w_cache.get(sym_u), delta_bar)
+            if new_d is not None:
+                _d_cache[sym_u] = new_d
+                if new_w is not None:
+                    _w_cache[sym_u] = new_w
+                updated += 1
+    return updated
 
 
-def fetch_candles(sym: str, fetch_if_missing: bool = True) -> tuple:
+def fetch_candles(sym: str, fetch_if_missing: bool = True, live_refresh: bool = False) -> tuple:
     sym_upper = sym.upper()
     with _cache_lock:
-        if sym_upper in _d_cache and sym_upper in _w_cache:
-            return _d_cache[sym_upper], _w_cache[sym_upper]
+        cached_d = _d_cache.get(sym_upper)
+        cached_w = _w_cache.get(sym_upper)
+
+    if cached_d and cached_w:
+        if live_refresh and upstox_client.has_token():
+            _refresh_live_batch([sym_upper])
+            with _cache_lock:
+                return _d_cache.get(sym_upper, cached_d), _w_cache.get(sym_upper, cached_w)
+        return cached_d, cached_w
 
     if not fetch_if_missing or sym_upper in _failed_symbols:
         return None, None
 
-    mapped_sym = SYMBOL_MAP.get(sym_upper, sym_upper)
-    ticker_sym = f"{mapped_sym}.NS"
-    host = "query2.finance.yahoo.com" if (hash(sym_upper) % 2 == 0) else "query1.finance.yahoo.com"
-    url = f"https://{host}/v8/finance/chart/{ticker_sym}?range=2y&interval=1d"
-
-    try:
-        resp = _http_session.get(url, timeout=4)
-        if resp.status_code == 200:
-            data = resp.json()
-            res_list = data.get("chart", {}).get("result")
-            if res_list:
-                item = res_list[0]
-                timestamps = item.get("timestamp", [])
-                quotes = item.get("indicators", {}).get("quote", [{}])[0]
-                opens = quotes.get("open", [])
-                highs = quotes.get("high", [])
-                lows = quotes.get("low", [])
-                closes = quotes.get("close", [])
-                volumes = quotes.get("volume", [])
-
-                daily = []
-                for ts, o, h, l, c, v in zip(timestamps, opens, highs, lows, closes, volumes):
-                    if o is None or h is None or l is None or c is None:
-                        continue
-                    d_str = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc).strftime("%Y-%m-%d")
-                    daily.append([d_str, round(float(o), 2), round(float(h), 2), round(float(l), 2), round(float(c), 2), int(v or 0)])
-                if len(daily) >= 45:
-                    weekly = resample_to_weekly(daily)
+    if upstox_client.has_token():
+        upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR)
+        hist_d, _err = upstox_client.fetch_historical_daily(sym_upper)
+        if hist_d and len(hist_d) >= 45:
+            deltas = upstox_client.fetch_batch_ohlc([sym_upper])
+            delta_bar = deltas.get(sym_upper)
+            if delta_bar:
+                new_d, new_w = merge_daily_and_weekly_delta(hist_d, None, delta_bar)
+                if new_d and new_w:
                     with _cache_lock:
-                        _d_cache[sym_upper] = daily
-                        _w_cache[sym_upper] = weekly
-                    return daily, weekly
-        elif resp.status_code == 404:
-            _failed_symbols.add(sym_upper)
-            return None, None
-    except Exception:
-        pass
+                        _d_cache[sym_upper] = new_d
+                        _w_cache[sym_upper] = new_w
+                    return new_d, new_w
+            weekly = resample_to_weekly(hist_d)
+            with _cache_lock:
+                _d_cache[sym_upper] = hist_d
+                _w_cache[sym_upper] = weekly
+            return hist_d, weekly
+
+    # Commented out Yahoo Finance fallback:
+    # mapped_sym = SYMBOL_MAP.get(sym_upper, sym_upper)
+    # ticker_sym = f"{mapped_sym}.NS"
+    # host = "query2.finance.yahoo.com" if (hash(sym_upper) % 2 == 0) else "query1.finance.yahoo.com"
+    # url = f"https://{host}/v8/finance/chart/{ticker_sym}?range=2y&interval=1d"
+    # ...
 
     _failed_symbols.add(sym_upper)
     return None, None
@@ -253,18 +247,22 @@ def ensure_universe_cached(universe: List[str], force_refresh: bool = False, max
     if force_refresh:
         with _batch_lock:
             _failed_symbols.clear()
-            symbols_to_fetch = list(universe)
-    else:
-        with _cache_lock:
-            symbols_to_fetch = [
-                s for s in universe
-                if (s not in _d_cache or s not in _w_cache) and (s not in _failed_symbols)
-            ]
 
-    if not symbols_to_fetch:
+    with _cache_lock:
+        warm_syms = [s for s in universe if s in _d_cache and s in _w_cache]
+        symbols_to_fetch = [
+            s for s in universe
+            if (s not in _d_cache or s not in _w_cache) and (s not in _failed_symbols)
+        ]
+
+    # Always refresh live quotes synchronously in <1s without live quote cache
+    if warm_syms and upstox_client.has_token():
+        _refresh_live_batch(warm_syms)
+
+    if not symbols_to_fetch or not upstox_client.has_token():
         return
 
-    # Non-blocking background fetch for normal scans so user scans return in <2 seconds
+    # Non-blocking background fetch for missing cold symbols
     if not force_refresh:
         def _bg_fetch_worker(to_fetch):
             with _batch_lock:
@@ -286,7 +284,6 @@ def ensure_universe_cached(universe: List[str], force_refresh: bool = False, max
         threading.Thread(target=_bg_fetch_worker, args=(symbols_to_fetch,), daemon=True).start()
         return
 
-    # Force refresh path
     with _batch_lock:
         def _fetch_worker(s: str):
             d, w = fetch_candles(s)
@@ -333,7 +330,8 @@ async def scan_44ma(
 
     cache_key = f"44ma_{norm_idx}_{min_price}_{min_weekly_vol}_{rising_only}_{green_only}_{strict_chartink}_{statuses}"
     now_time = time.time()
-    if not force_refresh and cache_key in _SCAN_CACHE and (now_time - _LAST_SCAN_TIME.get(cache_key, 0) < 180):
+    use_live = upstox_client.has_token()
+    if not use_live and not force_refresh and cache_key in _SCAN_CACHE and (now_time - _LAST_SCAN_TIME.get(cache_key, 0) < 180):
         return _SCAN_CACHE[cache_key]
 
     ensure_universe_cached(universe, force_refresh=force_refresh)
@@ -443,7 +441,8 @@ async def scan_triangles(index: str = "nifty500", timeframe: str = "daily", refr
     force_refresh = (refresh == "1")
     cache_key = f"triangles_{norm_idx}_{timeframe}"
     now_time = time.time()
-    if not force_refresh and cache_key in _SCAN_CACHE and (now_time - _LAST_SCAN_TIME.get(cache_key, 0) < 900):
+    use_live = upstox_client.has_token()
+    if not use_live and not force_refresh and cache_key in _SCAN_CACHE and (now_time - _LAST_SCAN_TIME.get(cache_key, 0) < 900):
         return _SCAN_CACHE[cache_key]
 
     ensure_universe_cached(universe, force_refresh=force_refresh)
@@ -533,7 +532,8 @@ async def scan_pole_and_flag(index: str = "nifty500", timeframe: str = "daily", 
     force_refresh = (refresh == "1")
     cache_key = f"poleflag_{norm_idx}_{timeframe}"
     now_time = time.time()
-    if not force_refresh and cache_key in _SCAN_CACHE and (now_time - _LAST_SCAN_TIME.get(cache_key, 0) < 900):
+    use_live = upstox_client.has_token()
+    if not use_live and not force_refresh and cache_key in _SCAN_CACHE and (now_time - _LAST_SCAN_TIME.get(cache_key, 0) < 900):
         return _SCAN_CACHE[cache_key]
 
     ensure_universe_cached(universe, force_refresh=force_refresh)
@@ -592,7 +592,7 @@ async def scan_pole_and_flag(index: str = "nifty500", timeframe: str = "daily", 
 @app.get("/api/debug/{symbol}")
 async def debug_symbol(symbol: str, strategy: str = "ascending", timeframe: str = "daily"):
     sym = symbol.upper()
-    d_c, w_c = fetch_candles(sym)
+    d_c, w_c = fetch_candles(sym, live_refresh=True)
     candles = w_c if timeframe == "weekly" else d_c
     if not candles:
         raise HTTPException(status_code=404, detail="Candle data not found")
@@ -615,10 +615,10 @@ async def get_chart(symbol: str, tf: str = "daily", strategy: str = ""):
     sym = symbol.upper()
     strat = strategy.lower().strip()
     cache_key = f"{sym}_{tf}_{strat}"
-    if cache_key in _FASTAPI_CHART_CACHE:
+    if not upstox_client.has_token() and cache_key in _FASTAPI_CHART_CACHE:
         return _FASTAPI_CHART_CACHE[cache_key]
 
-    d_c, w_c = fetch_candles(sym)
+    d_c, w_c = fetch_candles(sym, live_refresh=True)
     candles = w_c if tf == "weekly" else d_c
     if not candles:
         raise HTTPException(status_code=404, detail="Candles not found")
@@ -628,7 +628,31 @@ async def get_chart(symbol: str, tf: str = "daily", strategy: str = ""):
     ma44 = strategies.calculate_ma44(closes)
     ma44_high = strategies.calculate_ma44_high(highs)
 
-    display_bars = candles[-120:] if len(candles) >= 120 else candles
+    comp = get_company(sym)
+    asc = strategies.detect_ascending_triangle(sym, comp, candles, timeframe=tf)
+    symm = strategies.detect_symmetrical_triangle(sym, comp, candles, timeframe=tf)
+    fw = strategies.detect_falling_wedge(sym, comp, candles, timeframe=tf)
+    dc = strategies.detect_downward_channel(sym, comp, candles, timeframe=tf)
+    poleflag = strategies.detect_pole_and_flag(sym, comp, candles, timeframe=tf)
+
+    disp_bars = 260
+    earliest_idx = len(candles)
+    for pat_obj in (asc, symm, fw, dc, poleflag):
+        if not pat_obj:
+            continue
+        start_d = str(pat_obj.get("pole_base_date") or pat_obj.get("pattern_start_date") or "")[:10]
+        if start_d:
+            for idx_b, bar in enumerate(candles):
+                if str(bar[0])[:10] >= start_d:
+                    if idx_b < earliest_idx:
+                        earliest_idx = idx_b
+                    break
+    if earliest_idx < len(candles):
+        needed_bars = (len(candles) - earliest_idx) + 12
+        if needed_bars > disp_bars:
+            disp_bars = min(len(candles), needed_bars)
+
+    display_bars = candles[-disp_bars:] if len(candles) >= disp_bars else candles
     offset = len(candles) - len(display_bars)
 
     candle_data = [{"time": c[0], "open": c[1], "high": c[2], "low": c[3], "close": c[4], "volume": c[5]} for c in display_bars]
@@ -641,24 +665,6 @@ async def get_chart(symbol: str, tf: str = "daily", strategy: str = ""):
     dist_pct = round(((cmp_price - current_ma) / current_ma) * 100, 2) if current_ma else 0.0
     touch = strategies.is_touch(lows[-1], highs[-1], current_ma)
     status_44ma = strategies.get_status(touch, cmp_price, current_ma, dist_pct, cur_low=lows[-1], ma44_high=current_ma_high) or "Outside Band"
-
-    comp = get_company(sym)
-    asc = None
-    symm = None
-    poleflag = None
-
-    if strat in ["ascending", "asc"]:
-        asc = strategies.detect_ascending_triangle(sym, comp, candles, timeframe=tf)
-    elif strat in ["symmetrical", "symm"]:
-        symm = strategies.detect_symmetrical_triangle(sym, comp, candles, timeframe=tf)
-    elif strat in ["pole_and_flag", "flag"]:
-        poleflag = strategies.detect_pole_and_flag(sym, comp, candles, timeframe=tf)
-    elif strat in ["44ma", "ma44"]:
-        pass
-    else:
-        asc = strategies.detect_ascending_triangle(sym, comp, candles, timeframe=tf)
-        symm = strategies.detect_symmetrical_triangle(sym, comp, candles, timeframe=tf)
-        poleflag = strategies.detect_pole_and_flag(sym, comp, candles, timeframe=tf)
 
     payload = {
         "symbol": sym,
@@ -674,11 +680,14 @@ async def get_chart(symbol: str, tf: str = "daily", strategy: str = ""):
         "distance_pct": dist_pct,
         "ascending_pattern": asc,
         "symmetrical_pattern": symm,
+        "falling_wedge_pattern": fw,
+        "downward_channel_pattern": dc,
         "pole_and_flag_pattern": poleflag,
     }
-    if len(_FASTAPI_CHART_CACHE) > 300:
-        _FASTAPI_CHART_CACHE.pop(next(iter(_FASTAPI_CHART_CACHE)))
-    _FASTAPI_CHART_CACHE[cache_key] = payload
+    if not upstox_client.has_token():
+        if len(_FASTAPI_CHART_CACHE) > 300:
+            _FASTAPI_CHART_CACHE.pop(next(iter(_FASTAPI_CHART_CACHE)))
+        _FASTAPI_CHART_CACHE[cache_key] = payload
     return payload
 
 

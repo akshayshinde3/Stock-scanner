@@ -1,9 +1,9 @@
 """
 app.py — High-Conviction Chart Pattern & 44 MA Stock Screener
 =============================================================
-A responsive, low-memory stock screener for Indian NSE traders:
-  - Universe: Nifty 50, Nifty 100, Nifty 500, Midcap 150, Smallcap 250
-  - 5-year Daily & Weekly OHLCV from Yahoo Finance (.NS tickers) with gzip cache
+A fast, live-data stock screener for Indian NSE traders powered by Upstox API v3:
+  - Universe: Nifty 50, Nifty 100, Nifty 500, Midcap 150, Smallcap 250, MidSmallcap 400
+  - Sub-second live OHLCV batch quotes + historical base candles via Upstox API v3 (zero live cache)
   - Strategies:
       * Symmetrical Triangle (Converging Coil Breakout & Retest)
       * Ascending Triangle (Flat Ceiling + Rising Higher Lows)
@@ -11,8 +11,7 @@ A responsive, low-memory stock screener for Indian NSE traders:
       * Downward Channel (StockEdge Purple Parallel Channel Breakout)
       * Bull Pole & Flag (Daily & Weekly Strong-Body Channel)
       * 44 MA Touch & Near (-1.0% to +3.0% Chartink PMPatil + Pullback)
-  - Interactive Lightweight Charts with Shaded Polygons & Clean Confirmed / Formation Signals
-  - Fast Render-Only Engine (range=2y + incremental range=5d Yahoo deltas + single-pass scan)
+  - Interactive Lightweight Charts with Shaded Polygons, Pivot Touches & Drawing Tools
   - Rule Diagnostics (/api/debug/<symbol>)
 """
 
@@ -24,13 +23,14 @@ import io
 import hmac
 import time
 import gzip
-import json
-import random
+# import json
+# import random
+import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import datetime as dt
 from typing import Dict, List, Optional, Tuple, Any
-import requests
+# import requests
 from flask import Flask, jsonify, request, render_template, Response, session, redirect, url_for
 
 import strategies
@@ -113,21 +113,56 @@ def get_company_name(symbol: str) -> str:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# Candle Cache & Data Fetching (3 to 5 years of daily data for weekly patterns)
+# Candle Data & Live Upstox API v3 Configuration (Zero Disk / Live Quote Cache)
 # ═══════════════════════════════════════════════════════════════════════════
 PERSISTENT_DIR = "/data" if os.path.isdir("/data") else DATA_DIR
-CACHE_GZ_FILE = os.path.join(PERSISTENT_DIR, "candle_cache.json.gz")
-FALLBACK_GZ_FILE = os.path.join(DATA_DIR, "candle_cache.json.gz")
-CACHE_JSON_FILE = os.path.join(PERSISTENT_DIR, "eod_cache.json")
+INSTRUMENT_CACHE_DIR = "/data" if os.path.isdir("/data") else tempfile.gettempdir()
+# Multi-MB disk caches disabled & cleaned up automatically so scanning stays fast & live
+# CACHE_GZ_FILE = os.path.join(PERSISTENT_DIR, "candle_cache.json.gz")
+# FALLBACK_GZ_FILE = os.path.join(DATA_DIR, "candle_cache.json.gz")
+# CACHE_JSON_FILE = os.path.join(PERSISTENT_DIR, "eod_cache.json")
+
+_UNWANTED_CACHE_FILENAMES = (
+    "candle_cache.json.gz",
+    "candle_cache.json.gz.tmp",
+    "eod_cache.json",
+    "universe_meta_cache.json.gz",
+    "universe_meta_cache.json.gz.tmp",
+    "liquidity_signals.json",
+)
+
+
+def _cleanup_unwanted_cache_files() -> int:
+    """Removes legacy slow disk cache files from workspace and persistent dir."""
+    removed = 0
+    seen_dirs = {os.path.abspath(DATA_DIR), os.path.abspath(PERSISTENT_DIR)}
+    for base_dir in seen_dirs:
+        if not os.path.isdir(base_dir):
+            continue
+        for fname in _UNWANTED_CACHE_FILENAMES:
+            fpath = os.path.join(base_dir, fname)
+            if os.path.exists(fpath):
+                try:
+                    os.remove(fpath)
+                    removed += 1
+                except Exception:
+                    pass
+    if removed:
+        print(f"Cleaned up {removed} legacy cache file(s) for faster startup & live scanning.")
+    return removed
+
+
+if "pytest" not in sys.modules:
+    _cleanup_unwanted_cache_files()
 
 SYMBOL_MAP = universe_manager.SYMBOL_MAP
 
 _IS_RENDER = bool(os.environ.get("RENDER") or os.environ.get("RENDER_SERVICE_ID"))
-DAILY_CACHE_MAX_BARS = 280   # ~13.5 months daily (bounds RAM for Render 512MB while covering 200B bases + 80B context)
+DAILY_CACHE_MAX_BARS = 280   # ~13.5 months daily (bounds RAM while covering 200B bases + 80B context)
 WEEKLY_CACHE_MAX_BARS = 160  # ~3.1 years weekly (covers 100B weekly structures + prior context cleanly)
 BENCHMARK_SYMBOL = "^NSEI"
-_PERM_RETRY_COOLDOWN = 21600.0  # 6 hours backoff only for true HTTP 404 / delisted tickers
-_TRANSIENT_RETRY_COOLDOWN = 180.0  # 3 minutes retry for Yahoo 429 rate-limits / network glitches
+_PERM_RETRY_COOLDOWN = 21600.0   # 6 hours backoff only for unmapped/missing Upstox instruments
+_TRANSIENT_RETRY_COOLDOWN = 30.0  # 30s quick retry on transient Upstox network errors
 
 _daily_cache: Dict[str, list] = {}
 _weekly_cache: Dict[str, list] = {}
@@ -137,11 +172,11 @@ _adhoc_cache: Dict[str, Tuple[list, list]] = {}
 _cache_lock = threading.Lock()
 _batch_lock = threading.Lock()
 _bg_fetch_lock = threading.Lock()
-_disk_save_lock = threading.Lock()
+_live_batch_lock = threading.Lock()
 _bg_fetch_active = False
-_last_force_refresh_ts: float = 0.0
+_last_live_fetch_ms: float = 0.0
 _data_source_lock = threading.Lock()
-_active_data_source: str = "auto"  # "auto" | "upstox" | "yfinance"
+_active_data_source: str = "upstox"  # "upstox" only (yfinance commented out)
 _source_generation: int = 0
 _priority_fetch_lock = threading.Lock()
 _priority_fetch_queue: List[str] = []
@@ -150,56 +185,38 @@ _failed_at: Dict[str, float] = {}
 _transient_failed_at: Dict[str, float] = {}
 _login_attempts: Dict[str, List[float]] = {}
 _login_lock = threading.Lock()
-_thread_local = threading.local()
+# _thread_local = threading.local()
 
 
-def _get_http_session() -> requests.Session:
-    """Thread-local HTTP session for strict thread safety across Gunicorn & worker threads."""
-    sess = getattr(_thread_local, "http_session", None)
-    if sess is None:
-        sess = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(pool_connections=12, pool_maxsize=12, max_retries=1)
-        sess.mount("https://", adapter)
-        sess.mount("http://", adapter)
-        sess.headers.update({
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Accept": "application/json",
-        })
-        _thread_local.http_session = sess
-    return sess
+# Yahoo Finance HTTP session commented out — Upstox API v3 provides live & historical data.
+# def _get_http_session() -> requests.Session:
+#     ...
 
 
 def _normalize_data_source(raw: Optional[str]) -> Optional[str]:
     s = (raw or "").strip().lower()
-    if s in ("upstox", "uptox"):
+    if s in ("upstox", "uptox", "auto", ""):
         return "upstox"
-    if s in ("yfinance", "yahoo", "yf", "y_finance", "yahoo_finance"):
-        return "yfinance"
-    if s == "auto":
-        return "auto"
+    # Commented out Yahoo Finance source mode:
+    # if s in ("yfinance", "yahoo", "yf", "y_finance", "yahoo_finance"):
+    #     return "yfinance"
     return None
 
 
 def get_active_data_source() -> str:
-    with _data_source_lock:
-        mode = _active_data_source
-    if mode == "yfinance":
-        return "yfinance"
-    if mode == "upstox":
-        return "upstox" if upstox_client.is_enabled() else "yfinance"
-    return "upstox" if upstox_client.is_enabled() else "yfinance"
+    return "upstox"
 
 
 def use_upstox_feed() -> bool:
-    return get_active_data_source() == "upstox" and upstox_client.is_enabled()
+    return upstox_client.is_enabled()
 
 
 def set_active_data_source(target: Optional[str], reset_caches: bool = True) -> Tuple[bool, Optional[str]]:
-    global _active_data_source, _source_generation, _last_force_refresh_ts
+    global _active_data_source, _source_generation
     norm = _normalize_data_source(target)
     if not norm:
-        return False, "Unsupported data source (expected 'upstox' or 'yfinance')."
-    if norm == "upstox" and not upstox_client.is_enabled():
+        return False, "Yahoo Finance has been disabled; only Upstox API v3 is supported."
+    if not upstox_client.is_enabled():
         diag = upstox_client.get_token_diagnostics(reprobe_if_invalid=True)
         if not diag.get("enabled"):
             return False, diag.get("message") or "UPSTOX_ANALYTICS_TOKEN is not configured or invalid on the server."
@@ -208,7 +225,6 @@ def set_active_data_source(target: Optional[str], reset_caches: bool = True) -> 
         _active_data_source = norm
         if changed:
             _source_generation += 1
-            _last_force_refresh_ts = 0.0
     if changed and reset_caches:
         clear_scan_caches()
     return True, None
@@ -224,226 +240,26 @@ def is_after_4pm_ist() -> bool:
     return ist.hour >= 16
 
 
-def _is_symbol_cache_stale(last_fetch_ts: float, now_ts: float, now_ist: dt.datetime) -> bool:
-    """
-    Returns True when a cached symbol should be refreshed in the background:
-      - Unstamped / legacy cache (last_fetch_ts <= 0)
-      - During live NSE hours on trading days (09:15–15:55 IST): refresh after 15 minutes
-      - After NSE EOD settlement (trading day > 15:55 IST): refresh once if fetched before 15:55 IST
-      - Before open, weekends, or NSE holidays: refresh if fetched before latest trading day's 15:55 IST close.
-    """
-    if last_fetch_ts <= 0:
-        return True
-
-    last_ist = (dt.datetime.fromtimestamp(last_fetch_ts, tz=dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)).replace(tzinfo=None)
-    now_naive = now_ist.replace(tzinfo=None)
-    today_d = now_naive.date()
-    mins_now = now_naive.hour * 60 + now_naive.minute
-
-    if is_nse_trading_day(today_d):
-        if (9 * 60 + 15) <= mins_now <= (15 * 60 + 55):
-            return (now_ts - last_fetch_ts) >= 900.0
-        if mins_now > (15 * 60 + 55):
-            eod_cutoff = now_naive.replace(hour=15, minute=55, second=0, microsecond=0)
-            return last_ist < eod_cutoff
-        prev_td = latest_nse_trading_date(today_d - dt.timedelta(days=1))
-    else:
-        prev_td = latest_nse_trading_date(today_d)
-
-    prev_eod_cutoff = dt.datetime.combine(prev_td, dt.time(15, 55))
-    return last_ist < prev_eod_cutoff
-
-
-def load_disk_cache():
-    target_file = None
-    if os.path.exists(CACHE_GZ_FILE):
-        target_file = CACHE_GZ_FILE
-    elif os.path.exists(FALLBACK_GZ_FILE):
-        target_file = FALLBACK_GZ_FILE
-
-    if target_file:
-        try:
-            with gzip.open(target_file, "rt", encoding="utf-8") as f:
-                data = json.load(f)
-            daily_data = data.get("daily", {})
-            weekly_data = data.get("weekly", {})
-            schema_v = int(data.get("schema_v") or 1)
-            saved_epoch = float(data.get("saved_at_epoch") or 0.0)
-            with _cache_lock:
-                for sym, c in daily_data.items():
-                    if c:
-                        _daily_cache[sym] = c[-DAILY_CACHE_MAX_BARS:]
-                for sym, c in weekly_data.items():
-                    if c:
-                        _weekly_cache[sym] = c[-WEEKLY_CACHE_MAX_BARS:]
-                if schema_v >= 2 and saved_epoch > 0:
-                    for sym in _daily_cache:
-                        w_len = len(_weekly_cache.get(sym, ()))
-                        d_len = len(_daily_cache.get(sym, ()))
-                        _daily_fetched_at[sym] = saved_epoch if not (w_len < 95 and d_len >= 240) else 0.0
-            del data, daily_data, weekly_data
-            gc.collect()
-            print(f"Loaded {len(_daily_cache)} symbols instantly from {target_file}.")
-            return
-        except Exception as e:
-            print(f"Warning: Could not load gzip cache ({e})")
-
-    if os.path.exists(CACHE_JSON_FILE):
-        try:
-            with open(CACHE_JSON_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            with _cache_lock:
-                for sym, val in data.items():
-                    dc = val.get("daily", [])
-                    wc = val.get("weekly", [])
-                    if dc:
-                        _daily_cache[sym] = dc[-DAILY_CACHE_MAX_BARS:]
-                    if wc:
-                        _weekly_cache[sym] = wc[-WEEKLY_CACHE_MAX_BARS:]
-            del data
-            gc.collect()
-            print(f"Loaded {len(_daily_cache)} symbols from JSON cache.")
-        except Exception as e:
-            print(f"Warning: Could not load disk cache: {e}")
-
-
-def _do_save_disk_cache():
-    if not _disk_save_lock.acquire(blocking=False):
-        return
-    try:
-        ist_now = get_current_ist_time()
-        with _cache_lock:
-            daily_items = list(_daily_cache.items())
-            weekly_items = list(_weekly_cache.items())
-        sym_count = len(daily_items)
-
-        target_path = CACHE_GZ_FILE if os.path.isdir(PERSISTENT_DIR) else FALLBACK_GZ_FILE
-        tmp_path = target_path + ".tmp"
-        try:
-            # Stream symbol-by-symbol into gzip so serialization never duplicates cache dicts in RAM
-            with gzip.open(tmp_path, "wt", compresslevel=1, encoding="utf-8") as f:
-                f.write('{"schema_v":3,"date":')
-                f.write(json.dumps(ist_now.date().isoformat()))
-                f.write(f',"saved_at_epoch":{time.time():.3f},"daily":{{')
-                first = True
-                for k, v in daily_items:
-                    if not first:
-                        f.write(",")
-                    f.write(json.dumps(k))
-                    f.write(":")
-                    f.write(json.dumps(v, separators=(",", ":")))
-                    first = False
-                daily_items.clear()
-                f.write('},"weekly":{')
-                first = True
-                for k, v in weekly_items:
-                    if not first:
-                        f.write(",")
-                    f.write(json.dumps(k))
-                    f.write(":")
-                    f.write(json.dumps(v, separators=(",", ":")))
-                    first = False
-                weekly_items.clear()
-                f.write("}}")
-            if os.path.exists(target_path):
-                os.replace(tmp_path, target_path)
-            else:
-                os.rename(tmp_path, target_path)
-            print(f"Candle cache saved to disk ({sym_count} symbols).")
-        finally:
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except Exception:
-                    pass
-            gc.collect()
-    except Exception as e:
-        print(f"Warning: Could not save disk cache: {e}")
-    finally:
-        _disk_save_lock.release()
-
-
-def save_disk_cache():
-    threading.Thread(target=_do_save_disk_cache, daemon=True).start()
-
-
-load_disk_cache()
-
-
-def _fetch_yahoo_chart_bars(ticker_sym: str, range_str: str) -> Tuple[Optional[list], Optional[str]]:
-    """
-    Fetches daily OHLCV bars from Yahoo Finance v8 chart API for the requested range
-    with host-failover retry across query1/query2 on HTTP 429/5xx/network transients.
-    Returns (daily_bars, error_kind) where error_kind is None | 'perm' | 'transient'.
-    """
-    primary_host = "query2.finance.yahoo.com" if (hash(ticker_sym) % 2 == 0) else "query1.finance.yahoo.com"
-    alt_host = "query1.finance.yahoo.com" if primary_host == "query2.finance.yahoo.com" else "query2.finance.yahoo.com"
-    sess = _get_http_session()
-
-    saw_perm_not_found = False
-    for attempt, host in enumerate((primary_host, alt_host)):
-        url = f"https://{host}/v8/finance/chart/{ticker_sym}?range={range_str}&interval=1d"
-        try:
-            resp = sess.get(url, timeout=6)
-            try:
-                status_code = resp.status_code
-                data = resp.json() if status_code == 200 else None
-            finally:
-                resp.close()
-            if status_code == 200 and data is not None:
-                res_list = data.get("chart", {}).get("result")
-                if not res_list:
-                    saw_perm_not_found = True
-                    continue
-                item = res_list[0]
-                timestamps = item.get("timestamp", [])
-                quotes = item.get("indicators", {}).get("quote", [{}])[0]
-                opens = quotes.get("open", [])
-                highs = quotes.get("high", [])
-                lows = quotes.get("low", [])
-                closes = quotes.get("close", [])
-                volumes = quotes.get("volume", [])
-
-                daily = []
-                seen_dates: Dict[str, int] = {}
-                for ts, o, h, l, c, v in zip(timestamps, opens, highs, lows, closes, volumes):
-                    if o is None or h is None or l is None or c is None:
-                        continue
-                    ist_d = dt.datetime.fromtimestamp(ts, tz=dt.timezone.utc) + dt.timedelta(hours=5, minutes=30)
-                    d_str = ist_d.strftime("%Y-%m-%d")
-                    bar = [
-                        d_str,
-                        round(float(o), 2),
-                        round(float(h), 2),
-                        round(float(l), 2),
-                        round(float(c), 2),
-                        int(v or 0),
-                    ]
-                    if d_str in seen_dates:
-                        daily[seen_dates[d_str]] = bar
-                    else:
-                        seen_dates[d_str] = len(daily)
-                        daily.append(bar)
-                return daily, None
-            elif status_code == 404:
-                return None, "perm"
-            elif status_code == 429:
-                if attempt == 0:
-                    time.sleep(0.65 + random.uniform(0.15, 0.45))
-                    continue
-                return None, "transient"
-            elif status_code in (500, 502, 503, 504):
-                if attempt == 0:
-                    time.sleep(0.35 + random.uniform(0.1, 0.3))
-                    continue
-                return None, "transient"
-        except Exception:
-            if attempt == 0:
-                time.sleep(0.25 + random.uniform(0.05, 0.2))
-                continue
-            return None, "transient"
-
-    return None, ("perm" if saw_perm_not_found else "transient")
+# Live data has ZERO TTL cache — always refreshed on demand via Upstox batch OHLC (<1s).
+# Legacy 15-minute symbol staleness helper and multi-MB disk cache loaders commented out:
+# def _is_symbol_cache_stale(last_fetch_ts: float, now_ts: float, now_ist: dt.datetime) -> bool:
+#     ...
+#
+# def load_disk_cache():
+#     ...
+#
+# def _do_save_disk_cache():
+#     ...
+#
+# def save_disk_cache():
+#     ...
+#
+# load_disk_cache()
+#
+#
+# Yahoo Finance chart API fetcher commented out (replaced by Upstox API v3):
+# def _fetch_yahoo_chart_bars(ticker_sym: str, range_str: str) -> Tuple[Optional[list], Optional[str]]:
+#     ...
 
 
 def _record_cache_success(
@@ -474,10 +290,9 @@ def _record_cache_success(
 
 
 def _has_usable_warm_hist(ex_d: Optional[list], ex_w: Optional[list]) -> bool:
-    """True when cached daily + weekly history is complete (including newer <2y IPO listings)."""
+    """True when cached daily + weekly base history is complete (including newer <2y IPO listings)."""
     if not ex_d or not ex_w or len(ex_d) < 45 or len(ex_w) < 8:
         return False
-    # Re-backfill legacy ~1y daily caches missing multi-year weekly history
     if len(ex_d) >= 240 and len(ex_w) < 95:
         return False
     return True
@@ -490,89 +305,66 @@ def _fetch_stock_candles_with_source(
     fetch_live_ohlc: bool = True,
 ) -> Tuple[Optional[list], Optional[list], Optional[str], Optional[str]]:
     """
-    Hybrid Upstox Analytics + Yahoo Finance loader returning (daily, weekly, err_kind, source).
+    Upstox Analytics v3 loader returning (daily, weekly, err_kind, source).
     Set fetch_live_ohlc=False inside batch loops so live quotes can be fetched in one batch call.
     """
     sym_upper = symbol.upper()
+    if not use_upstox_feed():
+        return None, None, "transient", None
+
     has_warm_hist = _has_usable_warm_hist(existing_daily, existing_weekly)
-
-    if use_upstox_feed():
-        if has_warm_hist:
-            u_batch = upstox_client.fetch_batch_ohlc(
-                [sym_upper], symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
-            )
-            delta_u = u_batch.get(sym_upper)
-            if delta_u:
-                merged = merge_daily_and_weekly_delta(
-                    existing_daily,
-                    existing_weekly,
-                    delta_u,
-                    max_daily_bars=DAILY_CACHE_MAX_BARS,
-                    max_weekly_bars=WEEKLY_CACHE_MAX_BARS,
-                )
-                if merged is not None:
-                    return merged[0], merged[1], None, "upstox"
-                # Merge returned None (split/adjustment divergence) -> fall through to full history
-        u_daily, _ = upstox_client.fetch_historical_daily(
-            sym_upper, days=1120, symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
-        )
-        if u_daily and len(u_daily) >= 45:
-            u_weekly = resample_to_weekly(u_daily)[-WEEKLY_CACHE_MAX_BARS:]
-            u_daily_trimmed = u_daily[-DAILY_CACHE_MAX_BARS:]
-            if fetch_live_ohlc:
-                ist_now = get_current_ist_time()
-                today_str = ist_now.date().isoformat()
-                if (
-                    is_nse_trading_day(ist_now.date())
-                    and (ist_now.hour * 60 + ist_now.minute) >= (9 * 60 + 15)
-                    and str(u_daily_trimmed[-1][0])[:10] < today_str
-                ):
-                    u_live = upstox_client.fetch_batch_ohlc(
-                        [sym_upper], symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
-                    ).get(sym_upper)
-                    if u_live:
-                        merged_u = merge_daily_and_weekly_delta(
-                            u_daily_trimmed,
-                            u_weekly,
-                            u_live,
-                            max_daily_bars=DAILY_CACHE_MAX_BARS,
-                            max_weekly_bars=WEEKLY_CACHE_MAX_BARS,
-                        )
-                        if merged_u is not None:
-                            return merged_u[0], merged_u[1], None, "upstox"
-            return u_daily_trimmed, u_weekly, None, "upstox"
-
-    if sym_upper.startswith("^"):
-        ticker_sym = sym_upper
-    else:
-        mapped_sym = SYMBOL_MAP.get(sym_upper, sym_upper)
-        ticker_sym = f"{mapped_sym}.NS"
-
     if has_warm_hist:
-        delta_bars, delta_err = _fetch_yahoo_chart_bars(ticker_sym, "5d")
-        if delta_bars:
+        u_batch = upstox_client.fetch_batch_ohlc(
+            [sym_upper], symbol_map=SYMBOL_MAP, cache_dir=INSTRUMENT_CACHE_DIR
+        )
+        delta_u = u_batch.get(sym_upper)
+        if delta_u:
             merged = merge_daily_and_weekly_delta(
                 existing_daily,
                 existing_weekly,
-                delta_bars,
+                delta_u,
                 max_daily_bars=DAILY_CACHE_MAX_BARS,
                 max_weekly_bars=WEEKLY_CACHE_MAX_BARS,
             )
             if merged is not None:
-                return merged[0], merged[1], None, "yahoo"
-        elif delta_err == "perm":
-            return None, None, "perm", None
-        elif delta_err == "transient":
-            return None, None, "transient", None
+                return merged[0], merged[1], None, "upstox"
+            # Merge returned None (split/adjustment divergence) -> fall through to full history
 
-    daily, err_kind = _fetch_yahoo_chart_bars(ticker_sym, "3y")
-    if err_kind is not None:
-        return None, None, err_kind, None
-    if daily and len(daily) >= 45:
-        weekly = resample_to_weekly(daily)[-WEEKLY_CACHE_MAX_BARS:]
-        daily_trimmed = daily[-DAILY_CACHE_MAX_BARS:]
-        return daily_trimmed, weekly, None, "yahoo"
-    return None, None, "perm", None
+    u_daily, u_err = upstox_client.fetch_historical_daily(
+        sym_upper, days=1120, symbol_map=SYMBOL_MAP, cache_dir=INSTRUMENT_CACHE_DIR
+    )
+    if u_daily and len(u_daily) >= 45:
+        u_weekly = resample_to_weekly(u_daily)[-WEEKLY_CACHE_MAX_BARS:]
+        u_daily_trimmed = u_daily[-DAILY_CACHE_MAX_BARS:]
+        if fetch_live_ohlc:
+            u_live = upstox_client.fetch_batch_ohlc(
+                [sym_upper], symbol_map=SYMBOL_MAP, cache_dir=INSTRUMENT_CACHE_DIR
+            ).get(sym_upper)
+            if u_live:
+                merged_u = merge_daily_and_weekly_delta(
+                    u_daily_trimmed,
+                    u_weekly,
+                    u_live,
+                    max_daily_bars=DAILY_CACHE_MAX_BARS,
+                    max_weekly_bars=WEEKLY_CACHE_MAX_BARS,
+                )
+                if merged_u is not None:
+                    return merged_u[0], merged_u[1], None, "upstox"
+        return u_daily_trimmed, u_weekly, None, "upstox"
+
+    # Commented out Yahoo Finance (.NS) fallback — all data served exclusively via Upstox API v3:
+    # if sym_upper.startswith("^"):
+    #     ticker_sym = sym_upper
+    # else:
+    #     mapped_sym = SYMBOL_MAP.get(sym_upper, sym_upper)
+    #     ticker_sym = f"{mapped_sym}.NS"
+    # if has_warm_hist:
+    #     delta_bars, delta_err = _fetch_yahoo_chart_bars(ticker_sym, "5d") ...
+    # daily, err_kind = _fetch_yahoo_chart_bars(ticker_sym, "3y") ...
+
+    if u_err == "perm" or (u_daily is not None and len(u_daily) < 45):
+        return None, None, "perm", None
+    return None, None, u_err or "transient", None
 
 
 def _fetch_stock_candles_yf_status(
@@ -581,7 +373,7 @@ def _fetch_stock_candles_yf_status(
     existing_weekly: Optional[list] = None,
 ) -> Tuple[Optional[list], Optional[list], Optional[str]]:
     """
-    Hybrid Upstox Analytics + Yahoo Finance loader optimized for Render 512MB / 0.1-vCPU.
+    Compatibility wrapper calling the Upstox API v3 candle loader.
     """
     d_c, w_c, err_k, _ = _fetch_stock_candles_with_source(
         symbol, existing_daily=existing_daily, existing_weekly=existing_weekly, fetch_live_ohlc=True
@@ -598,17 +390,34 @@ def _is_tracked_symbol(sym: str) -> bool:
     return sym == BENCHMARK_SYMBOL or (sym in ALL_TRACKED_SYMBOLS)
 
 
-def get_cached_candles(symbol: str, force_refresh: bool = False, fetch_if_missing: bool = True) -> tuple:
+def get_cached_candles(
+    symbol: str,
+    force_refresh: bool = False,
+    fetch_if_missing: bool = True,
+    live_refresh: bool = False,
+) -> tuple:
     sym = symbol.upper()
     with _cache_lock:
         d = _daily_cache.get(sym)
         w = _weekly_cache.get(sym)
         if d is None and sym in _adhoc_cache:
             d, w = _adhoc_cache[sym]
-    if not force_refresh and d is not None and w is not None:
-        return d, w
+    if d is not None and w is not None:
+        if (live_refresh or force_refresh) and use_upstox_feed() and _has_usable_warm_hist(d, w):
+            _refresh_live_quotes_for_symbols([sym])
+            with _cache_lock:
+                nd = _daily_cache.get(sym)
+                nw = _weekly_cache.get(sym)
+                if nd is None and sym in _adhoc_cache:
+                    nd, nw = _adhoc_cache[sym]
+                if nd is not None and nw is not None:
+                    return nd, nw
+            # Fall through if live merge detected a split divergence and popped warm history
+            d, w = None, None
+        elif not force_refresh:
+            return d, w
 
-    if not fetch_if_missing:
+    if not fetch_if_missing or not use_upstox_feed():
         return None, None
 
     now_ts = time.time()
@@ -620,8 +429,8 @@ def get_cached_candles(symbol: str, force_refresh: bool = False, fetch_if_missin
 
     d_candles, w_candles, err_kind = _fetch_stock_candles_yf_status(
         sym,
-        existing_daily=None if force_refresh else d,
-        existing_weekly=None if force_refresh else w,
+        existing_daily=d if _has_usable_warm_hist(d, w) else None,
+        existing_weekly=w if _has_usable_warm_hist(d, w) else None,
     )
     now_ts = time.time()
     if d_candles and w_candles:
@@ -630,6 +439,7 @@ def get_cached_candles(symbol: str, force_refresh: bool = False, fetch_if_missin
                 _daily_cache[sym] = d_candles
                 _weekly_cache[sym] = w_candles
                 _daily_fetched_at[sym] = now_ts
+                _symbol_feed[sym] = "upstox"
             else:
                 if len(_adhoc_cache) >= 40:
                     _adhoc_cache.pop(next(iter(_adhoc_cache)), None)
@@ -646,19 +456,77 @@ def get_cached_candles(symbol: str, force_refresh: bool = False, fetch_if_missin
     return d_candles, w_candles
 
 
+def _refresh_live_quotes_for_symbols(symbols: List[str]) -> Tuple[int, float, set]:
+    """
+    Fetches live Upstox API v3 OHLCV quotes (< 1s batch HTTP, up to 500 symbols/request)
+    with ZERO live quote cache and merges them directly into in-memory candles.
+    """
+    global _last_live_fetch_ms
+    if not symbols or not use_upstox_feed():
+        return 0, 0.0, set()
+
+    dedup_syms = list(dict.fromkeys(s.upper() for s in symbols if s))
+    with _cache_lock:
+        warm_items = [
+            (s, _daily_cache.get(s), _weekly_cache.get(s))
+            for s in dedup_syms
+            if _has_usable_warm_hist(_daily_cache.get(s), _weekly_cache.get(s))
+        ]
+    if not warm_items:
+        return 0, 0.0, set()
+
+    warm_syms = [s for s, _, _ in warm_items]
+    t0 = time.perf_counter()
+    with _live_batch_lock:
+        upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR)
+        u_quotes = upstox_client.fetch_batch_ohlc(
+            warm_syms, symbol_map=SYMBOL_MAP, cache_dir=INSTRUMENT_CACHE_DIR
+        )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+    _last_live_fetch_ms = elapsed_ms
+
+    if not u_quotes:
+        return 0, elapsed_ms, set()
+
+    updated = 0
+    touched_sections: set = set()
+    now_ts = time.time()
+    for sym, ex_d, ex_w in warm_items:
+        delta_u = u_quotes.get(sym)
+        if not delta_u:
+            continue
+        merged = merge_daily_and_weekly_delta(
+            ex_d,
+            ex_w,
+            delta_u,
+            max_daily_bars=DAILY_CACHE_MAX_BARS,
+            max_weekly_bars=WEEKLY_CACHE_MAX_BARS,
+        )
+        if merged is not None:
+            _record_cache_success(sym, merged[0], merged[1], now_ts, touched_sections, source="upstox")
+            updated += 1
+        else:
+            # Corporate action / split divergence: force re-sync of historical base bars
+            with _cache_lock:
+                _daily_cache.pop(sym, None)
+                _weekly_cache.pop(sym, None)
+    return updated, elapsed_ms, touched_sections
+
+
 def _fetch_symbols_batch_stats(
     symbols: List[str],
-    max_workers: int = 10,
+    max_workers: int = 12,
     full_reload: bool = False,
 ) -> Tuple[int, int, set]:
     """
-    Fetches daily/weekly updates concurrently.
-    When UPSTOX_ANALYTICS_TOKEN is configured, refreshes warm symbols in batches of
-    up to 450 instruments per HTTP call via Upstox v3 OHLC quotes before falling back
-    to per-symbol historical/Yahoo fetches for cold or unmapped tickers.
+    Fetches live batch OHLC quotes (< 1s) for warm symbols and historical bars
+    concurrently for cold symbols using Upstox API v3 (zero Yahoo Finance).
     """
-    if not symbols:
+    global _last_live_fetch_ms
+    if not symbols or not use_upstox_feed():
         return 0, 0, set()
+
+    upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR)
 
     with _cache_lock:
         existing_snap: Dict[str, Tuple[Optional[list], Optional[list]]] = (
@@ -671,7 +539,7 @@ def _fetch_symbols_batch_stats(
     touched_sections: set = set()
     fallback_syms: List[str] = []
 
-    if use_upstox_feed() and not full_reload:
+    if not full_reload:
         warm_syms: List[str] = []
         for s in symbols:
             ex_d, ex_w = existing_snap.get(s, (None, None))
@@ -681,9 +549,11 @@ def _fetch_symbols_batch_stats(
                 fallback_syms.append(s)
 
         if warm_syms:
+            t0 = time.perf_counter()
             u_quotes = upstox_client.fetch_batch_ohlc(
-                warm_syms, symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
+                warm_syms, symbol_map=SYMBOL_MAP, cache_dir=INSTRUMENT_CACHE_DIR
             )
+            _last_live_fetch_ms = round((time.perf_counter() - t0) * 1000.0, 1)
             now_ts = time.time()
             for s in warm_syms:
                 delta_u = u_quotes.get(s)
@@ -702,7 +572,6 @@ def _fetch_symbols_batch_stats(
                     _record_cache_success(s, merged[0], merged[1], now_ts, touched_sections, source="upstox")
                     new_count += 1
                 else:
-                    # Split/corporate-action divergence: force full re-sync in fallback pool
                     existing_snap[s] = (None, None)
                     fallback_syms.append(s)
     else:
@@ -719,15 +588,7 @@ def _fetch_symbols_batch_stats(
         return s, d, w, err_kind, src
 
     cold_upstox_live: Dict[str, Tuple[list, list]] = {}
-    ist_now = get_current_ist_time()
-    today_str = ist_now.date().isoformat()
-    check_live_batch = (
-        use_upstox_feed()
-        and is_nse_trading_day(ist_now.date())
-        and (ist_now.hour * 60 + ist_now.minute) >= (9 * 60 + 15)
-    )
-
-    eff_workers = max(1, min(max_workers, 3 if _IS_RENDER else 6))
+    eff_workers = max(1, min(max_workers, 8 if _IS_RENDER else 16))
     with ThreadPoolExecutor(max_workers=eff_workers) as executor:
         for fut in as_completed({executor.submit(_fetch_one, s): s for s in fallback_syms}):
             try:
@@ -736,7 +597,7 @@ def _fetch_symbols_batch_stats(
                 if d_candles and w_candles:
                     _record_cache_success(s, d_candles, w_candles, now_ts, touched_sections, source=src)
                     new_count += 1
-                    if check_live_batch and src == "upstox" and str(d_candles[-1][0])[:10] < today_str:
+                    if src == "upstox":
                         cold_upstox_live[s] = (d_candles, w_candles)
                 elif err_kind == "perm":
                     with _cache_lock:
@@ -752,7 +613,7 @@ def _fetch_symbols_batch_stats(
 
     if cold_upstox_live and use_upstox_feed():
         live_map = upstox_client.fetch_batch_ohlc(
-            list(cold_upstox_live.keys()), symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
+            list(cold_upstox_live.keys()), symbol_map=SYMBOL_MAP, cache_dir=INSTRUMENT_CACHE_DIR
         )
         now_ts = time.time()
         for sym_u, (base_d, base_w) in cold_upstox_live.items():
@@ -774,10 +635,9 @@ def _fetch_symbols_batch_stats(
 
 def _fetch_symbols_batch(
     symbols: List[str],
-    max_workers: int = 10,
+    max_workers: int = 12,
     full_reload: bool = False,
 ) -> int:
-    """Fetches daily/weekly updates politely (prefers range=5d delta when history exists)."""
     new_count, _, _ = _fetch_symbols_batch_stats(symbols, max_workers=max_workers, full_reload=full_reload)
     return new_count
 
@@ -830,214 +690,193 @@ def _enqueue_priority_symbols(symbols: List[str]) -> None:
 def ensure_universe_cached(
     universe: List[str],
     force_refresh: bool = False,
-    max_workers: int = 10,
+    max_workers: int = 16,
     on_complete: Optional[Any] = None,
     full_reload: bool = False,
+    live_sync: bool = True,
 ) -> None:
     """
-    Ensures the given universe (+ Nifty 50 benchmark ^NSEI) is cached and up to date.
-    Normal refresh uses fast range=5d deltas on warm symbols (2–4s) unless full_reload=True.
+    Ensures base historical candles are loaded and ALWAYS refreshes live OHLCV quotes
+    synchronously in < 1s via Upstox v3 batch OHLC (zero live quote cache).
     """
-    global _bg_fetch_active, _last_force_refresh_ts
+    global _bg_fetch_active
+
+    if not use_upstox_feed():
+        if on_complete and not force_refresh:
+            on_complete()
+        return
 
     target_list = list(universe)
     if BENCHMARK_SYMBOL not in target_list:
         target_list = [BENCHMARK_SYMBOL] + target_list
 
-    if force_refresh:
-        now_ts = time.time()
-        if (not full_reload) and (now_ts - _last_force_refresh_ts) < 10.0:
-            return
-        _last_force_refresh_ts = now_ts
+    if full_reload:
         with _batch_lock:
             _perm_failed_symbols.clear()
             _failed_at.clear()
             _transient_failed_at.clear()
-            symbols_to_fetch = target_list
-    else:
-        now_ts = time.time()
-        now_ist = get_current_ist_time()
-        cold_missing: List[str] = []
-        stale_deltas: List[str] = []
-        with _cache_lock:
-            for s in target_list:
+            clear_pattern_memo()
+            t0 = time.time()
+            new_count = _fetch_symbols_batch(target_list, max_workers=max_workers, full_reload=True)
+            t1 = time.time()
+            print(f"Upstox full reload: {new_count}/{len(target_list)} fetched in {t1 - t0:.2f}s")
+            clear_scan_caches()
+        return
+
+    now_ts = time.time()
+    warm_syms: List[str] = []
+    cold_missing: List[str] = []
+
+    with _cache_lock:
+        if force_refresh:
+            _transient_failed_at.clear()
+        for s in target_list:
+            ex_d = _daily_cache.get(s)
+            ex_w = _weekly_cache.get(s)
+            if _has_usable_warm_hist(ex_d, ex_w):
+                warm_syms.append(s)
+                continue
+            if not force_refresh:
                 if s in _perm_failed_symbols and (now_ts - _failed_at.get(s, 0.0)) < _PERM_RETRY_COOLDOWN:
                     continue
                 if s in _transient_failed_at and (now_ts - _transient_failed_at.get(s, 0.0)) < _TRANSIENT_RETRY_COOLDOWN:
                     continue
-                if s not in _daily_cache or s not in _weekly_cache:
-                    cold_missing.append(s)
-                elif _is_symbol_cache_stale(_daily_fetched_at.get(s, 0.0), now_ts, now_ist):
-                    stale_deltas.append(s)
+            cold_missing.append(s)
 
-        cold_missing.sort(key=lambda sym: (-1, 0.0) if sym == BENCHMARK_SYMBOL else universe_manager.get_download_priority_key(sym))
-        stale_deltas.sort(key=lambda sym: (-1, 0.0) if sym == BENCHMARK_SYMBOL else universe_manager.get_download_priority_key(sym))
-        symbols_to_fetch = cold_missing + stale_deltas
+    # Zero-cache live sync (< 1s): synchronously pull latest live OHLCV for all warm symbols
+    if live_sync and warm_syms:
+        _refresh_live_quotes_for_symbols(warm_syms)
 
-    if not symbols_to_fetch:
+    if not cold_missing:
         if on_complete and not force_refresh:
             on_complete()
         return
 
-    if not force_refresh:
-        _enqueue_priority_symbols(symbols_to_fetch if len(symbols_to_fetch) <= 450 else target_list)
-        with _scan_cache_lock:
-            keep_existing_scans = _is_candle_cache_warm() and bool(_SCAN_TRIANGLES_CACHE)
-        with _bg_fetch_lock:
-            if _bg_fetch_active:
-                return
-            _bg_fetch_active = True
+    cold_missing.sort(
+        key=lambda sym: (-1, 0.0) if sym == BENCHMARK_SYMBOL else universe_manager.get_download_priority_key(sym)
+    )
 
-        def _bg_fetch_worker(base_queue: List[str], preserve_scans: bool):
-            global _bg_fetch_active
-            total_new = 0
-            unsaved_new = 0
-            since_gc = 0
-            since_inval = 0
-            pending_inval_sections: set = set()
-            processed: set = set()
-            base_idx = 0
-            base_len = len(base_queue)
-            with _data_source_lock:
-                worker_gen = _source_generation
+    if force_refresh and len(cold_missing) <= 40:
+        with _batch_lock:
+            _fetch_symbols_batch_stats(cold_missing, max_workers=8 if _IS_RENDER else 16)
+        clear_scan_caches()
+        return
 
-            try:
-                with _batch_lock:
-                    while True:
-                        with _data_source_lock:
-                            if _source_generation != worker_gen:
-                                break
-                        chunk: List[str] = []
-                        head_sym = None
-                        with _priority_fetch_lock:
-                            if _priority_fetch_queue:
-                                head_sym = _priority_fetch_queue[0]
-                        if head_sym is None and base_idx < base_len:
-                            head_sym = base_queue[base_idx]
-                        with _cache_lock:
-                            head_is_warm = bool(head_sym and head_sym in _daily_cache)
-                        cold_chunk_lim = 24 if _IS_RENDER else 32
-                        chunk_limit = upstox_client.MAX_BATCH_INSTRUMENTS if (use_upstox_feed() and head_is_warm) else cold_chunk_lim
+    _enqueue_priority_symbols(cold_missing)
+    with _bg_fetch_lock:
+        if _bg_fetch_active:
+            return
+        _bg_fetch_active = True
 
-                        with _priority_fetch_lock:
-                            while _priority_fetch_queue and len(chunk) < chunk_limit:
-                                cand = _priority_fetch_queue.pop(0)
-                                if cand not in processed:
-                                    processed.add(cand)
-                                    chunk.append(cand)
+    def _bg_fetch_worker(base_queue: List[str]):
+        global _bg_fetch_active
+        total_new = 0
+        since_gc = 0
+        since_inval = 0
+        pending_inval_sections: set = set()
+        processed: set = set()
+        base_idx = 0
+        base_len = len(base_queue)
+        cold_workers = 8 if _IS_RENDER else 16
+        chunk_limit = 32 if _IS_RENDER else 64
+        with _data_source_lock:
+            worker_gen = _source_generation
 
-                        while base_idx < base_len and len(chunk) < chunk_limit:
-                            cand = base_queue[base_idx]
-                            base_idx += 1
+        try:
+            with _batch_lock:
+                upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR)
+                while True:
+                    with _data_source_lock:
+                        if _source_generation != worker_gen:
+                            break
+                    chunk: List[str] = []
+                    with _priority_fetch_lock:
+                        while _priority_fetch_queue and len(chunk) < chunk_limit:
+                            cand = _priority_fetch_queue.pop(0)
                             if cand not in processed:
                                 processed.add(cand)
                                 chunk.append(cand)
 
-                        if not chunk:
-                            break
+                    while base_idx < base_len and len(chunk) < chunk_limit:
+                        cand = base_queue[base_idx]
+                        base_idx += 1
+                        if cand not in processed:
+                            processed.add(cand)
+                            chunk.append(cand)
 
-                        new_cnt, transient_hits, touched = _fetch_symbols_batch_stats(
-                            chunk, max_workers=max_workers
-                        )
-                        total_new += new_cnt
-                        unsaved_new += new_cnt
-                        since_gc += new_cnt
-                        since_inval += new_cnt
-                        pending_inval_sections.update(touched)
+                    if not chunk:
+                        break
 
-                        if not preserve_scans and pending_inval_sections and since_inval >= 96:
-                            clear_scan_caches_for_sections(pending_inval_sections)
-                            pending_inval_sections.clear()
-                            since_inval = 0
+                    new_cnt, transient_hits, touched = _fetch_symbols_batch_stats(
+                        chunk, max_workers=cold_workers
+                    )
+                    total_new += new_cnt
+                    since_gc += new_cnt
+                    since_inval += new_cnt
+                    pending_inval_sections.update(touched)
 
-                        if unsaved_new >= 240:
-                            # Synchronous streaming save avoids overlapping download & gzip heap spikes
-                            _do_save_disk_cache()
-                            unsaved_new = 0
-                            since_gc = 0
-                        elif not head_is_warm and since_gc >= 48:
-                            gc.collect()
-                            since_gc = 0
+                    if pending_inval_sections and since_inval >= 64:
+                        clear_scan_caches_for_sections(pending_inval_sections)
+                        pending_inval_sections.clear()
+                        since_inval = 0
 
-                        if transient_hits > 0:
-                            time.sleep(0.25)
+                    if since_gc >= 120:
+                        gc.collect()
+                        since_gc = 0
 
-                    if total_new > 0:
-                        if not preserve_scans or on_complete is None:
-                            clear_scan_caches()
-                        _do_save_disk_cache()
-                    gc.collect()
-            finally:
-                with _bg_fetch_lock:
-                    _bg_fetch_active = False
-            if on_complete:
-                if preserve_scans and total_new > 0 and on_complete is warm_all_scanners:
-                    warm_all_scanners(bypass_scan_cache=True)
-                elif not preserve_scans or total_new > 0:
-                    on_complete()
+                    if transient_hits > 0:
+                        time.sleep(0.2)
 
-        threading.Thread(target=_bg_fetch_worker, args=(symbols_to_fetch, keep_existing_scans), daemon=True).start()
-        return
+                if total_new > 0:
+                    clear_scan_caches()
+        finally:
+            with _bg_fetch_lock:
+                _bg_fetch_active = False
+        if on_complete and total_new > 0:
+            on_complete()
 
-    with _batch_lock:
-        t0 = time.time()
-        new_count = _fetch_symbols_batch(symbols_to_fetch, max_workers=max_workers, full_reload=full_reload)
-        t1 = time.time()
-        print(f"Parallel fetch ({'3y full' if full_reload else '5d delta'}): {new_count}/{len(symbols_to_fetch)} cached in {t1 - t0:.2f}s")
-        if new_count > 0:
-            clear_scan_caches()
-            save_disk_cache()
-        gc.collect()
+    threading.Thread(target=_bg_fetch_worker, args=(cold_missing,), daemon=True).start()
 
 
 def background_cache_warmup():
-    print("Background candle warmup starting...")
-    print(f"Feed status: {upstox_client.get_token_diagnostics().get('message')}")
+    print("Background Upstox history warmup starting...")
+    diag = upstox_client.get_token_diagnostics(reprobe_if_invalid=False)
+    print(f"Feed status: {diag.get('message')}")
     _sync_universe_globals()
 
-    with _cache_lock:
-        cached_count = len(_daily_cache)
-    if cached_count >= len(UNIVERSE_NIFTY500) * 0.9:
-        print(f"Nifty 500 candle cache ready ({cached_count} symbols in memory).")
-        _ensure_tf_scans_computed("nifty500", "daily")
-        run_scan_44ma("nifty500")
-        _ensure_tf_scans_computed("nifty500", "weekly")
-
-    tracked = universe_manager.get_all_tracked_symbols()
-    warm_workers = 4 if _IS_RENDER else 8
-    cold_workers = 3 if _IS_RENDER else 5
-
-    if _is_candle_cache_warm():
-        universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
-        print(f"All curated universes ready ({len(_daily_cache)} symbols in memory).")
-        warm_all_scanners()
-        ensure_universe_cached(tracked, force_refresh=False, max_workers=warm_workers, on_complete=warm_all_scanners)
+    if not use_upstox_feed():
+        print("Upstox token not active — skipping historical background warmup.")
         return
 
-    def _on_cold_warmup_complete():
-        warm_all_scanners()
-        universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
+    upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR)
+    tracked = universe_manager.get_all_tracked_symbols()
+    cold_workers = 8 if _IS_RENDER else 16
 
     ensure_universe_cached(
         tracked,
         force_refresh=False,
         max_workers=cold_workers,
-        on_complete=_on_cold_warmup_complete,
+        live_sync=False,
     )
 
 
 def _background_scan_loop():
     while True:
-        time.sleep(480)  # Check staleness & refresh Daily+Weekly across curated universes every 8 minutes
+        time.sleep(180)
         try:
-            universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
+            if not use_upstox_feed():
+                continue
             _sync_universe_globals()
-            ensure_universe_cached(
-                universe_manager.get_all_tracked_symbols(),
-                force_refresh=False,
-                max_workers=4 if _IS_RENDER else 8,
-                on_complete=warm_all_scanners,
-            )
+            tracked = universe_manager.get_all_tracked_symbols()
+            with _cache_lock:
+                has_missing = any(s not in _daily_cache for s in tracked if s not in _perm_failed_symbols)
+            if has_missing:
+                ensure_universe_cached(
+                    tracked,
+                    force_refresh=False,
+                    max_workers=8 if _IS_RENDER else 16,
+                    live_sync=False,
+                )
         except Exception:
             pass
 
@@ -1129,17 +968,13 @@ def _build_cache_status_dict(index_param: str) -> dict:
     with _cache_lock:
         cached = 0
         upstox_cnt = 0
-        yahoo_cnt = 0
         perm_list = []
         transient_cnt = 0
         for sym in universe:
             if sym in _daily_cache:
                 cached += 1
-                src_k = _symbol_feed.get(sym)
-                if src_k == "upstox":
+                if _symbol_feed.get(sym, "upstox") == "upstox":
                     upstox_cnt += 1
-                elif src_k == "yahoo":
-                    yahoo_cnt += 1
             elif sym in _perm_failed_symbols:
                 perm_list.append(sym)
             elif sym in _transient_failed_at:
@@ -1148,6 +983,7 @@ def _build_cache_status_dict(index_param: str) -> dict:
         funnel = dict(_SCAN_FUNNEL_CACHE.get(f"{norm_idx}_daily") or _SCAN_FUNNEL_CACHE.get(f"{norm_idx}_weekly") or {})
     meta_summary = universe_manager.get_metadata_summary()
     u_stats = upstox_client.get_stats()
+    u_diag = upstox_client.get_token_diagnostics(reprobe_if_invalid=False)
     attempted_done = cached + len(perm_list)
     sec_ready = (attempted_done >= total * 0.9) if total > 0 else True
     sec_bg_active = bool(_bg_fetch_active) and not sec_ready
@@ -1165,12 +1001,13 @@ def _build_cache_status_dict(index_param: str) -> dict:
         "upstox_available": upstox_client.is_enabled(),
         "upstox_enabled": use_upstox_feed(),
         "active_source": get_active_data_source(),
-        "upstox_diag": upstox_client.get_token_diagnostics(reprobe_if_invalid=False),
-        "data_feed": "Upstox + Yahoo" if use_upstox_feed() else "Yahoo Finance",
+        "upstox_diag": u_diag,
+        "data_feed": "Upstox API v3 (Live)" if use_upstox_feed() else "Upstox Token Required",
+        "live_latency_ms": _last_live_fetch_ms,
         "feed_breakdown": {
             "upstox": upstox_cnt,
-            "yahoo": yahoo_cnt,
-            "disk": max(0, cached - upstox_cnt - yahoo_cnt),
+            "yahoo": 0,
+            "disk": 0,
         },
         "upstox_stats": u_stats,
         "meta_ready": True,
@@ -1187,36 +1024,31 @@ def _build_cache_status_dict(index_param: str) -> dict:
 
 
 def _apply_source_arg_if_present() -> Optional[str]:
-    """Optionally applies ?source=upstox|yfinance query param; returns error string if invalid."""
+    """Validates optional ?source= param (only Upstox API v3 is active)."""
     raw_src = (request.args.get("source") or "").strip()
     if not raw_src:
         return None
     norm = _normalize_data_source(raw_src)
-    if norm == "upstox" and not upstox_client.is_enabled():
-        diag = upstox_client.get_token_diagnostics(reprobe_if_invalid=False)
-        return diag.get("message") or "UPSTOX_ANALYTICS_TOKEN is not configured or invalid on the server."
-    if norm in ("upstox", "yfinance"):
-        ok, err = set_active_data_source(norm, reset_caches=True)
-        if not ok:
-            return err or "Invalid data source."
+    if not norm:
+        return "Yahoo Finance has been disabled; only Upstox API v3 is active."
     return None
 
 
 @app.route("/api/data-source", methods=["POST"])
 def api_data_source():
-    """Switches active market feed ('upstox' or 'yfinance') and clears stale scan views."""
+    """Confirms active Upstox API v3 live feed and optionally triggers cache status."""
     payload = request.get_json(silent=True)
     if not isinstance(payload, dict):
         payload = {}
-    raw_src = payload.get("source") or request.form.get("source") or request.args.get("source") or ""
+    raw_src = payload.get("source") or request.form.get("source") or request.args.get("source") or "upstox"
     index_param = universe_manager.normalize_index_param(
         payload.get("index") or request.args.get("index") or "nifty500"
     )
-    ok, err = set_active_data_source(raw_src, reset_caches=True)
+    ok, err = set_active_data_source(raw_src, reset_caches=False)
     if not ok:
         return jsonify({
             "ok": False,
-            "error": err or "Unsupported data source.",
+            "error": err or "Upstox API v3 token not configured.",
             "active_source": get_active_data_source(),
             "upstox_available": upstox_client.is_enabled(),
             "upstox_diag": upstox_client.get_token_diagnostics(reprobe_if_invalid=False),
@@ -1281,13 +1113,14 @@ def _strip_overlay_list(items: Optional[List[dict]]) -> List[dict]:
 
 def _get_cached_scan(cache_dict: dict, cache_key: str, time_key: str) -> Optional[dict]:
     """
-    Returns cached scan result if still valid:
-      - During cold-start candle download of THAT section (<90% cached): 45s TTL for progressive results.
-      - Once THAT section is >=90% cached: full 30m TTL even if another section continues warming.
+    When live Upstox feed is active, scan results are NEVER served from a stale TTL cache —
+    always recomputed cleanly over fresh <1s live OHLCV (with per-symbol candle-signature memo).
     """
+    if use_upstox_feed():
+        return None
     norm_idx = cache_key.split("_", 1)[0]
     sec_warm = _is_section_cache_warm(norm_idx)
-    ttl = 45 if (_bg_fetch_active and not sec_warm) else 1800
+    ttl = 30 if (_bg_fetch_active and not sec_warm) else 300
     with _scan_cache_lock:
         val = cache_dict.get(cache_key)
         if val is None:
@@ -1295,6 +1128,88 @@ def _get_cached_scan(cache_dict: dict, cache_key: str, time_key: str) -> Optiona
         if time.time() - _LAST_SCAN_TIME.get(time_key, 0) < ttl:
             return val
     return None
+
+
+_pattern_memo_lock = threading.Lock()
+_SYM_PATTERN_MEMO: Dict[Tuple[str, str], Tuple[tuple, Tuple[Optional[dict], ...]]] = {}
+
+
+def clear_pattern_memo() -> None:
+    with _pattern_memo_lock:
+        _SYM_PATTERN_MEMO.clear()
+
+
+def _candles_signature(candles: list) -> tuple:
+    n = len(candles)
+    first_d = str(candles[0][0])[:10]
+    last_b = candles[-1]
+    prev_b = candles[-2] if n > 1 else None
+    return (
+        n,
+        first_d,
+        str(last_b[0])[:10],
+        last_b[1], last_b[2], last_b[3], last_b[4], last_b[5],
+        prev_b[4] if prev_b else None,
+        prev_b[5] if prev_b else None,
+    )
+
+
+def _clone_pat(p: Optional[dict]) -> Optional[dict]:
+    return dict(p) if p is not None else None
+
+
+def _safe_detect_pattern(detector_fn: Any, sym: str, comp_name: str, *args, **kwargs) -> Optional[dict]:
+    try:
+        return detector_fn(sym, comp_name, *args, **kwargs)
+    except Exception as exc:
+        print(f"Chart overlay detector warning ({sym}): {exc}")
+        return None
+
+
+def _memo_detect_all_patterns(
+    sym: str,
+    comp_name: str,
+    candles: list,
+    tf_norm: str,
+) -> Tuple[Optional[dict], Optional[dict], Optional[dict], Optional[dict], Optional[dict]]:
+    """
+    Signature-keyed pattern detector memo: recomputes immediately on any live
+    price/volume tick change while avoiding duplicate geometry math on unchanged bars.
+    """
+    if not candles:
+        return None, None, None, None, None
+    key = (sym.upper(), tf_norm)
+    sig = _candles_signature(candles)
+    with _pattern_memo_lock:
+        hit = _SYM_PATTERN_MEMO.get(key)
+    if hit is not None and hit[0] == sig:
+        symm_r, asc_r, fw_r, dc_r, flag_r = hit[1]
+        return (
+            _clone_pat(symm_r),
+            _clone_pat(asc_r),
+            _clone_pat(fw_r),
+            _clone_pat(dc_r),
+            _clone_pat(flag_r),
+        )
+
+    symm = _safe_detect_pattern(strategies.detect_symmetrical_triangle, sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
+    asc = _safe_detect_pattern(strategies.detect_ascending_triangle, sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
+    fw = _safe_detect_pattern(strategies.detect_falling_wedge, sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
+    dc = _safe_detect_pattern(strategies.detect_downward_channel, sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
+    flag = _safe_detect_pattern(strategies.detect_pole_and_flag, sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
+
+    with _pattern_memo_lock:
+        if len(_SYM_PATTERN_MEMO) >= 2500:
+            _SYM_PATTERN_MEMO.clear()
+        _SYM_PATTERN_MEMO[key] = (sig, (symm, asc, fw, dc, flag))
+
+    return (
+        _clone_pat(symm),
+        _clone_pat(asc),
+        _clone_pat(fw),
+        _clone_pat(dc),
+        _clone_pat(flag),
+    )
 
 
 def _get_compute_lock(key: str) -> threading.Lock:
@@ -1412,6 +1327,7 @@ def run_scan_44ma(
     force_refresh: bool = False,
     bypass_scan_cache: bool = False,
     full_reload: bool = False,
+    live_sync: bool = True,
 ) -> dict:
     norm_idx = universe_manager.normalize_index_param(index_param)
     allowed_statuses = [s.strip().lower() for s in status_filter.split(",") if s.strip()] if status_filter else []
@@ -1428,11 +1344,10 @@ def run_scan_44ma(
                 return cached
 
         if norm_idx in ("midcap", "smallcap", "midsmall400"):
-            universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
             _sync_universe_globals()
 
         universe = get_universe(norm_idx)
-        ensure_universe_cached(universe, force_refresh=force_refresh, full_reload=full_reload)
+        ensure_universe_cached(universe, force_refresh=force_refresh, full_reload=full_reload, live_sync=live_sync)
         bench_d, _ = get_cached_candles(BENCHMARK_SYMBOL, fetch_if_missing=False)
 
         both_results = []
@@ -1574,11 +1489,12 @@ def _ensure_tf_scans_computed(
     force_refresh: bool = False,
     bypass_scan_cache: bool = False,
     full_reload: bool = False,
+    live_sync: bool = True,
 ) -> Tuple[dict, dict, dict, dict, dict]:
     """
     Single-pass unified scanner computing Symmetrical, Ascending, Falling Wedge,
     Downward Channel, and Pole & Flag together in ONE loop per timeframe.
-    Cuts Render 0.1-vCPU scan time by ~5x and avoids redundant liquidity/prev-volume checks.
+    Uses sub-second Upstox batch live sync + candle-signature memoization.
     """
     norm_idx = universe_manager.normalize_index_param(index_param)
     tf_norm = "weekly" if tf == "weekly" else "daily"
@@ -1612,11 +1528,10 @@ def _ensure_tf_scans_computed(
                 return cached_tuple
 
         if norm_idx in ("midcap", "smallcap", "midsmall400"):
-            universe_manager.ensure_metadata_warm(blocking=False, on_complete=_on_metadata_ready)
             _sync_universe_globals()
 
         universe = get_universe(norm_idx)
-        ensure_universe_cached(universe, force_refresh=force_refresh, full_reload=full_reload)
+        ensure_universe_cached(universe, force_refresh=force_refresh, full_reload=full_reload, live_sync=live_sync)
         bench_d, bench_w = get_cached_candles(BENCHMARK_SYMBOL, fetch_if_missing=False)
         is_weekly = (tf_norm == "weekly")
         bench_c = bench_w if is_weekly else bench_d
@@ -1676,7 +1591,7 @@ def _ensure_tf_scans_computed(
                 item_dict["universe_section"] = norm_idx
                 _apply_market_context(item_dict, ctx)
 
-            symm = strategies.detect_symmetrical_triangle(sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
+            symm, asc, fw, dc, flag = _memo_detect_all_patterns(sym, comp_name, candles, tf_norm)
             if symm:
                 _enrich_item(symm)
                 sym_all.append(symm)
@@ -1685,7 +1600,6 @@ def _ensure_tf_scans_computed(
                 elif symm["status"] == "Forming":
                     sym_form.append(symm)
 
-            asc = strategies.detect_ascending_triangle(sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
             if asc:
                 _enrich_item(asc)
                 asc_all.append(asc)
@@ -1694,7 +1608,6 @@ def _ensure_tf_scans_computed(
                 elif asc["status"] == "Forming":
                     asc_form.append(asc)
 
-            fw = strategies.detect_falling_wedge(sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
             if fw:
                 _enrich_item(fw)
                 fw_all.append(fw)
@@ -1703,7 +1616,6 @@ def _ensure_tf_scans_computed(
                 elif fw["status"] == "Forming":
                     fw_form.append(fw)
 
-            dc = strategies.detect_downward_channel(sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
             if dc:
                 _enrich_item(dc)
                 dc_all.append(dc)
@@ -1712,7 +1624,6 @@ def _ensure_tf_scans_computed(
                 elif dc["status"] == "Forming":
                     dc_form.append(dc)
 
-            flag = strategies.detect_pole_and_flag(sym, comp_name, candles, timeframe=tf_norm, skip_liquidity=True)
             if flag:
                 _enrich_item(flag)
                 flag_all.append(flag)
@@ -2017,13 +1928,14 @@ def api_bootstrap():
 
     payload: Dict[str, Any] = {"index": index_param, "scope": scope}
 
-    def _pack_tf(tf_key: str, do_refresh: bool, do_bypass: bool = False) -> dict:
+    def _pack_tf(tf_key: str, do_refresh: bool, do_bypass: bool = False, do_live_sync: bool = True) -> dict:
         tri, asc, fw, dc, flag = _ensure_tf_scans_computed(
             index_param,
             tf_key,
             force_refresh=do_refresh,
             bypass_scan_cache=do_bypass,
             full_reload=full_reload,
+            live_sync=do_live_sync,
         )
         return {
             "last_updated": tri.get("last_updated", ""),
@@ -2051,9 +1963,11 @@ def api_bootstrap():
             },
         }
 
+    live_synced = False
     refreshed_once = False
     if scope in ("daily", "all"):
-        d_pack = _pack_tf("daily", do_refresh=force_refresh, do_bypass=False)
+        d_pack = _pack_tf("daily", do_refresh=force_refresh, do_bypass=False, do_live_sync=True)
+        live_synced = True
         refreshed_once = force_refresh
         ma = run_scan_44ma(
             index_param=index_param,
@@ -2061,6 +1975,7 @@ def api_bootstrap():
             green_only=True,
             force_refresh=False,
             bypass_scan_cache=force_refresh,
+            live_sync=False,
         )
         payload["daily"] = d_pack
         payload["ma44"] = ma.get("results", {})
@@ -2072,6 +1987,7 @@ def api_bootstrap():
             "weekly",
             do_refresh=(force_refresh and not refreshed_once),
             do_bypass=(force_refresh and refreshed_once),
+            do_live_sync=(not live_synced),
         )
         payload["weekly"] = w_pack
         if not payload.get("last_updated"):
@@ -2079,6 +1995,7 @@ def api_bootstrap():
         if not payload.get("market_regime"):
             payload["market_regime"] = w_pack.get("market_regime")
 
+    payload["live_latency_ms"] = _last_live_fetch_ms
     payload["cache_status"] = _build_cache_status_dict(index_param)
     return jsonify(payload)
 
@@ -2365,7 +2282,7 @@ def api_debug_symbol(symbol: str):
     strategy = request.args.get("strategy", "symmetrical").lower()
     tf = request.args.get("timeframe", "daily").lower().strip()
 
-    d_candles, w_candles = get_cached_candles(sym)
+    d_candles, w_candles = get_cached_candles(sym, live_refresh=True)
     candles = w_candles if tf == "weekly" else d_candles
     if not candles:
         return jsonify({"error": f"Candle data not available for symbol {sym}"}), 404
@@ -2418,40 +2335,66 @@ def _find_cached_pattern_any(cache_dict: dict, suffix: str, list_keys: Tuple[str
     return None
 
 
-def _safe_detect_pattern(detector_fn: Any, sym: str, comp_name: str, *args, **kwargs) -> Optional[dict]:
-    try:
-        return detector_fn(sym, comp_name, *args, **kwargs)
-    except Exception as exc:
-        print(f"Chart overlay detector warning ({sym}): {exc}")
-        return None
+def _earliest_pattern_date(pat_obj: Optional[dict]) -> str:
+    if not pat_obj:
+        return ""
+    dates = []
+    for k in ("pole_base_date", "pattern_start_date"):
+        v = str(pat_obj.get(k) or "")[:10]
+        if v:
+            dates.append(v)
+    for k in ("upper_line_points", "lower_line_points", "flag_upper_line_points", "flag_lower_line_points"):
+        pts = pat_obj.get(k)
+        if pts and isinstance(pts, list):
+            v = str(pts[0].get("time") or "")[:10] if isinstance(pts[0], dict) else ""
+            if v:
+                dates.append(v)
+    ov = pat_obj.get("triangle_overlay") or {}
+    for k in ("upper", "lower"):
+        pts = ov.get(k)
+        if pts and isinstance(pts, list):
+            v = str(pts[0].get("time") or "")[:10] if isinstance(pts[0], dict) else ""
+            if v:
+                dates.append(v)
+    return min(dates) if dates else ""
 
 
 @app.route("/api/chart/<symbol>")
 def api_chart(symbol: str):
     """
     Interactive TradingView Lightweight Chart endpoint.
-    Optimized for Render Free Tier (0.1 CPU, 512 MB RAM):
-      - Bounded LRU cache (< 1ms on hits)
-      - Reuses already-computed pattern from scan cache before running geometry
+    Always pulls fresh live Upstox OHLC when active (zero live cache), detects
+    all chart pattern overlays cleanly, and ensures full pattern spans fit on canvas.
     """
     sym = symbol.upper()
     tf_in = request.args.get("tf", "daily").lower().strip()
     strategy = request.args.get("strategy", "").lower().strip()
     tf = "weekly" if tf_in == "weekly" else "daily"
 
+    live_mode = use_upstox_feed()
     cache_key = f"{sym}_{tf}_{strategy}"
-    with _cache_lock:
-        cached_payload = _CHART_CACHE.get(cache_key)
-    if cached_payload is not None:
-        return jsonify(cached_payload)
+    if not live_mode:
+        with _cache_lock:
+            cached_payload = _CHART_CACHE.get(cache_key)
+        if cached_payload is not None:
+            return jsonify(cached_payload)
 
-    d_candles, w_candles = get_cached_candles(sym)
+    d_candles, w_candles = get_cached_candles(sym, live_refresh=True)
     candles = w_candles if tf == "weekly" else d_candles
     if not candles:
         return jsonify({"error": f"No candle data for {sym}"}), 404
 
-    slice_cap = 260 if tf == "weekly" else 280
-    disp_cap = 210 if tf == "weekly" else 240
+    comp_name = get_company_name(sym)
+    bench_d, bench_w = get_cached_candles(BENCHMARK_SYMBOL, fetch_if_missing=False)
+    bench_c = bench_w if tf == "weekly" else bench_d
+    market_ctx = compute_market_context(candles, timeframe=tf, benchmark_candles=bench_c)
+
+    symm, asc, falling_wedge, downward_channel, poleflag = _memo_detect_all_patterns(
+        sym, comp_name, candles, tf
+    )
+
+    slice_cap = 300 if tf == "weekly" else 340
+    disp_cap = 220 if tf == "weekly" else 260
     ma_slice = candles[-slice_cap:] if len(candles) > slice_cap else candles
     closes = [c[4] for c in ma_slice]
     highs = [c[2] for c in ma_slice]
@@ -2459,7 +2402,23 @@ def api_chart(symbol: str):
     ma44_series = strategies.calculate_ma44(closes)
     ma44_high_series = strategies.calculate_ma44_high(highs)
 
+    # Expand display window so no pattern start / bull pole is ever clipped off the left edge
+    earliest_dates = [
+        _earliest_pattern_date(p)
+        for p in (symm, asc, falling_wedge, downward_channel, poleflag)
+        if p
+    ]
+    earliest_dates = [d for d in earliest_dates if d]
     display_len = min(len(ma_slice), disp_cap)
+    if earliest_dates:
+        min_start = min(earliest_dates)
+        for idx_s, bar_s in enumerate(ma_slice):
+            if str(bar_s[0])[:10] >= min_start:
+                needed_len = min(len(ma_slice), (len(ma_slice) - idx_s) + 12)
+                if needed_len > display_len:
+                    display_len = needed_len
+                break
+
     offset = len(ma_slice) - display_len
 
     candle_data = []
@@ -2492,61 +2451,11 @@ def api_chart(symbol: str):
     touch = strategies.is_touch(lows[-1], highs[-1], current_ma)
     status_44ma = strategies.get_status(touch, cmp_price, current_ma, dist_pct, cur_low=lows[-1], ma44_high=current_ma_high) or "Outside Band"
 
-    comp_name = get_company_name(sym)
-    bench_d, bench_w = get_cached_candles(BENCHMARK_SYMBOL, fetch_if_missing=False)
-    bench_c = bench_w if tf == "weekly" else bench_d
-    market_ctx = compute_market_context(candles, timeframe=tf, benchmark_candles=bench_c)
-
-    asc = None
-    symm = None
-    falling_wedge = None
-    downward_channel = None
-    poleflag = None
-    tf_suffix = f"_{tf}"
-
-    if strategy in ("ascending", "asc", "ascending_triangle"):
-        asc = _find_cached_pattern_any(_SCAN_ASCENDING_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
-            strategies.detect_ascending_triangle, sym, comp_name, candles, timeframe=tf
-        )
-    elif strategy in ("symmetrical", "symm"):
-        symm = _find_cached_pattern_any(_SCAN_TRIANGLES_CACHE, tf_suffix, ("symmetrical",), sym) or _safe_detect_pattern(
-            strategies.detect_symmetrical_triangle, sym, comp_name, candles, timeframe=tf
-        )
-    elif strategy in ("falling_wedge", "wedge", "fw"):
-        falling_wedge = _find_cached_pattern_any(_SCAN_FALLING_WEDGE_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
-            strategies.detect_falling_wedge, sym, comp_name, candles, timeframe=tf
-        )
-    elif strategy in ("downward_channel", "falling_channel", "channel", "dc"):
-        downward_channel = _find_cached_pattern_any(_SCAN_DOWNWARD_CHANNEL_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
-            strategies.detect_downward_channel, sym, comp_name, candles, timeframe=tf
-        )
-    elif strategy in ("pole_and_flag", "flag"):
-        poleflag = _find_cached_pattern_any(_SCAN_POLEFLAG_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
-            strategies.detect_pole_and_flag, sym, comp_name, candles, timeframe=tf
-        )
-    elif strategy in ("44ma", "ma44"):
-        pass
-    else:
-        asc = _find_cached_pattern_any(_SCAN_ASCENDING_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
-            strategies.detect_ascending_triangle, sym, comp_name, candles, timeframe=tf
-        )
-        symm = _find_cached_pattern_any(_SCAN_TRIANGLES_CACHE, tf_suffix, ("symmetrical",), sym) or _safe_detect_pattern(
-            strategies.detect_symmetrical_triangle, sym, comp_name, candles, timeframe=tf
-        )
-        falling_wedge = _find_cached_pattern_any(_SCAN_FALLING_WEDGE_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
-            strategies.detect_falling_wedge, sym, comp_name, candles, timeframe=tf
-        )
-        downward_channel = _find_cached_pattern_any(_SCAN_DOWNWARD_CHANNEL_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
-            strategies.detect_downward_channel, sym, comp_name, candles, timeframe=tf
-        )
-        poleflag = _find_cached_pattern_any(_SCAN_POLEFLAG_CACHE, tf_suffix, ("results",), sym) or _safe_detect_pattern(
-            strategies.detect_pole_and_flag, sym, comp_name, candles, timeframe=tf
-        )
-
     payload = {
         "symbol": sym,
         "company": comp_name,
         "timeframe": tf,
+        "live_latency_ms": _last_live_fetch_ms,
         "candles": candle_data,
         "ma44_line": ma_line_data,
         "ma44_high_line": ma_high_line_data,
@@ -2563,10 +2472,11 @@ def api_chart(symbol: str):
         "pole_and_flag_pattern": poleflag,
     }
 
-    with _cache_lock:
-        if len(_CHART_CACHE) >= 80:
-            _CHART_CACHE.pop(next(iter(_CHART_CACHE)), None)
-        _CHART_CACHE[cache_key] = payload
+    if not live_mode:
+        with _cache_lock:
+            if len(_CHART_CACHE) >= 80:
+                _CHART_CACHE.pop(next(iter(_CHART_CACHE)), None)
+            _CHART_CACHE[cache_key] = payload
 
     return jsonify(payload)
 

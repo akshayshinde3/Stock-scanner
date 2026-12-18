@@ -1,13 +1,12 @@
 """
-upstox_client.py — Upstox API v3 Read-Only Analytics Token Hybrid Client
-=========================================================================
+upstox_client.py — Upstox API v3 High-Speed Live & Historical Client
+====================================================================
 Uses Upstox's long-lived (1-year, read-only, zero daily OAuth) Analytics Token:
-  - Batch 1D OHLCV quotes (GET /v3/market-quote/ohlc) up to 450 symbols per HTTP call
-    (updates ~900 NSE stocks + Nifty 50 in just 2 requests).
-  - Historical daily candles (GET /v3/historical-candle/.../days/1/to/from) up to 10y.
-  - NSE instrument master cache (NSE.json.gz -> disk + compact in-RAM symbol map).
-  - Graceful fallback: disables itself cleanly on 401/missing token so Yahoo Finance
-    continues seamlessly without interrupting scanner availability.
+  - Live Batch 1D OHLCV quotes (GET /v3/market-quote/ohlc) up to 500 symbols per HTTP call,
+    dispatched concurrently across chunks for sub-second (<1s) live market refresh with zero cache.
+  - Historical daily candles (GET /v3/historical-candle/.../days/1/to/from) with rolling-window
+    burst pacing (up to 25 req/s, <=460 req/61s) to stay safely under Upstox limits.
+  - NSE instrument master map (NSE.json.gz -> compact in-RAM symbol map).
 """
 
 import io
@@ -19,6 +18,8 @@ import time
 import base64
 import threading
 import datetime as dt
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 from typing import Dict, List, Optional, Tuple, Any
 import requests
@@ -28,7 +29,7 @@ UPSTOX_V3_OHLC_URL = "https://api.upstox.com/v3/market-quote/ohlc"
 UPSTOX_V3_HIST_URL = "https://api.upstox.com/v3/historical-candle"
 NIFTY50_INDEX_KEY = "NSE_INDEX|Nifty 50"
 
-MAX_BATCH_INSTRUMENTS = 450  # Upstox allows 500 per request; keep safety margin
+MAX_BATCH_INSTRUMENTS = 500  # Upstox v3 market-quote allows up to 500 instrument keys per request
 _INSTRUMENTS_TTL_SEC = 86400.0  # Refresh instrument master once every 24h
 
 _inst_lock = threading.Lock()
@@ -52,8 +53,11 @@ _stats = {
 }
 
 _hist_rate_lock = threading.Lock()
-_last_hist_req_ts: float = 0.0
-_HIST_MIN_INTERVAL_SEC = 0.125  # 8 req/s (480 req/min, safely under Upstox 500/min)
+_hist_req_times_1s: deque = deque()
+_hist_req_times_1m: deque = deque()
+_HIST_MAX_PER_SEC = 25
+_HIST_MAX_PER_MIN = 460
+_HIST_MIN_WINDOW_SEC = 61.0
 
 _thread_local = threading.local()
 
@@ -288,7 +292,7 @@ def _mark_token_invalid(tok: str, reason: str = "") -> None:
     with _auth_lock:
         _invalid_token_seen = tok
         if not _token_error_logged:
-            print(f"Upstox Analytics token disabled ({reason or '401 Unauthorized'}); falling back to Yahoo Finance.")
+            print(f"Upstox Analytics token disabled ({reason or '401 Unauthorized'}); update UPSTOX_ANALYTICS_TOKEN.")
             _token_error_logged = True
     with _stats_lock:
         _stats["last_error"] = reason or "401 Unauthorized"
@@ -316,7 +320,7 @@ def _get_session() -> requests.Session:
     sess = getattr(_thread_local, "upstox_session", None)
     if sess is None:
         sess = requests.Session()
-        adapter = requests.adapters.HTTPAdapter(pool_connections=10, pool_maxsize=10, max_retries=1)
+        adapter = requests.adapters.HTTPAdapter(pool_connections=24, pool_maxsize=24, max_retries=1)
         sess.mount("https://", adapter)
         sess.headers.update({"Accept": "application/json"})
         _thread_local.upstox_session = sess
@@ -639,8 +643,8 @@ def fetch_batch_ohlc(
     cache_dir: Optional[str] = None,
 ) -> Dict[str, List[list]]:
     """
-    Fetches previous & live daily OHLCV bars in batches of up to 450 instruments
-    via GET /v3/market-quote/ohlc?interval=1d.
+    Fetches previous & live daily OHLCV bars concurrently in batches of up to 500
+    instruments via GET /v3/market-quote/ohlc?interval=1d (completes in <1s, zero cache).
     Returns {symbol: [sorted valid bars]}. Unresolved or failed symbols are omitted.
     """
     if not symbols or not is_enabled():
@@ -667,22 +671,26 @@ def fetch_batch_ohlc(
     if not unique_keys:
         return {}
 
-    results: Dict[str, List[list]] = {}
     today_cap = _current_ist_date_str()
-    sess = _get_session()
     headers = {"Authorization": f"Bearer {tok}", "Accept": "application/json"}
+    chunks = [
+        unique_keys[start : start + MAX_BATCH_INSTRUMENTS]
+        for start in range(0, len(unique_keys), MAX_BATCH_INSTRUMENTS)
+    ]
 
-    for start in range(0, len(unique_keys), MAX_BATCH_INSTRUMENTS):
+    def _fetch_chunk(batch_keys: List[str]) -> Tuple[Dict[str, List[list]], int]:
+        chunk_out: Dict[str, List[list]] = {}
+        hit_cnt = 0
         if not is_enabled():
-            break
-        batch_keys = unique_keys[start : start + MAX_BATCH_INSTRUMENTS]
+            return chunk_out, 0
+        sess = _get_session()
         try:
             _inc_stat("batch_ohlc_calls", 1)
             resp = sess.get(
                 UPSTOX_V3_OHLC_URL,
                 params={"instrument_key": ",".join(batch_keys), "interval": "1d"},
                 headers=headers,
-                timeout=8,
+                timeout=5,
             )
             try:
                 status_code = resp.status_code
@@ -695,31 +703,29 @@ def fetch_batch_ohlc(
 
             if status_code == 401:
                 _mark_token_invalid(tok, err_401 or "HTTP 401 on OHLC quote")
-                break
+                return chunk_out, 0
             if status_code == 429:
                 _inc_stat("rate_limit_429", 1, last_error="HTTP 429 on OHLC quote")
-                time.sleep(0.4)
-                continue
+                time.sleep(0.35)
+                return chunk_out, 0
             if status_code != 200 or payload is None:
                 _inc_stat("batch_ohlc_calls", 0, last_error=f"HTTP {status_code} on OHLC quote")
-                continue
+                return chunk_out, 0
 
             data_map = payload.get("data") if isinstance(payload, dict) else None
             if not isinstance(data_map, dict):
-                continue
+                return chunk_out, 0
 
             for resp_k, entry in data_map.items():
                 if not isinstance(entry, dict):
                     continue
                 inst_tok = entry.get("instrument_token") or entry.get("instrument_key")
                 matched_syms = key_to_syms.get(inst_tok) or key_to_syms.get(resp_k)
-                if not matched_syms:
-                    # Handle NSE_EQ:SYMBOL key fallback if instrument_token missing
-                    if isinstance(resp_k, str) and ":" in resp_k:
-                        suffix_sym = resp_k.split(":", 1)[1].strip().upper()
-                        alt_key = resolve_instrument_key(suffix_sym, symbol_map=symbol_map)
-                        if alt_key:
-                            matched_syms = key_to_syms.get(alt_key)
+                if not matched_syms and isinstance(resp_k, str) and ":" in resp_k:
+                    suffix_sym = resp_k.split(":", 1)[1].strip().upper()
+                    alt_key = resolve_instrument_key(suffix_sym, symbol_map=symbol_map)
+                    if alt_key:
+                        matched_syms = key_to_syms.get(alt_key)
                 if not matched_syms:
                     continue
 
@@ -732,13 +738,51 @@ def fetch_batch_ohlc(
                 if by_date:
                     sorted_bars = [by_date[d] for d in sorted(by_date)]
                     for orig_sym in matched_syms:
-                        results[orig_sym] = [list(b) for b in sorted_bars]
-                        _inc_stat("batch_ohlc_symbols", 1)
+                        chunk_out[orig_sym] = [list(b) for b in sorted_bars]
+                        hit_cnt += 1
         except Exception as exc:
             _inc_stat("batch_ohlc_calls", 0, last_error=str(exc))
-            continue
+        return chunk_out, hit_cnt
 
+    results: Dict[str, List[list]] = {}
+    total_hits = 0
+    if len(chunks) == 1:
+        results, total_hits = _fetch_chunk(chunks[0])
+    else:
+        with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
+            for fut in as_completed(pool.submit(_fetch_chunk, ch) for ch in chunks):
+                try:
+                    c_res, c_hits = fut.result()
+                    results.update(c_res)
+                    total_hits += c_hits
+                except Exception:
+                    pass
+
+    if total_hits > 0:
+        _inc_stat("batch_ohlc_symbols", total_hits)
     return results
+
+
+def _acquire_hist_rate_slot() -> None:
+    """Rolling-window pacer allowing 25 req/s bursts up to 460 req/61s (under Upstox 500/min)."""
+    while True:
+        wait_s = 0.0
+        with _hist_rate_lock:
+            now_m = time.monotonic()
+            while _hist_req_times_1s and (now_m - _hist_req_times_1s[0]) >= 1.0:
+                _hist_req_times_1s.popleft()
+            while _hist_req_times_1m and (now_m - _hist_req_times_1m[0]) >= _HIST_MIN_WINDOW_SEC:
+                _hist_req_times_1m.popleft()
+
+            if len(_hist_req_times_1s) < _HIST_MAX_PER_SEC and len(_hist_req_times_1m) < _HIST_MAX_PER_MIN:
+                _hist_req_times_1s.append(now_m)
+                _hist_req_times_1m.append(now_m)
+                return
+
+            w_1s = (1.0 - (now_m - _hist_req_times_1s[0])) if len(_hist_req_times_1s) >= _HIST_MAX_PER_SEC else 0.0
+            w_1m = (_HIST_MIN_WINDOW_SEC - (now_m - _hist_req_times_1m[0])) if len(_hist_req_times_1m) >= _HIST_MAX_PER_MIN else 0.0
+            wait_s = max(0.01, max(w_1s, w_1m))
+        time.sleep(wait_s)
 
 
 def fetch_historical_daily(
@@ -764,79 +808,78 @@ def fetch_historical_daily(
     if not tok:
         return None, "transient"
 
-    global _last_hist_req_ts
-
     utc_now = dt.datetime.now(dt.timezone.utc)
     ist_today = (utc_now + dt.timedelta(hours=5, minutes=30)).date()
     from_date = (ist_today - dt.timedelta(days=max(60, days))).isoformat()
     to_date = ist_today.isoformat()
-
-    with _hist_rate_lock:
-        now_m = time.monotonic()
-        next_slot = max(now_m, _last_hist_req_ts + _HIST_MIN_INTERVAL_SEC)
-        _last_hist_req_ts = next_slot
-    wait_s = next_slot - now_m
-    if wait_s > 0:
-        time.sleep(wait_s)
-
     url = f"{UPSTOX_V3_HIST_URL}/{quote(ikey, safe='')}/days/1/{to_date}/{from_date}"
-    try:
-        _inc_stat("hist_calls", 1)
-        resp = _get_session().get(
-            url,
-            headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
-            timeout=8,
-        )
+
+    for attempt in range(2):
+        _acquire_hist_rate_slot()
         try:
-            status_code = resp.status_code
-            payload = resp.json() if status_code == 200 else None
-            err_401 = _extract_upstox_error(resp, "HTTP 401 on historical-candle") if status_code == 401 else None
-        finally:
-            close_fn = getattr(resp, "close", None)
-            if callable(close_fn):
-                close_fn()
-
-        if status_code == 401:
-            _mark_token_invalid(tok, err_401 or "HTTP 401 on historical-candle")
-            return None, "transient"
-        if status_code == 429:
-            _inc_stat("rate_limit_429", 1, last_error="HTTP 429 on historical-candle")
-            return None, "transient"
-        if status_code >= 500:
-            _inc_stat("hist_calls", 0, last_error=f"HTTP {status_code} on historical-candle")
-            return None, "transient"
-        if status_code in (400, 404):
-            return None, "perm"
-        if status_code != 200 or payload is None:
-            return None, "transient"
-
-        raw_candles = (payload.get("data") or {}).get("candles") if isinstance(payload, dict) else None
-        if not raw_candles:
-            return None, "perm"
-
-        by_date: Dict[str, list] = {}
-        for row in raw_candles:
-            if not row or len(row) < 6:
-                continue
-            d_str = str(row[0])[:10]
+            _inc_stat("hist_calls", 1)
+            resp = _get_session().get(
+                url,
+                headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
+                timeout=8,
+            )
             try:
-                o = float(row[1])
-                h = float(row[2])
-                l = float(row[3])
-                c = float(row[4])
-                v = int(float(row[5] or 0))
-            except (TypeError, ValueError):
-                continue
-            if o <= 0 or h <= 0 or l <= 0 or c <= 0 or h < l:
-                continue
-            by_date[d_str] = [d_str, round(o, 2), round(h, 2), round(l, 2), round(c, 2), v]
+                status_code = resp.status_code
+                payload = resp.json() if status_code == 200 else None
+                err_401 = _extract_upstox_error(resp, "HTTP 401 on historical-candle") if status_code == 401 else None
+            finally:
+                close_fn = getattr(resp, "close", None)
+                if callable(close_fn):
+                    close_fn()
 
-        if not by_date:
-            return None, "perm"
+            if status_code == 401:
+                _mark_token_invalid(tok, err_401 or "HTTP 401 on historical-candle")
+                return None, "transient"
+            if status_code == 429:
+                _inc_stat("rate_limit_429", 1, last_error="HTTP 429 on historical-candle")
+                if attempt == 0:
+                    time.sleep(1.2)
+                    continue
+                return None, "transient"
+            if status_code >= 500:
+                _inc_stat("hist_calls", 0, last_error=f"HTTP {status_code} on historical-candle")
+                return None, "transient"
+            if status_code in (400, 404):
+                return None, "perm"
+            if status_code != 200 or payload is None:
+                return None, "transient"
 
-        daily = [by_date[d] for d in sorted(by_date)]
-        _inc_stat("hist_hits", 1)
-        return daily, None
-    except Exception as exc:
-        _inc_stat("hist_calls", 0, last_error=str(exc))
-        return None, "transient"
+            raw_candles = (payload.get("data") or {}).get("candles") if isinstance(payload, dict) else None
+            if not raw_candles:
+                return None, "perm"
+
+            by_date: Dict[str, list] = {}
+            for row in raw_candles:
+                if not row or len(row) < 6:
+                    continue
+                d_str = str(row[0])[:10]
+                try:
+                    o = float(row[1])
+                    h = float(row[2])
+                    l = float(row[3])
+                    c = float(row[4])
+                    v = int(float(row[5] or 0))
+                except (TypeError, ValueError):
+                    continue
+                if o <= 0 or h <= 0 or l <= 0 or c <= 0 or h < l:
+                    continue
+                by_date[d_str] = [d_str, round(o, 2), round(h, 2), round(l, 2), round(c, 2), v]
+
+            if not by_date:
+                return None, "perm"
+
+            daily = [by_date[d] for d in sorted(by_date)]
+            _inc_stat("hist_hits", 1)
+            return daily, None
+        except Exception as exc:
+            _inc_stat("hist_calls", 0, last_error=str(exc))
+            if attempt == 0:
+                continue
+            return None, "transient"
+
+    return None, "transient"

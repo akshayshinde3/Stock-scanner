@@ -662,16 +662,33 @@ def detect_pole_and_flag(
             continue
 
         # Draw flag body channel lines cleanly across the flag (and through breakout bar when confirmed)
-        flag_dates = [c[0] for c in flag_candles]
+        flag_dates = [str(c[0])[:10] for c in flag_candles]
         draw_end_x = fit_used_len if (status == "Pole & Flag Breakout" and fit_used_len < flag_len) else line_end_x
+        u_start_val = round(upper_intercept, 2)
+        u_end_val = round(upper_slope * draw_end_x + upper_intercept, 2)
+        l_start_val = round(lower_intercept, 2)
+        l_end_val = round(lower_slope * draw_end_x + lower_intercept, 2)
         upper_line_points = [
-            {"time": flag_dates[0], "value": round(upper_intercept, 2)},
-            {"time": flag_dates[draw_end_x], "value": round(upper_slope * draw_end_x + upper_intercept, 2)},
+            {"time": flag_dates[0], "value": u_start_val},
+            {"time": flag_dates[draw_end_x], "value": u_end_val},
         ]
         lower_line_points = [
-            {"time": flag_dates[0], "value": round(lower_intercept, 2)},
-            {"time": flag_dates[draw_end_x], "value": round(lower_slope * draw_end_x + lower_intercept, 2)},
+            {"time": flag_dates[0], "value": l_start_val},
+            {"time": flag_dates[draw_end_x], "value": l_end_val},
         ]
+        triangle_overlay = {
+            "kind": "pole_and_flag",
+            "label": "Bull Flag Channel",
+            "fill_color": "rgba(41, 98, 255, 0.14)",
+            "stroke_color": "#2962ff",
+            "start_time": flag_dates[0],
+            "end_time": flag_dates[draw_end_x],
+            "upper_start": u_start_val,
+            "upper_end": u_end_val,
+            "lower_start": l_start_val,
+            "lower_end": l_end_val,
+            "breakout_level": round(upper_line_now, 2),
+        }
 
         abs_dist = abs(round(((cmp_price - upper_line_now) / upper_line_now) * 100, 2))
         global_pole_base = total_candles - eval_len + pole_base_idx
@@ -687,8 +704,8 @@ def detect_pole_and_flag(
             "confidence": conf,
             "pole_base_price": round(pole_base_low, 2),
             "pole_top_price": round(pole_top_high, 2),
-            "pole_base_date": candles[global_pole_base][0],
-            "pole_top_date": candles[global_pole_top][0],
+            "pole_base_date": str(candles[global_pole_base][0])[:10],
+            "pole_top_date": str(candles[global_pole_top][0])[:10],
             "pole_height": round(pole_height, 2),
             "pole_rise_pct": round(pole_rise * 100, 2),
             "pole_bars": (pole_top_idx - pole_base_idx) + 1,
@@ -703,17 +720,21 @@ def detect_pole_and_flag(
             "sparkline": [round(c, 2) for c in flag_closes[-12:]],
             "abs_distance": abs_dist,
             "distance_pct": round(((cmp_price - upper_line_now) / upper_line_now) * 100, 2),
-            "breakout_date": breakout_date,
+            "breakout_date": str(breakout_date)[:10] if breakout_date else None,
             "upper_line_points": upper_line_points,
             "lower_line_points": lower_line_points,
             "flag_upper_line_points": upper_line_points,
             "flag_lower_line_points": lower_line_points,
+            "triangle_overlay": triangle_overlay,
             "pole_overlay": {
                 "base_time": str(candles[global_pole_base][0])[:10],
                 "base_price": round(pole_base_low, 2),
                 "top_time": str(candles[global_pole_top][0])[:10],
                 "top_price": round(pole_top_high, 2),
+                "rise_pct": round(pole_rise * 100, 2),
             },
+            "pattern_start_date": str(candles[global_pole_base][0])[:10],
+            "pattern_end_date": flag_dates[draw_end_x],
             "overhead_resistance": round(overhead, 2) if overhead is not None else None,
             "overhead_gap_pct": overhead_gap_pct,
             "reject_reasons": [],

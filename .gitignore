@@ -9,11 +9,16 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Local user/app data
+# Local user/app data & excluded caches
 paper_journal.json
 liquidity_signals.json
 *.tmp
+*.json.gz
 eod_cache.json
+candle_cache.json.gz
+universe_meta_cache.json.gz
+upstox_nse_instruments.json.gz
+backtest_results.csv
 
 # Virtual environment
 venv/
