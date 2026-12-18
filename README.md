@@ -1,6 +1,6 @@
 # Swing Stock Screener — Indian Stocks (NSE / Nifty 500)
 
-A stock screener and technical breakout engine for NSE stocks scanning Nifty 500, Nifty 100, Nifty 50, and Midcap 150 universes.
+A stock screener and technical breakout engine for NSE stocks scanning Nifty 500, Nifty 100, Nifty 50, and Smallcap 400 universes.
 
 Includes 4 swing trading engines:
 1. **Ascending Triangle Pattern** (Breakout & Retest with uninflated 1:3 R:R)

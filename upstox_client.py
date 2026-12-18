@@ -55,11 +55,13 @@ _stats = {
 _hist_rate_lock = threading.Lock()
 _hist_req_times_1s: deque = deque()
 _hist_req_times_1m: deque = deque()
-_HIST_MAX_PER_SEC = 42
-_HIST_MAX_PER_MIN = 485
-_HIST_MIN_WINDOW_SEC = 60.5
+_HIST_MIN_INTERVAL_SEC = 0.0225  # Smooth ~44.4 req/s pacing prevents Upstox edge burst 429s
+_HIST_MAX_PER_SEC = 46
+_HIST_MAX_PER_MIN = 496
+_HIST_MIN_WINDOW_SEC = 60.2
+_next_hist_dispatch_at: float = 0.0
 _hist_cooldown_until: float = 0.0
-_hist_backoff_sec: float = 1.2
+_hist_backoff_sec: float = 0.65
 
 _thread_local = threading.local()
 
@@ -767,44 +769,50 @@ def fetch_batch_ohlc(
 
 def _record_hist_429_backoff() -> float:
     """Applies a shared exponential cooldown across all worker threads on HTTP 429."""
-    global _hist_cooldown_until, _hist_backoff_sec
+    global _hist_cooldown_until, _hist_backoff_sec, _next_hist_dispatch_at
     with _hist_rate_lock:
+        now_m = time.monotonic()
         pause = _hist_backoff_sec
-        _hist_cooldown_until = max(_hist_cooldown_until, time.monotonic() + pause)
-        _hist_backoff_sec = min(8.0, max(1.2, _hist_backoff_sec * 1.5))
+        _hist_cooldown_until = max(_hist_cooldown_until, now_m + pause)
+        _next_hist_dispatch_at = max(_next_hist_dispatch_at, _hist_cooldown_until)
+        _hist_backoff_sec = min(4.0, max(0.65, _hist_backoff_sec * 1.5))
         return pause
 
 
 def _record_hist_ok() -> None:
     global _hist_backoff_sec
     with _hist_rate_lock:
-        if _hist_backoff_sec > 1.2:
-            _hist_backoff_sec = max(1.2, _hist_backoff_sec * 0.85)
+        if _hist_backoff_sec > 0.65:
+            _hist_backoff_sec = max(0.65, _hist_backoff_sec * 0.8)
 
 
 def _acquire_hist_rate_slot() -> None:
-    """Adaptive rolling-window pacer staying cleanly under Upstox historical limits without 429 storms."""
+    """Smooth monotonic token-bucket pacer staying cleanly under Upstox limits (50/s, 500/m) without 429 storms."""
+    global _next_hist_dispatch_at
     while True:
         wait_s = 0.0
         with _hist_rate_lock:
             now_m = time.monotonic()
             if now_m < _hist_cooldown_until:
-                wait_s = (_hist_cooldown_until - now_m) + 0.05
+                wait_s = (_hist_cooldown_until - now_m) + 0.02
             else:
-                while _hist_req_times_1s and (now_m - _hist_req_times_1s[0]) >= 1.0:
+                while _hist_req_times_1s and (now_m - _hist_req_times_1s[0]) >= 1.02:
                     _hist_req_times_1s.popleft()
                 while _hist_req_times_1m and (now_m - _hist_req_times_1m[0]) >= _HIST_MIN_WINDOW_SEC:
                     _hist_req_times_1m.popleft()
 
-                if len(_hist_req_times_1s) < _HIST_MAX_PER_SEC and len(_hist_req_times_1m) < _HIST_MAX_PER_MIN:
+                if len(_hist_req_times_1m) >= _HIST_MAX_PER_MIN:
+                    wait_s = max(0.02, _HIST_MIN_WINDOW_SEC - (now_m - _hist_req_times_1m[0]))
+                elif len(_hist_req_times_1s) >= _HIST_MAX_PER_SEC:
+                    wait_s = max(0.01, 1.02 - (now_m - _hist_req_times_1s[0]))
+                elif now_m + 0.0005 < _next_hist_dispatch_at:
+                    wait_s = _next_hist_dispatch_at - now_m
+                else:
                     _hist_req_times_1s.append(now_m)
                     _hist_req_times_1m.append(now_m)
+                    _next_hist_dispatch_at = max(now_m, _next_hist_dispatch_at) + _HIST_MIN_INTERVAL_SEC
                     return
-
-                w_1s = (1.0 - (now_m - _hist_req_times_1s[0])) if len(_hist_req_times_1s) >= _HIST_MAX_PER_SEC else 0.0
-                w_1m = (_HIST_MIN_WINDOW_SEC - (now_m - _hist_req_times_1m[0])) if len(_hist_req_times_1m) >= _HIST_MAX_PER_MIN else 0.0
-                wait_s = max(0.02, max(w_1s, w_1m))
-        time.sleep(min(wait_s, 2.0))
+        time.sleep(min(wait_s, 1.5))
 
 
 def fetch_historical_daily(
@@ -843,7 +851,7 @@ def fetch_historical_daily(
             resp = _get_session().get(
                 url,
                 headers={"Authorization": f"Bearer {tok}", "Accept": "application/json"},
-                timeout=6,
+                timeout=4.5,
             )
             try:
                 status_code = resp.status_code

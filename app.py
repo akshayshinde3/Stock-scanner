@@ -2,7 +2,7 @@
 app.py — High-Conviction Chart Pattern & 44 MA Stock Screener
 =============================================================
 A fast, live-data stock screener for Indian NSE traders powered by Upstox API v3:
-  - Universe: Nifty 50, Nifty 100, Nifty 500, Midcap 150, Smallcap 250, MidSmallcap 400
+  - Universe: Nifty 50, Nifty 100, Nifty 500, Smallcap 400
   - Sub-second live OHLCV batch quotes + historical base candles via Upstox API v3 (zero live cache)
   - Strategies:
       * Symmetrical Triangle (Converging Coil Breakout & Retest)
@@ -27,7 +27,7 @@ import gzip
 # import random
 import tempfile
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait, FIRST_COMPLETED
 import datetime as dt
 from typing import Dict, List, Optional, Tuple, Any
 # import requests
@@ -97,8 +97,9 @@ UNIVERSE_NIFTY500 = universe_manager.UNIVERSE_NIFTY500
 _NIFTY500_SET = universe_manager._NIFTY500_RAW_SET
 UNIVERSE_NIFTY50 = universe_manager.UNIVERSE_NIFTY50
 UNIVERSE_NIFTY100 = universe_manager.UNIVERSE_NIFTY100
-UNIVERSE_MIDCAP = universe_manager.get_universe("midcap")
+UNIVERSE_SMALLCAP400 = universe_manager.get_universe("smallcap400")
 ALL_TRACKED_SYMBOLS: List[str] = universe_manager.get_all_tracked_symbols()
+_ALL_TRACKED_SET: set = set(ALL_TRACKED_SYMBOLS)
 
 
 def get_universe(index_param: str) -> List[str]:
@@ -278,10 +279,9 @@ def _record_cache_success(
         _failed_at.pop(sym, None)
         _transient_failed_at.pop(sym, None)
     if sym == BENCHMARK_SYMBOL:
-        touched_sections.update(("nifty500", "midcap"))
+        touched_sections.update(("nifty500", "smallcap400"))
     else:
-        sec = universe_manager.get_symbol_section(sym)
-        if sec in ("nifty500", "midcap"):
+        for sec in universe_manager.get_symbol_sections(sym):
             touched_sections.add(sec)
 
 
@@ -383,7 +383,7 @@ def fetch_stock_candles_yf(symbol: str) -> tuple:
 
 
 def _is_tracked_symbol(sym: str) -> bool:
-    return sym == BENCHMARK_SYMBOL or (sym in ALL_TRACKED_SYMBOLS)
+    return sym == BENCHMARK_SYMBOL or (sym in _ALL_TRACKED_SET)
 
 
 def get_cached_candles(
@@ -640,13 +640,14 @@ def _fetch_symbols_batch(
 
 def _sync_universe_globals() -> None:
     """Refreshes module-level universe exports."""
-    global UNIVERSE_MIDCAP, ALL_TRACKED_SYMBOLS
-    UNIVERSE_MIDCAP = universe_manager.get_universe("midcap")
+    global UNIVERSE_SMALLCAP400, ALL_TRACKED_SYMBOLS, _ALL_TRACKED_SET
+    UNIVERSE_SMALLCAP400 = universe_manager.get_universe("smallcap400")
     ALL_TRACKED_SYMBOLS = universe_manager.get_all_tracked_symbols()
+    _ALL_TRACKED_SET = set(ALL_TRACKED_SYMBOLS)
 
 
 def _on_metadata_ready() -> None:
-    clear_scan_caches_for_sections(("nifty500", "midcap"))
+    clear_scan_caches_for_sections(("nifty500", "smallcap400"))
 
 
 def _is_candle_cache_warm() -> bool:
@@ -781,7 +782,7 @@ def ensure_universe_cached(
 
     if force_refresh and len(cold_missing) <= 40:
         with _batch_lock:
-            _fetch_symbols_batch_stats(cold_missing, max_workers=10 if _IS_RENDER else 18)
+            _fetch_symbols_batch_stats(cold_missing, max_workers=18 if _IS_RENDER else 24)
         clear_scan_caches()
         return
 
@@ -798,89 +799,140 @@ def ensure_universe_cached(
         since_gc = 0
         since_inval = 0
         pending_inval_sections: set = set()
-        processed_base: set = set()
-        base_idx = 0
-        base_len = len(base_queue)
-        cold_workers = 10 if _IS_RENDER else 18
-        chunk_limit = 25 if _IS_RENDER else 36
+        loaded_for_live: List[str] = []
+        transient_retry: set = set()
+        processed: set = set()
+        cold_workers = 18 if _IS_RENDER else 24
         retry_passes = 0
         with _data_source_lock:
             worker_gen = _source_generation
 
         try:
             upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR)
-            while True:
-                with _data_source_lock:
-                    if _source_generation != worker_gen:
-                        break
-                chunk: List[str] = []
-                # Always service active section priority queue before base queue
-                with _priority_fetch_lock:
-                    while _priority_fetch_queue and len(chunk) < chunk_limit:
-                        cand = _priority_fetch_queue.pop(0)
-                        processed_base.add(cand)
-                        if cand not in chunk:
-                            chunk.append(cand)
+            base_queue = _mark_unmapped_symbols_perm_failed(base_queue)
+            base_idx = 0
+            base_len = len(base_queue)
+            in_flight: Dict[Any, str] = {}
 
-                if not chunk:
-                    while base_idx < base_len and len(chunk) < chunk_limit:
-                        cand = base_queue[base_idx]
-                        base_idx += 1
-                        if cand not in processed_base and cand not in chunk:
-                            processed_base.add(cand)
-                            chunk.append(cand)
-
-                if not chunk:
-                    # Wait briefly and retry any transient 429 failures instead of abandoning them for minutes
-                    with _cache_lock:
-                        retryable = [
-                            s for s in processed_base
-                            if s not in _daily_cache
-                            and s not in _perm_failed_symbols
-                        ]
-                    retryable = _mark_unmapped_symbols_perm_failed(retryable)
-                    if retryable and retry_passes < 2:
-                        retry_passes += 1
-                        time.sleep(min(4.0, _TRANSIENT_RETRY_COOLDOWN))
-                        with _cache_lock:
-                            _transient_failed_at.clear()
-                        with _priority_fetch_lock:
-                            _priority_fetch_queue.extend(retryable)
+            def _next_candidate() -> Optional[str]:
+                nonlocal base_idx
+                while True:
+                    cand = None
+                    with _priority_fetch_lock:
+                        if _priority_fetch_queue:
+                            cand = _priority_fetch_queue.pop(0)
+                    if cand is None:
+                        while base_idx < base_len:
+                            b = base_queue[base_idx]
+                            base_idx += 1
+                            if b not in processed:
+                                cand = b
+                                break
+                    if cand is None:
+                        return None
+                    if cand in processed:
                         continue
-                    break
+                    processed.add(cand)
+                    with _cache_lock:
+                        already_done = (cand in _daily_cache) or (cand in _perm_failed_symbols)
+                    if not already_done:
+                        return cand
 
-                # Filter out already loaded or perm-failed symbols cleanly before network call
-                with _cache_lock:
-                    chunk_todo = [
-                        s for s in chunk
-                        if s not in _daily_cache and s not in _perm_failed_symbols
-                    ]
-                if not chunk_todo:
-                    continue
+            def _fetch_one(sym_target: str):
+                d_c, w_c, err_k, src = _fetch_stock_candles_with_source(
+                    sym_target, fetch_live_ohlc=False
+                )
+                return sym_target, d_c, w_c, err_k, src
 
-                with _batch_lock:
-                    new_cnt, transient_hits, touched = _fetch_symbols_batch_stats(
-                        chunk_todo, max_workers=cold_workers
-                    )
-                total_new += new_cnt
-                since_gc += new_cnt
-                since_inval += new_cnt
-                pending_inval_sections.update(touched)
-
-                if pending_inval_sections and since_inval >= 48:
+            def _sync_live_wave(clear_all_touched: bool = False) -> None:
+                nonlocal since_inval
+                if loaded_for_live and use_upstox_feed():
+                    wave_syms = list(loaded_for_live)
+                    loaded_for_live.clear()
+                    _refresh_live_quotes_for_symbols(wave_syms)
+                if clear_all_touched and pending_inval_sections:
                     clear_scan_caches_for_sections(pending_inval_sections)
                     pending_inval_sections.clear()
                     since_inval = 0
 
-                if since_gc >= 120:
-                    gc.collect()
-                    since_gc = 0
+            with ThreadPoolExecutor(max_workers=cold_workers) as executor:
+                while True:
+                    with _data_source_lock:
+                        if _source_generation != worker_gen:
+                            break
 
-                if transient_hits > 0:
-                    time.sleep(0.35)
-                else:
-                    time.sleep(0.02)  # Yield GIL smoothly to UI/Flask HTTP requests
+                    while len(in_flight) < cold_workers:
+                        cand = _next_candidate()
+                        if cand is None:
+                            break
+                        in_flight[executor.submit(_fetch_one, cand)] = cand
 
+                    if not in_flight:
+                        with _cache_lock:
+                            retryable = [
+                                s for s in transient_retry
+                                if s not in _daily_cache and s not in _perm_failed_symbols
+                            ]
+                        retryable = _mark_unmapped_symbols_perm_failed(retryable)
+                        if retryable and retry_passes < 1:
+                            retry_passes += 1
+                            transient_retry.clear()
+                            _sync_live_wave(clear_all_touched=True)
+                            time.sleep(1.2)
+                            with _cache_lock:
+                                for rs in retryable:
+                                    _transient_failed_at.pop(rs, None)
+                            processed.difference_update(retryable)
+                            with _priority_fetch_lock:
+                                _priority_fetch_queue.extend(retryable)
+                            continue
+                        break
+
+                    done_futs, _ = wait(
+                        list(in_flight.keys()),
+                        timeout=0.5,
+                        return_when=FIRST_COMPLETED,
+                    )
+                    if not done_futs:
+                        if loaded_for_live or pending_inval_sections:
+                            _sync_live_wave(clear_all_touched=True)
+                        continue
+                    now_ts = time.time()
+                    for fut in done_futs:
+                        sym_key = in_flight.pop(fut, "")
+                        try:
+                            sym_d, d_candles, w_candles, err_kind, src = fut.result()
+                            if d_candles and w_candles:
+                                _record_cache_success(
+                                    sym_d, d_candles, w_candles, now_ts, pending_inval_sections, source=src
+                                )
+                                loaded_for_live.append(sym_d)
+                                total_new += 1
+                                since_gc += 1
+                                since_inval += 1
+                            elif err_kind == "perm":
+                                with _cache_lock:
+                                    _perm_failed_symbols.add(sym_d)
+                                    _failed_at[sym_d] = now_ts
+                                    _transient_failed_at.pop(sym_d, None)
+                            else:
+                                with _cache_lock:
+                                    _transient_failed_at[sym_d] = now_ts
+                                transient_retry.add(sym_d)
+                        except Exception:
+                            if sym_key:
+                                with _cache_lock:
+                                    _transient_failed_at[sym_key] = now_ts
+                                transient_retry.add(sym_key)
+
+                    if since_inval >= 160 and pending_inval_sections:
+                        _sync_live_wave(clear_all_touched=True)
+
+                    if since_gc >= 180:
+                        gc.collect()
+                        since_gc = 0
+
+            _sync_live_wave(clear_all_touched=False)
             if total_new > 0:
                 clear_scan_caches()
         finally:
@@ -902,9 +954,8 @@ def background_cache_warmup():
         print("Upstox token not active — skipping historical background warmup.")
         return
 
-    upstox_client.ensure_instruments_loaded(cache_dir=INSTRUMENT_CACHE_DIR)
     tracked = universe_manager.get_all_tracked_symbols()
-    cold_workers = 10 if _IS_RENDER else 18
+    cold_workers = 18 if _IS_RENDER else 24
 
     ensure_universe_cached(
         tracked,
@@ -928,7 +979,7 @@ def _background_scan_loop():
                 ensure_universe_cached(
                     tracked,
                     force_refresh=False,
-                    max_workers=10 if _IS_RENDER else 18,
+                    max_workers=18 if _IS_RENDER else 24,
                     live_sync=False,
                 )
         except Exception:
@@ -1039,9 +1090,9 @@ def _build_cache_status_dict(index_param: str) -> dict:
     u_stats = upstox_client.get_stats()
     u_diag = upstox_client.get_token_diagnostics(reprobe_if_invalid=False)
     attempted_done = cached + len(perm_list)
-    sec_bg_active = bool(_bg_fetch_active) and (attempted_done < total * 0.9 or transient_cnt > 0)
-    sec_ready = (attempted_done >= total * 0.9) if total > 0 else True
-    if not sec_bg_active and transient_cnt == 0 and cached > 0:
+    sec_ready = (attempted_done >= total * 0.90) if total > 0 else True
+    sec_bg_active = bool(_bg_fetch_active) and (not sec_ready)
+    if not _bg_fetch_active and transient_cnt == 0 and cached > 0:
         sec_ready = True
     return {
         "index": norm_idx,
@@ -1072,7 +1123,7 @@ def _build_cache_status_dict(index_param: str) -> dict:
         "mcap_missing_count": meta_summary.get("mcap_missing_count"),
         "universe_counts": {
             "nifty500": meta_summary.get("nifty500_count", len(UNIVERSE_NIFTY500)),
-            "midcap": meta_summary.get("midcap_count", 0),
+            "smallcap400": meta_summary.get("smallcap400_count", 0),
         },
     }
 
@@ -1397,7 +1448,7 @@ def run_scan_44ma(
             if cached is not None:
                 return cached
 
-        if norm_idx == "midcap":
+        if norm_idx == "smallcap400":
             _sync_universe_globals()
 
         universe = get_universe(norm_idx)
@@ -1524,7 +1575,7 @@ def run_scan_44ma(
             }
         }
 
-        if universe or norm_idx != "midcap":
+        if universe or norm_idx != "smallcap400":
             with _scan_cache_lock:
                 _SCAN_44MA_CACHE[cache_key] = payload
                 _LAST_SCAN_TIME[f"44ma_{cache_key}"] = time.time()
@@ -1581,7 +1632,7 @@ def _ensure_tf_scans_computed(
             if cached_tuple is not None:
                 return cached_tuple
 
-        if norm_idx == "midcap":
+        if norm_idx == "smallcap400":
             _sync_universe_globals()
 
         universe = get_universe(norm_idx)
@@ -1766,7 +1817,7 @@ def _ensure_tf_scans_computed(
             "counts": {"total": len(flag_all), "confirmed": len(flag_conf), "pre_breakout": len(flag_form)},
         }
 
-        if universe or norm_idx != "midcap":
+        if universe or norm_idx != "smallcap400":
             with _scan_cache_lock:
                 _SCAN_FUNNEL_CACHE[cache_key] = funnel_info
                 _SCAN_TRIANGLES_CACHE[cache_key] = tri_payload
@@ -1864,11 +1915,11 @@ def run_scan_pole_and_flag(
 def warm_all_scanners(bypass_scan_cache: bool = False):
     """
     Pre-computes Daily pattern scans, 44 MA, and Weekly pattern scans across
-    Nifty 500 and Midcap 150.
+    Nifty 500 and Smallcap 400.
     When bypass_scan_cache=True, overwrites existing caches in place so users never see an empty state.
     """
     try:
-        curated_secs = ("nifty500", "midcap")
+        curated_secs = ("nifty500", "smallcap400")
         for sec in curated_secs:
             if sec != "nifty500" and not get_universe(sec):
                 continue

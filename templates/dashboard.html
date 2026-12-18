@@ -495,7 +495,7 @@
           </svg>
           <select id="indexSelector" aria-label="Select stock universe">
             <option value="nifty500">Nifty 500</option>
-            <option value="midcap">Midcap 150</option>
+            <option value="smallcap400">Smallcap 400</option>
           </select>
         </label>
 
@@ -531,14 +531,14 @@
       <span id="cachePctText" class="font-mono" style="font-weight:700;font-size:0.75rem;">0%</span>
     </div>
 
-    <!-- Universe Sections: Nifty 500 | Midcap 150 -->
+    <!-- Universe Sections: Nifty 500 | Smallcap 400 -->
     <div class="flex flex-wrap items-center justify-between gap-2" aria-label="Stock universe sections">
       <div class="tv-seg-control" id="universeSectionTabs">
         <button type="button" class="tv-seg-btn active" data-universe="nifty500" onclick="selectUniverse('nifty500')">
           Nifty 500 <span id="u-cnt-nifty500" class="font-mono" style="opacity:0.75;">(—)</span>
         </button>
-        <button type="button" class="tv-seg-btn" data-universe="midcap" onclick="selectUniverse('midcap')" title="Priority 2: Midcap 150 constituents excluding Nifty 500">
-          Midcap 150 <span id="u-cnt-midcap" class="font-mono" style="opacity:0.75;">(—)</span>
+        <button type="button" class="tv-seg-btn" data-universe="smallcap400" onclick="selectUniverse('smallcap400')" title="400 Smallcap / MidSmall constituents from niftymidsmall400.txt">
+          Smallcap 400 <span id="u-cnt-smallcap400" class="font-mono" style="opacity:0.75;">(—)</span>
         </button>
       </div>
       <div class="flex flex-wrap items-center gap-2">
@@ -939,7 +939,7 @@
       let lastObservedCached = -1;
 
       function syncUniverseUi() {
-        if (currentIndex !== "midcap" && currentIndex !== "nifty500") {
+        if (currentIndex !== "smallcap400" && currentIndex !== "nifty500") {
           currentIndex = "nifty500";
         }
         const sel = document.getElementById("indexSelector");
@@ -949,8 +949,8 @@
         });
         const noteEl = document.getElementById("universeEligibilityNote");
         if (noteEl) {
-          if (currentIndex === "midcap") {
-            noteEl.textContent = "Priority 2: Midcap 150 • Excludes Nifty 500";
+          if (currentIndex === "smallcap400") {
+            noteEl.textContent = "Smallcap 400 • 400 Constituents";
           } else {
             noteEl.textContent = "Priority 1: Nifty 500 Constituents";
           }
@@ -1007,9 +1007,9 @@
         if (res.universe_counts) {
           const uc = res.universe_counts;
           const elN = document.getElementById("u-cnt-nifty500");
-          const elM = document.getElementById("u-cnt-midcap");
+          const elS4 = document.getElementById("u-cnt-smallcap400");
           if (elN && uc.nifty500 != null) elN.textContent = `(${uc.nifty500})`;
-          if (elM && uc.midcap != null) elM.textContent = `(${uc.midcap})`;
+          if (elS4 && uc.smallcap400 != null) elS4.textContent = `(${uc.smallcap400})`;
         }
 
         const tokenMissing = res.upstox_enabled === false;
@@ -1164,7 +1164,7 @@
           } else if (
             allowReload
             && !isBootstrapInFlight
-            && (becameMetaReady || (res.cached - lastObservedCached >= 35))
+            && (becameMetaReady || (res.cached - lastObservedCached >= 160))
           ) {
             lastObservedCached = res.cached;
             delete sectionCache[reqIdx];
@@ -1609,7 +1609,7 @@
       }
 
       function getSectionTitle(idx) {
-        if (idx === "midcap") return "Midcap 150";
+        if (idx === "smallcap400") return "Smallcap 400";
         return "Nifty 500";
       }
 
