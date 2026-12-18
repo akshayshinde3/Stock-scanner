@@ -644,7 +644,7 @@
     <div class="modal-card-light w-full max-w-5xl overflow-hidden flex flex-col max-h-[95vh]">
 
       <!-- Modal Header -->
-      <div style="padding:0.875rem 1.25rem;border-bottom:1px solid var(--tv-border);display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;background:#ffffff;">
+      <div style="flex-shrink:0;position:relative;z-index:10;padding:0.75rem 1.15rem;border-bottom:1px solid var(--tv-border);display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;background:#ffffff;">
         <div class="flex items-center flex-wrap gap-3">
           <div id="modalAvatar" class="tv-avatar" style="background:var(--tv-blue-soft);color:var(--tv-blue);">--</div>
           <div>
@@ -657,40 +657,46 @@
           </div>
         </div>
 
-        <div class="flex items-center gap-2">
+        <div class="flex items-center flex-wrap gap-2">
           <div class="tv-seg-control" title="Cycle charts with keyboard (K / Up = Prev, J / Down = Next)">
             <button id="btnModalPrev" type="button" class="tv-seg-btn" title="Previous chart (K / ↑)">&#8593;</button>
             <button id="btnModalNext" type="button" class="tv-seg-btn" title="Next chart (J / ↓)">&#8595;</button>
           </div>
-          <button id="btnInspectRejection" class="tv-btn tv-btn-soft">
+          <button id="btnInspectRejection" type="button" class="tv-btn tv-btn-soft">
             Diagnostics
           </button>
           <div class="tv-seg-control">
-            <button id="btnModalTfDaily" class="tv-seg-btn active">Daily</button>
-            <button id="btnModalTfWeekly" class="tv-seg-btn">Weekly</button>
+            <button id="btnModalTfDaily" type="button" class="tv-seg-btn active">Daily</button>
+            <button id="btnModalTfWeekly" type="button" class="tv-seg-btn">Weekly</button>
           </div>
-          <button id="btnCloseModal" aria-label="Close chart modal" class="tv-btn tv-btn-ghost" style="font-size:1rem;padding:0.35rem 0.6rem;">
-            &#x2715;
+          <button id="btnCloseModal" type="button" aria-label="Close chart modal" title="Close chart (Esc)" class="tv-btn" style="background:var(--tv-red-soft);color:var(--tv-red);border:1px solid #fecaca;padding:0.38rem 0.78rem;font-weight:700;">
+            <span>&#x2715;</span>
+            <span>Close</span>
           </button>
         </div>
       </div>
 
       <!-- Chart Canvas -->
-      <div style="padding:0.75rem 1rem;background:#ffffff;">
-        <div id="chartContainer" class="w-full h-[450px]" style="position:relative;"></div>
+      <div style="padding:0.65rem 1rem;background:#ffffff;flex:1 1 auto;min-height:0;overflow:hidden;">
+        <div id="chartContainer" class="w-full" style="position:relative;height:min(450px,58vh);min-height:260px;"></div>
       </div>
 
       <!-- Clean Footer -->
-      <div style="padding:0.625rem 1.25rem;border-top:1px solid var(--tv-border);background:var(--tv-surface);display:flex;align-items:center;justify-content:space-between;font-size:0.75rem;color:var(--tv-muted);flex-wrap:wrap;gap:0.5rem;">
+      <div style="flex-shrink:0;padding:0.6rem 1.15rem;border-top:1px solid var(--tv-border);background:var(--tv-surface);display:flex;align-items:center;justify-content:space-between;font-size:0.75rem;color:var(--tv-muted);flex-wrap:wrap;gap:0.5rem;">
         <div id="modalLegendArea" class="flex items-center flex-wrap gap-4">
           <span class="flex items-center gap-2">
             <span style="width:14px;height:3px;background:#f23645;border-radius:2px;display:inline-block;"></span>
             <span>44 MA Close</span>
           </span>
         </div>
-        <a id="modalTvLink" href="#" target="_blank" rel="noopener noreferrer" style="color:var(--tv-blue);font-weight:600;">
-          Open in TradingView &rsaquo;
-        </a>
+        <div class="flex items-center gap-3">
+          <a id="modalTvLink" href="#" target="_blank" rel="noopener noreferrer" style="color:var(--tv-blue);font-weight:600;">
+            Open in TradingView &rsaquo;
+          </a>
+          <button id="btnCloseModalFooter" type="button" class="tv-btn tv-btn-soft" title="Close chart (Esc)" style="padding:0.28rem 0.7rem;border:1px solid var(--tv-border);">
+            Close
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -700,7 +706,7 @@
     <div class="modal-card-light w-full max-w-xl overflow-hidden p-5">
       <div style="display:flex;align-items:center;justify-content:space-between;padding-bottom:0.75rem;border-bottom:1px solid var(--tv-border);">
         <h2 style="font-size:1rem;font-weight:700;color:var(--tv-ink);">Rule Filter Diagnostics</h2>
-        <button id="btnCloseDebugModal" aria-label="Close diagnostics modal" class="tv-btn tv-btn-ghost" style="font-size:1rem;padding:0.25rem 0.5rem;">&#x2715;</button>
+        <button id="btnCloseDebugModal" type="button" aria-label="Close diagnostics modal" title="Close diagnostics (Esc)" class="tv-btn" style="background:var(--tv-red-soft);color:var(--tv-red);border:1px solid #fecaca;padding:0.28rem 0.65rem;font-weight:700;">&#x2715; Close</button>
       </div>
 
       <div style="padding-top:1rem;display:flex;flex-direction:column;gap:0.75rem;font-size:0.8125rem;">
@@ -2026,9 +2032,10 @@
         }
 
         container.innerHTML = "";
+        const chartH = container.clientHeight || Math.max(260, Math.min(450, Math.floor(window.innerHeight * 0.58)));
         const chart = LightweightCharts.createChart(container, {
           width: container.clientWidth || 720,
-          height: 450,
+          height: chartH,
           layout: { background: { color: "#ffffff" }, textColor: "#6a6d78" },
           grid: { vertLines: { color: "#f0f3fa" }, horzLines: { color: "#f0f3fa" } },
           crosshair: { mode: LightweightCharts.CrosshairMode.Normal },
@@ -2638,6 +2645,8 @@
       document.getElementById("btnModalPrev").addEventListener("click", () => stepModalSymbol(-1));
       document.getElementById("btnModalNext").addEventListener("click", () => stepModalSymbol(1));
       document.getElementById("btnCloseModal").addEventListener("click", closeModal);
+      const closeModalFooterBtn = document.getElementById("btnCloseModalFooter");
+      if (closeModalFooterBtn) closeModalFooterBtn.addEventListener("click", closeModal);
       document.getElementById("chartModal").addEventListener("click", (e) => {
         if (e.target.id === "chartModal") closeModal();
       });
@@ -2706,7 +2715,8 @@
         resizeTimer = setTimeout(() => {
           if (chartInstance) {
             const container = document.getElementById("chartContainer");
-            chartInstance.applyOptions({ width: container.clientWidth });
+            const rH = container.clientHeight || Math.max(260, Math.min(450, Math.floor(window.innerHeight * 0.58)));
+            chartInstance.applyOptions({ width: container.clientWidth, height: rH });
             if (redrawTriangleOverlayFn) redrawTriangleOverlayFn();
           }
         }, 60);
