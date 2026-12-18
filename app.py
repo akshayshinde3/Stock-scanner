@@ -140,6 +140,9 @@ _bg_fetch_lock = threading.Lock()
 _disk_save_lock = threading.Lock()
 _bg_fetch_active = False
 _last_force_refresh_ts: float = 0.0
+_data_source_lock = threading.Lock()
+_active_data_source: str = "auto"  # "auto" | "upstox" | "yfinance"
+_source_generation: int = 0
 _priority_fetch_lock = threading.Lock()
 _priority_fetch_queue: List[str] = []
 _perm_failed_symbols: set = set()
@@ -164,6 +167,49 @@ def _get_http_session() -> requests.Session:
         })
         _thread_local.http_session = sess
     return sess
+
+
+def _normalize_data_source(raw: Optional[str]) -> Optional[str]:
+    s = (raw or "").strip().lower()
+    if s in ("upstox", "uptox"):
+        return "upstox"
+    if s in ("yfinance", "yahoo", "yf", "y_finance", "yahoo_finance"):
+        return "yfinance"
+    if s == "auto":
+        return "auto"
+    return None
+
+
+def get_active_data_source() -> str:
+    with _data_source_lock:
+        mode = _active_data_source
+    if mode == "yfinance":
+        return "yfinance"
+    if mode == "upstox":
+        return "upstox" if upstox_client.is_enabled() else "yfinance"
+    return "upstox" if upstox_client.is_enabled() else "yfinance"
+
+
+def use_upstox_feed() -> bool:
+    return get_active_data_source() == "upstox" and upstox_client.is_enabled()
+
+
+def set_active_data_source(target: Optional[str], reset_caches: bool = True) -> Tuple[bool, Optional[str]]:
+    global _active_data_source, _source_generation, _last_force_refresh_ts
+    norm = _normalize_data_source(target)
+    if not norm:
+        return False, "Unsupported data source (expected 'upstox' or 'yfinance')."
+    if norm == "upstox" and not upstox_client.is_enabled():
+        return False, "UPSTOX_ANALYTICS_TOKEN is not configured or invalid on the server."
+    with _data_source_lock:
+        changed = (_active_data_source != norm)
+        _active_data_source = norm
+        if changed:
+            _source_generation += 1
+            _last_force_refresh_ts = 0.0
+    if changed and reset_caches:
+        clear_scan_caches()
+    return True, None
 
 
 def get_current_ist_time() -> dt.datetime:
@@ -425,6 +471,16 @@ def _record_cache_success(
             touched_sections.add("midsmall400")
 
 
+def _has_usable_warm_hist(ex_d: Optional[list], ex_w: Optional[list]) -> bool:
+    """True when cached daily + weekly history is complete (including newer <2y IPO listings)."""
+    if not ex_d or not ex_w or len(ex_d) < 45 or len(ex_w) < 8:
+        return False
+    # Re-backfill legacy ~1y daily caches missing multi-year weekly history
+    if len(ex_d) >= 240 and len(ex_w) < 95:
+        return False
+    return True
+
+
 def _fetch_stock_candles_with_source(
     symbol: str,
     existing_daily: Optional[list] = None,
@@ -436,9 +492,9 @@ def _fetch_stock_candles_with_source(
     Set fetch_live_ohlc=False inside batch loops so live quotes can be fetched in one batch call.
     """
     sym_upper = symbol.upper()
-    has_warm_hist = bool(existing_daily and len(existing_daily) >= 60 and existing_weekly and len(existing_weekly) >= 95)
+    has_warm_hist = _has_usable_warm_hist(existing_daily, existing_weekly)
 
-    if upstox_client.is_enabled():
+    if use_upstox_feed():
         if has_warm_hist:
             u_batch = upstox_client.fetch_batch_ohlc(
                 [sym_upper], symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
@@ -613,11 +669,11 @@ def _fetch_symbols_batch_stats(
     touched_sections: set = set()
     fallback_syms: List[str] = []
 
-    if upstox_client.is_enabled() and not full_reload:
+    if use_upstox_feed() and not full_reload:
         warm_syms: List[str] = []
         for s in symbols:
             ex_d, ex_w = existing_snap.get(s, (None, None))
-            if ex_d and len(ex_d) >= 60 and ex_w and len(ex_w) >= 95:
+            if _has_usable_warm_hist(ex_d, ex_w):
                 warm_syms.append(s)
             else:
                 fallback_syms.append(s)
@@ -664,7 +720,7 @@ def _fetch_symbols_batch_stats(
     ist_now = get_current_ist_time()
     today_str = ist_now.date().isoformat()
     check_live_batch = (
-        upstox_client.is_enabled()
+        use_upstox_feed()
         and is_nse_trading_day(ist_now.date())
         and (ist_now.hour * 60 + ist_now.minute) >= (9 * 60 + 15)
     )
@@ -692,7 +748,7 @@ def _fetch_symbols_batch_stats(
             except Exception:
                 pass
 
-    if cold_upstox_live and upstox_client.is_enabled():
+    if cold_upstox_live and use_upstox_feed():
         live_map = upstox_client.fetch_batch_ohlc(
             list(cold_upstox_live.keys()), symbol_map=SYMBOL_MAP, cache_dir=PERSISTENT_DIR
         )
@@ -834,14 +890,21 @@ def ensure_universe_cached(
             global _bg_fetch_active
             total_new = 0
             unsaved_new = 0
+            since_gc = 0
+            since_inval = 0
+            pending_inval_sections: set = set()
             processed: set = set()
-            midcap_warmed_early = _is_section_cache_warm("midcap")
             base_idx = 0
             base_len = len(base_queue)
+            with _data_source_lock:
+                worker_gen = _source_generation
 
             try:
                 with _batch_lock:
                     while True:
+                        with _data_source_lock:
+                            if _source_generation != worker_gen:
+                                break
                         chunk: List[str] = []
                         head_sym = None
                         with _priority_fetch_lock:
@@ -851,8 +914,8 @@ def ensure_universe_cached(
                             head_sym = base_queue[base_idx]
                         with _cache_lock:
                             head_is_warm = bool(head_sym and head_sym in _daily_cache)
-                        cold_chunk_lim = 12 if _IS_RENDER else 20
-                        chunk_limit = upstox_client.MAX_BATCH_INSTRUMENTS if (upstox_client.is_enabled() and head_is_warm) else cold_chunk_lim
+                        cold_chunk_lim = 24 if _IS_RENDER else 32
+                        chunk_limit = upstox_client.MAX_BATCH_INSTRUMENTS if (use_upstox_feed() and head_is_warm) else cold_chunk_lim
 
                         with _priority_fetch_lock:
                             while _priority_fetch_queue and len(chunk) < chunk_limit:
@@ -876,25 +939,23 @@ def ensure_universe_cached(
                         )
                         total_new += new_cnt
                         unsaved_new += new_cnt
+                        since_gc += new_cnt
+                        since_inval += new_cnt
+                        pending_inval_sections.update(touched)
 
-                        if new_cnt > 0 and not preserve_scans:
-                            clear_scan_caches_for_sections(touched)
-
-                        if not midcap_warmed_early and _is_section_cache_warm("midcap"):
-                            midcap_warmed_early = True
-                            try:
-                                _ensure_tf_scans_computed("midcap", "daily", bypass_scan_cache=True)
-                                run_scan_44ma("midcap", bypass_scan_cache=True)
-                                _ensure_tf_scans_computed("midcap", "weekly", bypass_scan_cache=True)
-                            except Exception:
-                                pass
+                        if not preserve_scans and pending_inval_sections and since_inval >= 96:
+                            clear_scan_caches_for_sections(pending_inval_sections)
+                            pending_inval_sections.clear()
+                            since_inval = 0
 
                         if unsaved_new >= 240:
                             # Synchronous streaming save avoids overlapping download & gzip heap spikes
                             _do_save_disk_cache()
                             unsaved_new = 0
-                        elif not head_is_warm:
+                            since_gc = 0
+                        elif not head_is_warm and since_gc >= 48:
                             gc.collect()
+                            since_gc = 0
 
                         if transient_hits > 0:
                             time.sleep(0.25)
@@ -1098,8 +1159,10 @@ def _build_cache_status_dict(index_param: str) -> dict:
         "perm_failed_sample": perm_list[:10],
         "transient_failed": transient_cnt,
         "liq_eligible": funnel.get("liq_eligible"),
-        "upstox_enabled": upstox_client.is_enabled(),
-        "data_feed": "Upstox + Yahoo" if upstox_client.is_enabled() else "Yahoo Finance",
+        "upstox_available": upstox_client.is_enabled(),
+        "upstox_enabled": use_upstox_feed(),
+        "active_source": get_active_data_source(),
+        "data_feed": "Upstox + Yahoo" if use_upstox_feed() else "Yahoo Finance",
         "feed_breakdown": {
             "upstox": upstox_cnt,
             "yahoo": yahoo_cnt,
@@ -1119,9 +1182,57 @@ def _build_cache_status_dict(index_param: str) -> dict:
     }
 
 
+def _apply_source_arg_if_present() -> Optional[str]:
+    """Optionally applies ?source=upstox|yfinance query param; returns error string if invalid."""
+    raw_src = (request.args.get("source") or "").strip()
+    if not raw_src:
+        return None
+    norm = _normalize_data_source(raw_src)
+    if norm == "upstox" and not upstox_client.is_enabled():
+        return "UPSTOX_ANALYTICS_TOKEN is not configured or invalid on the server."
+    if norm in ("upstox", "yfinance"):
+        ok, err = set_active_data_source(norm, reset_caches=True)
+        if not ok:
+            return err or "Invalid data source."
+    return None
+
+
+@app.route("/api/data-source", methods=["POST"])
+def api_data_source():
+    """Switches active market feed ('upstox' or 'yfinance') and clears stale scan views."""
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        payload = {}
+    raw_src = payload.get("source") or request.form.get("source") or request.args.get("source") or ""
+    index_param = universe_manager.normalize_index_param(
+        payload.get("index") or request.args.get("index") or "nifty500"
+    )
+    ok, err = set_active_data_source(raw_src, reset_caches=True)
+    if not ok:
+        return jsonify({
+            "ok": False,
+            "error": err or "Unsupported data source.",
+            "active_source": get_active_data_source(),
+            "upstox_available": upstox_client.is_enabled(),
+        }), 400
+
+    clear_scan_caches()
+    return jsonify({
+        "ok": True,
+        "active_source": get_active_data_source(),
+        "upstox_available": upstox_client.is_enabled(),
+        "upstox_enabled": use_upstox_feed(),
+        "section_warm": _is_section_cache_warm(index_param),
+        "cache_status": _build_cache_status_dict(index_param),
+    })
+
+
 @app.route("/api/cache-status")
 def api_cache_status():
     """Returns current cache population progress and failure funnel for the selected universe."""
+    err = _apply_source_arg_if_present()
+    if err:
+        return jsonify({"error": err}), 400
     index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     return jsonify(_build_cache_status_dict(index_param))
 
@@ -1890,6 +2001,9 @@ def api_bootstrap():
       - scope='weekly': all Weekly patterns + funnel + cache status
       - scope='all': Daily + Weekly patterns + 44 MA + funnel + cache status
     """
+    err = _apply_source_arg_if_present()
+    if err:
+        return jsonify({"error": err}), 400
     index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     scope = request.args.get("scope", "daily").lower().strip()
     force_refresh = request.args.get("refresh") == "1"
@@ -1965,6 +2079,9 @@ def api_bootstrap():
 
 @app.route("/api/scanner/44ma")
 def api_scanner_44ma():
+    err = _apply_source_arg_if_present()
+    if err:
+        return jsonify({"error": err}), 400
     index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     try:
         min_price = float(request.args.get("min_price", MIN_SCAN_PRICE))
@@ -2005,6 +2122,9 @@ def api_scanner_44ma():
 
 @app.route("/api/scanner/triangles")
 def api_scanner_triangles():
+    err = _apply_source_arg_if_present()
+    if err:
+        return jsonify({"error": err}), 400
     index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     tf = request.args.get("timeframe", "daily").lower()
     force_refresh = request.args.get("refresh") == "1"
@@ -2021,6 +2141,9 @@ def api_scanner_triangles():
 
 @app.route("/api/scanner/ascending")
 def api_scanner_ascending():
+    err = _apply_source_arg_if_present()
+    if err:
+        return jsonify({"error": err}), 400
     index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     tf = request.args.get("timeframe", "daily").lower()
     force_refresh = request.args.get("refresh") == "1"
@@ -2034,6 +2157,9 @@ def api_scanner_ascending():
 
 @app.route("/api/scanner/falling_wedge")
 def api_scanner_falling_wedge():
+    err = _apply_source_arg_if_present()
+    if err:
+        return jsonify({"error": err}), 400
     index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     tf = request.args.get("timeframe", "daily").lower()
     force_refresh = request.args.get("refresh") == "1"
@@ -2047,6 +2173,9 @@ def api_scanner_falling_wedge():
 
 @app.route("/api/scanner/downward_channel")
 def api_scanner_downward_channel():
+    err = _apply_source_arg_if_present()
+    if err:
+        return jsonify({"error": err}), 400
     index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     tf = request.args.get("timeframe", "daily").lower()
     force_refresh = request.args.get("refresh") == "1"
@@ -2060,6 +2189,9 @@ def api_scanner_downward_channel():
 
 @app.route("/api/scanner/pole_and_flag")
 def api_scanner_pole_and_flag():
+    err = _apply_source_arg_if_present()
+    if err:
+        return jsonify({"error": err}), 400
     index_param = universe_manager.normalize_index_param(request.args.get("index", "nifty500"))
     tf = request.args.get("timeframe", "daily").lower()
     force_refresh = request.args.get("refresh") == "1"
